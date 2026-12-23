@@ -34,7 +34,7 @@ class Files extends FakeJmapDrafts {
     return this.record(String(blobId), String(type));
   }
 
-  async downloadStream(_jmap: string, blobId: string, type: string, _name: string, sink: (part: Uint8Array) => void): Promise<void> {
+  override async downloadStream(_jmap: string, blobId: string, type: string, _name: string, sink: (part: Uint8Array) => void): Promise<void> {
     const data = this.record(blobId, type);
     const step = 256 * 1024;
     for (let at = 0; at < data.length; at += step) {

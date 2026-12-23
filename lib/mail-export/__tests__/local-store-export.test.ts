@@ -48,7 +48,7 @@ class Server extends FakeJmapDrafts {
     return this.read(String(blobId));
   }
 
-  async downloadStream(_jmap: string, blobId: string, _type: string, _name: string, sink: (part: Uint8Array) => void): Promise<void> {
+  override async downloadStream(_jmap: string, blobId: string, _type: string, _name: string, sink: (part: Uint8Array) => void): Promise<void> {
     sink(this.read(blobId));
   }
 }

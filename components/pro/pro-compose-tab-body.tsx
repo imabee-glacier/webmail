@@ -134,7 +134,7 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
 
       if (result.scheduled) {
         await handleScheduledSendCreated();
-        return;
+        return undefined;
       }
 
       // Refresh the currently-active mail list so the new sent message /
@@ -152,6 +152,7 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
       if (!submitted) throw error;
       toast.error(t('notifications.error_sending'));
     }
+    return undefined;
   }, [client, sendEmail, closeTab, data.sourceEmailId, data.sourceEmailSource, data.mode, data.initialData?.mode, settleReply, t, handleScheduledSendCreated, refreshCurrentMailbox]);
 
   const handleClose = useCallback(() => {

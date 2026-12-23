@@ -64,17 +64,16 @@ export function PromptDialog({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setValue(defaultValue);
-      const t = setTimeout(() => {
-        const input = inputRef.current;
-        if (!input) return;
-        input.focus();
-        const [start, end] = nameSelectionRange(input.value, selectBaseName);
-        input.setSelectionRange(start, end);
-      }, 50);
-      return () => clearTimeout(t);
-    }
+    if (!isOpen) return undefined;
+    setValue(defaultValue);
+    const t = setTimeout(() => {
+      const input = inputRef.current;
+      if (!input) return;
+      input.focus();
+      const [start, end] = nameSelectionRange(input.value, selectBaseName);
+      input.setSelectionRange(start, end);
+    }, 50);
+    return () => clearTimeout(t);
   }, [isOpen, defaultValue, selectBaseName]);
 
   const resolvedConfirmText = confirmText || t("confirm");

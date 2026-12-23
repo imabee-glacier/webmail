@@ -222,6 +222,8 @@ export function CalendarPrint(props: CalendarPrintProps) {
         </PrintRoot>
       );
     }
+    default:
+      return null;
   }
 }
 

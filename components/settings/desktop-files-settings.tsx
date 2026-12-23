@@ -471,6 +471,7 @@ function FoldersSection() {
           // What waits here goes up first; whatever can't stays in the folder (files-p3-2).
           void requestFlush({ rootId, kind: "folder", purpose: "stop-folder" }).then((go) => {
             if (go) return controller.removeRoot(rootId);
+            return undefined;
           }).catch(() => {});
         }}
         title={t("folders.remove_title")}

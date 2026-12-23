@@ -24,6 +24,7 @@ export function heldSendKey({ localAccountId, submissionAccountId, submissionId 
 export function replyKeyword(mode: string) {
   if (mode === 'reply' || mode === 'replyAll') return '$answered';
   if (mode === 'forward') return '$forwarded';
+  return undefined;
 }
 
 /**

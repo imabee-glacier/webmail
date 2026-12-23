@@ -31,13 +31,13 @@ class ErrorBoundaryCore extends Component<
   ErrorBoundaryProps & { t: (key: string) => string },
   ErrorBoundaryState
 > {
-  state: ErrorBoundaryState = { hasError: false, error: null };
+  override state: ErrorBoundaryState = { hasError: false, error: null };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return { hasError: true, error };
   }
 
-  componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
+  override componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
     // Always log errors
     debug.error("[ErrorBoundary]", error.message, {
       stack: error.stack,
@@ -57,7 +57,7 @@ class ErrorBoundaryCore extends Component<
     this.setState({ hasError: false, error: null });
   };
 
-  render(): ReactNode {
+  override render(): ReactNode {
     if (this.state.hasError && this.state.error) {
       return this.props.fallback({
         error: this.state.error,

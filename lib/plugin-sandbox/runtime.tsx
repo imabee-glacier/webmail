@@ -2040,10 +2040,10 @@ async function bootSlot(payload: SlotInit): Promise<void> {
     sendToHost({ type: 'slot-error', error: thrownText(error) });
   };
   class SlotErrorBoundary extends React.Component<{ children?: React.ReactNode }, { failed: boolean }> {
-    state = { failed: false };
+    override state = { failed: false };
     static getDerivedStateFromError() { return { failed: true }; }
-    componentDidCatch(error: unknown) { reportSlotError(error); }
-    render() { return this.state.failed ? null : this.props.children; }
+    override componentDidCatch(error: unknown) { reportSlotError(error); }
+    override render() { return this.state.failed ? null : this.props.children; }
   }
 
   let started = false;

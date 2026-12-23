@@ -53,15 +53,18 @@ beforeAll(async () => {
       seen.push({ method: req.method!, url: req.url!, headers: req.headers, body: Buffer.concat(chunks).toString() });
       if (req.url === '/redirect-away') {
         res.writeHead(302, { location: 'https://elsewhere.example/steal' });
-        return res.end();
+        res.end();
+        return;
       }
       if (req.url === '/.well-known/caldav') {
         res.writeHead(307, { location: '/remote.php/dav/' });
-        return res.end();
+        res.end();
+        return;
       }
       if (req.url === '/login/poll') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ server: origin, loginName: 'alice', appPassword: 'app-pw-123' }));
+        res.end(JSON.stringify({ server: origin, loginName: 'alice', appPassword: 'app-pw-123' }));
+        return;
       }
       res.writeHead(207, { 'content-type': 'application/xml', 'set-cookie': 'sid=upstream', dav: '1, 3', 'x-powered-by': 'php' });
       res.end('<d:multistatus/>');

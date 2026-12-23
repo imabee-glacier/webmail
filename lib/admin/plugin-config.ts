@@ -240,6 +240,7 @@ export async function sealPluginSecrets(
     for (const key of fields) if (Object.hasOwn(current, key)) secret.add(key);
     if (secret.size === before) return false;
     setSecretKeys(current, secret);
+    return undefined;
   }, declared);
 }
 

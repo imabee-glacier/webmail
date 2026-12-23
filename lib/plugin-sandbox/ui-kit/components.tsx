@@ -401,10 +401,10 @@ export function Combobox({
 
   // When isOpen changes: if host floating dropdown is active, open it on host and register listener
   React.useEffect(() => {
-    if (!isHostFloating) return;
+    if (!isHostFloating) return undefined;
     if (isOpen) {
       const rect = getContainerRect();
-      if (!rect) return;
+      if (!rect) return undefined;
       openFloatingDropdown({
         id: listboxId,
         rect,
@@ -437,6 +437,7 @@ export function Combobox({
         closeFloatingDropdown(listboxId);
       };
     }
+    return undefined;
   }, [isOpen, isHostFloating, listboxId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Push updates to host dropdown when options, selection, or highlight changes while open

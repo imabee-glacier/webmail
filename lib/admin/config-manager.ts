@@ -458,6 +458,7 @@ class ConfigManager {
         stored = change(ConfigManager.resolve(config, key, defaultValue));
         if (stored === undefined) return false;
         config[key] = stored;
+        return undefined;
       });
       return stored;
     }
