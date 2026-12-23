@@ -1,16 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { addDays, addHours, addMinutes, startOfDay } from 'date-fns';
-import {
-  deleteOccurrence,
-  followingSeriesData,
-  saveOccurrenceEdit,
-  seriesUpdatesFromOccurrence,
-  type EventEditorState,
-  type OccurrenceEditActions,
-} from '@/lib/recurrence-scope-edit';
+import { followingSeriesData, seriesUpdatesFromOccurrence, whenAfterMove, type EventEditorState } from '@/lib/recurrence-series-changes';
+import { deleteOccurrence, saveOccurrenceEdit, type OccurrenceEditActions } from '@/lib/recurrence-scope-edit';
 import { expandRecurringEvents } from '@/lib/recurrence-expansion';
 import { getEventEndDate, getEventStartDate } from '@/lib/calendar-utils';
-import { AUTO_TIME_ZONE } from '@/lib/timezone';
+import { AUTO_TIME_ZONE, fromWallClock, toDisplayDate } from '@/lib/timezone';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useCalendarStore } from '@/stores/calendar-store';
 import type { CalendarEvent, CalendarParticipant } from '@/lib/jmap/types';
@@ -126,6 +120,19 @@ describe.each(occurrences)('changing every occurrence from one of them on Stalwa
     for (const key of ['start', 'duration', 'timeZone', 'showWithoutTime', 'recurrenceId', 'participants', 'organizerCalendarAddress']) {
       expect(updates).not.toHaveProperty(key);
     }
+  });
+
+  // #1753: made optional in the editor, the attendee is optional in every occurrence.
+  it('makes an attendee optional in the series, keeping the answers', () => {
+    const occurrence = make();
+    const updates = seriesUpdatesFromOccurrence(
+      occurrence, series(version), editorUpdates(occurrence),
+      editorOn(occurrence, { attendees: [{ name: '', email: ATTENDEE, optional: true }] }), context,
+    );
+
+    const b = Object.values(updates.participants ?? {}).find((p) => p.calendarAddress === `mailto:${ATTENDEE}`);
+    expect(b?.roles).toEqual({ attendee: true, optional: true });
+    expect(statusOf(updates.participants, ATTENDEE)).toBe('accepted');
   });
 
   it('moves the series from its own start by as much as the occurrence moved, and asks again', () => {
@@ -923,6 +930,42 @@ function actions(master: CalendarEvent | null) {
   } satisfies OccurrenceEditActions;
 }
 
+// 19 October dragged from 10:00 to 12:00 in the grid: the drag writes only
+// the new start, and the occurrence still carries the instants of 10:00.
+describe.each(occurrences)('an occurrence dragged to another time on Stalwart %s', (_label, version, make) => {
+  const dragged = { start: '2026-10-19T12:00:00' } as Partial<CalendarEvent>;
+
+  it('starts the rest of the series at the new time with "This and all following"', async () => {
+    const occurrence = make();
+    const deps = actions(series(version));
+
+    await saveOccurrenceEdit('this_and_future', {
+      event: occurrence, updates: dragged, sendScheduling: false, userEmails: [ORGANIZER],
+      editor: { initialAttendees: [], attendees: [], when: whenAfterMove(occurrence, dragged), ruleChanged: false },
+    }, deps);
+
+    expect(deps.createEvent.mock.calls[0][1].start).toBe('2026-10-19T12:00:00');
+  });
+
+  it('moves every occurrence with "All events"', async () => {
+    const occurrence = make();
+    const deps = actions(series(version));
+
+    await saveOccurrenceEdit('all', {
+      event: occurrence, updates: dragged, sendScheduling: false, userEmails: [ORGANIZER],
+      editor: { initialAttendees: [], attendees: [], when: whenAfterMove(occurrence, dragged), ruleChanged: false },
+    }, deps);
+
+    expect(deps.updateEvent.mock.calls[0][2]).toMatchObject({ start: '2026-10-05T12:00:00' });
+  });
+
+  it('keeps the new length of a resize', () => {
+    const occurrence = make();
+    const when = whenAfterMove(occurrence, { duration: 'PT2H' });
+    expect(when.end.getTime() - when.start.getTime()).toBe(2 * 3_600_000);
+  });
+});
+
 describe('saveOccurrenceEdit for every occurrence', () => {
 
   it('writes the series\' own change to its base event on Stalwart 1.0', async () => {
@@ -958,6 +1001,106 @@ describe('saveOccurrenceEdit for every occurrence', () => {
 
     expect(saved).toBe(false);
     expect(deps.updateEvent).not.toHaveBeenCalled();
+  });
+});
+
+// Privacy is the series' own: Stalwart 1.0 refuses one occurrence whose
+// privacy differs from its series', so "This occurrence" with a new
+// visibility failed to save.
+describe('saveOccurrenceEdit with a new privacy for one occurrence', () => {
+  it('gives the series the privacy before writing the occurrence', async () => {
+    const occurrence = serverOccurrence('1.0');
+    const deps = actions(series('1.0'));
+
+    const saved = await saveOccurrenceEdit('this', {
+      event: occurrence, updates: { title: 'Planning', privacy: 'private' }, editor: editorOn(occurrence),
+      sendScheduling: true, userEmails: [ORGANIZER],
+    }, deps);
+
+    expect(saved).toBe(true);
+    expect(deps.updateEvent).toHaveBeenCalledTimes(2);
+    expect(deps.updateEvent.mock.calls[0]).toEqual([deps.client, 'b', { privacy: 'private' }, false]);
+    expect(deps.updateEvent.mock.calls[1][1]).toBe('maaaaac');
+  });
+
+  it('leaves the series alone when the privacy stays', async () => {
+    const occurrence = serverOccurrence('1.0');
+    const deps = actions(series('1.0'));
+
+    await saveOccurrenceEdit('this', {
+      event: occurrence, updates: { title: 'Planning, room 2' }, editor: editorOn(occurrence),
+      sendScheduling: true, userEmails: [ORGANIZER],
+    }, deps);
+
+    expect(deps.findMasterEvent).not.toHaveBeenCalled();
+    expect(deps.updateEvent).toHaveBeenCalledTimes(1);
+    expect(deps.updateEvent.mock.calls[0][1]).toBe('maaaaac');
+  });
+});
+
+// Categories are the series' (#1820): changed from one occurrence, they went
+// to that occurrence alone, and the series showed the old ones everywhere else.
+describe('saveOccurrenceEdit with new categories from one occurrence', () => {
+  // 26 October holds a copy of the series' categories, as Bulwark writes a
+  // new override; 2 November has categories of its own.
+  function categorized(): CalendarEvent {
+    const base = series('1.0');
+    return {
+      ...base,
+      keywords: { Work: true },
+      recurrenceOverrides: {
+        ...base.recurrenceOverrides,
+        '2026-10-26T10:00:00': { title: 'Planning, room 2', keywords: { Work: true } },
+        '2026-11-02T10:00:00': { keywords: { Holiday: true } },
+      },
+    } as CalendarEvent;
+  }
+  const occurrenceOfCategorized = () => ({ ...serverOccurrence('1.0'), keywords: { Work: true } }) as CalendarEvent;
+  const seriesPatch = {
+    keywords: { Work: true, Planning: true },
+    'recurrenceOverrides/2026-10-26T10:00:00/keywords': { Work: true, Planning: true },
+  };
+
+  it('gives them to the series and to the occurrences that had its old ones, before writing the occurrence', async () => {
+    const occurrence = occurrenceOfCategorized();
+    const deps = actions(categorized());
+
+    const saved = await saveOccurrenceEdit('this', {
+      event: occurrence, updates: { title: 'Planning', keywords: { Work: true, Planning: true } }, editor: editorOn(occurrence),
+      sendScheduling: true, userEmails: [ORGANIZER],
+    }, deps);
+
+    expect(saved).toBe(true);
+    expect(deps.updateEvent).toHaveBeenCalledTimes(2);
+    expect(deps.updateEvent.mock.calls[0]).toEqual([deps.client, 'b', seriesPatch, false]);
+    expect(deps.updateEvent.mock.calls[1][1]).toBe('maaaaac');
+  });
+
+  it('gives them to the series before splitting it for this and the following occurrences', async () => {
+    const occurrence = occurrenceOfCategorized();
+    const deps = actions(categorized());
+
+    const saved = await saveOccurrenceEdit('this_and_future', {
+      event: occurrence, updates: editorUpdates(occurrence, { keywords: { Work: true, Planning: true } }), editor: editorOn(occurrence),
+      sendScheduling: false, userEmails: [ORGANIZER],
+    }, deps);
+
+    expect(saved).toBe(true);
+    expect(deps.updateEvent.mock.calls[0]).toEqual([deps.client, 'b', seriesPatch, false]);
+    expect(deps.createEvent.mock.calls[0][1].keywords).toEqual({ Work: true, Planning: true });
+  });
+
+  it('leaves the series alone when it has the categories already', async () => {
+    const occurrence = occurrenceOfCategorized();
+    const deps = actions(categorized());
+
+    await saveOccurrenceEdit('this', {
+      event: occurrence, updates: { title: 'Planning', keywords: { Work: true } }, editor: editorOn(occurrence),
+      sendScheduling: true, userEmails: [ORGANIZER],
+    }, deps);
+
+    expect(deps.updateEvent).toHaveBeenCalledTimes(1);
+    expect(deps.updateEvent.mock.calls[0][1]).toBe('maaaaac');
   });
 });
 
@@ -1485,5 +1628,75 @@ describe('one occurrence the server keeps as its own event', () => {
 
     expect(deps.updateEvent).toHaveBeenCalledWith(deps.client, 'lone', { title: 'Mine' }, undefined);
     expect(deps.deleteEvent).toHaveBeenCalledWith(deps.client, 'lone', undefined);
+  });
+});
+
+// pim-2: a series moved to another zone with the editor's time zone picker
+// goes on at the same time on the new zone's clock, its overrides on their
+// keys. Without the picker, a series keeps its own zone.
+// (The editor's time zone is Berlin, as for the tests above.)
+describe('a series and its time zone (pim-2)', () => {
+  // Mondays at 08:00 in New York from 5 October; 19 October has a title of its own.
+  const master = {
+    id: 'b', uid: 'weekly@example.org', '@type': 'Event', title: 'Planning', description: '',
+    start: '2026-10-05T08:00:00', duration: 'PT1H', timeZone: 'America/New_York', showWithoutTime: false,
+    utcStart: '2026-10-05T12:00:00Z', utcEnd: '2026-10-05T13:00:00Z', calendarIds: { cal: true },
+    participants: null, alerts: null,
+    recurrenceRules: [{ '@type': 'RecurrenceRule', frequency: 'weekly' }],
+    recurrenceOverrides: { '2026-10-19T08:00:00': { title: 'Planning, budget' } },
+  } as unknown as CalendarEvent;
+  const occurrence = {
+    ...master, id: 'maaaaac', baseEventId: 'b', start: '2026-10-12T08:00:00', recurrenceId: '2026-10-12T08:00:00',
+    recurrenceIdTimeZone: 'America/New_York', utcStart: '2026-10-12T12:00:00Z', utcEnd: '2026-10-12T13:00:00Z',
+  } as CalendarEvent;
+
+  const updates = (change: Partial<CalendarEvent>): Partial<CalendarEvent> => ({
+    title: 'Planning', description: '', start: '2026-10-12T08:00:00', duration: 'PT1H', timeZone: 'America/New_York',
+    showWithoutTime: false, calendarIds: { cal: true }, recurrenceRules: master.recurrenceRules, recurrenceId: occurrence.recurrenceId,
+    ...change,
+  });
+  const editor = (when: EventEditorState['when'], change: Partial<EventEditorState> = {}): EventEditorState => ({
+    initialAttendees: [], attendees: [], when, ...change,
+  });
+  const unmoved = () => ({ allDay: false, start: getEventStartDate(occurrence), end: getEventEndDate(occurrence) });
+  // 08:00-09:00 on 12 October in Tokyo, as a display date.
+  const inTokyo = () => ({
+    allDay: false,
+    start: toDisplayDate(fromWallClock({ year: 2026, month: 10, day: 12, hour: 8, minute: 0, second: 0 }, 'Asia/Tokyo')),
+    end: toDisplayDate(fromWallClock({ year: 2026, month: 10, day: 12, hour: 9, minute: 0, second: 0 }, 'Asia/Tokyo')),
+  });
+  const context = { userEmail: 'me@example.org', userEmails: ['me@example.org'] };
+
+  it('keeps its zone and start when every occurrence gets a new title', () => {
+    const series = seriesUpdatesFromOccurrence(occurrence, master, updates({ title: 'Planning, room 2' }), editor(unmoved()), context);
+    expect(series).toEqual({ title: 'Planning, room 2' });
+  });
+
+  it('goes on at the same time in the zone the user picked, overrides on their keys', () => {
+    const series = seriesUpdatesFromOccurrence(
+      occurrence, master, updates({ timeZone: 'Asia/Tokyo' }), editor(inTokyo(), { timeZoneChanged: true }), context,
+    );
+    expect(series.timeZone).toBe('Asia/Tokyo');
+    expect(series.start ?? master.start).toBe('2026-10-05T08:00:00');
+    expect(series.recurrenceOverrides ?? master.recurrenceOverrides).toHaveProperty(['2026-10-19T08:00:00']);
+  });
+
+  it('moves with the clock when the user also changed the time', () => {
+    const when = inTokyo();
+    when.start = new Date(when.start.getTime() + 3_600_000);
+    when.end = new Date(when.end.getTime() + 3_600_000);
+    const series = seriesUpdatesFromOccurrence(
+      occurrence, master, updates({ timeZone: 'Asia/Tokyo', start: '2026-10-12T09:00:00' }), editor(when, { timeZoneChanged: true }), context,
+    );
+    expect(series).toMatchObject({ start: '2026-10-05T09:00:00', timeZone: 'Asia/Tokyo' });
+  });
+
+  it('starts "this and following" in the picked zone at the occurrence time', () => {
+    const data = followingSeriesData(occurrence, master, updates({ timeZone: 'Asia/Tokyo' }), master.recurrenceRules, {
+      editor: editor(inTokyo(), { timeZoneChanged: true }),
+      overrides: { '2026-10-19T08:00:00': { title: 'Planning, budget' } } as CalendarEvent['recurrenceOverrides'] & object,
+    });
+    expect(data).toMatchObject({ start: '2026-10-12T08:00:00', timeZone: 'Asia/Tokyo' });
+    expect(data.recurrenceOverrides).toHaveProperty(['2026-10-19T08:00:00']);
   });
 });

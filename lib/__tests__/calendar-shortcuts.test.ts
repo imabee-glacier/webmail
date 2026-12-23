@@ -13,11 +13,6 @@ function lookup(key: string): unknown {
 const pressed = (key: string, code = '') => ({ key, code, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false });
 
 describe('Calendar keyboard shortcuts', () => {
-  it('lists Calendar keys in the help modal', () => {
-    const rows = CALENDAR_SECTIONS.flatMap((s) => s.entries);
-    expect(rows.length).toBeGreaterThan(5);
-  });
-
   it('names every section and row with an existing string', () => {
     for (const section of CALENDAR_SECTIONS) {
       expect(typeof lookup(section.title), section.title).toBe('string');
@@ -55,8 +50,22 @@ describe('Calendar shortcuts with single keys off', () => {
     expect(calendarShortcutAction(pressed('ArrowLeft', 'ArrowLeft'), false)).toBe('prev');
     expect(calendarShortcutAction(pressed('ArrowRight', 'ArrowRight'), false)).toBe('next');
   });
+});
 
-  it('keeps letters by default', () => {
-    expect(calendarShortcutAction(pressed('t', 'KeyT'))).toBe('today');
+// #1714: the letter the key types, and `/` however the layout types it.
+describe('Calendar shortcuts on other layouts', () => {
+  it('takes the typed letter', () => {
+    // Colemak types t where a US keyboard has G, and g on its T.
+    expect(calendarShortcutAction(pressed('t', 'KeyG'))).toBe('today');
+    expect(calendarShortcutAction(pressed('g', 'KeyT'))).toBeNull();
+  });
+
+  it('keeps the US place on a non-Latin layout', () => {
+    expect(calendarShortcutAction(pressed('е', 'KeyT'))).toBe('today');
+  });
+
+  it('opens the search with / typed with Shift (AZERTY)', () => {
+    expect(calendarShortcutAction({ ...pressed('/', 'Period'), shiftKey: true })).toBe('search');
+    expect(calendarShortcutAction(pressed('!', 'Slash'))).toBeNull();
   });
 });

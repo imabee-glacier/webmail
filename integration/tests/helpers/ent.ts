@@ -10,13 +10,13 @@
  *   IT_JMAP_URL        the Stalwart server
  *   IT_ENT_PASSWORD    password of the ent-* accounts (vault "Stalwart test – ent-* throwaway accounts")
  *   IT_ADMIN_PASSWORD  the Bulwark server's admin password (vault "Bulwark dev rig – enterprise pack admin")
- *   IT_ENT_SERVER      label for screenshots and logs: 0.16 or 1.0
+ *   IT_ENT_SERVER      label for screenshots and logs, e.g. 1.0 or 1.2
  *   IT_ACCOUNT_USERS   ent-alice,ent-bob,ent-carol (the suite's global setup polls the first one)
  *
  * Setup goes through the admin API and JMAP, never through admin pages, so a
  * spec also runs against a build of main to show it can fail there.
  */
-import { type Browser, type BrowserContext, type Page, expect } from '@playwright/test';
+import { type Browser, type BrowserContext, type Page, expect, test } from '@playwright/test';
 import { existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -38,13 +38,17 @@ export const ENT = {
 } as const;
 
 /**
- * Call at the top of every ent spec: refuses to run without the passwords
- * or with the suite's accounts configured (the suite's global setup would
- * poll an account that doesn't exist and get this PC banned).
+ * Call at the top of every ent spec. Without the passwords the spec's tests
+ * are skipped: the suite's own run (integration/run-tests.sh, the nightly
+ * job) has no test servers, and an error here would stop that whole run
+ * before its first test. With them, it refuses to run with the suite's
+ * accounts configured (the suite's global setup would poll an account that
+ * doesn't exist and get this PC banned).
  */
 export function requireEntEnv(): void {
   if (!ENT_PASSWORD || !ADMIN_PASSWORD) {
-    throw new Error('Set IT_ENT_PASSWORD and IT_ADMIN_PASSWORD (use enterprise-rig/run-spec.sh) to run the ent specs');
+    test.skip(true, 'Set IT_ENT_PASSWORD and IT_ADMIN_PASSWORD (use enterprise-rig/run-spec.sh) to run the ent specs');
+    return;
   }
   const users = (process.env.IT_ACCOUNT_USERS ?? '').split(',').filter(Boolean);
   if (users.length === 0 || users.some((u) => !u.startsWith('ent-'))) {

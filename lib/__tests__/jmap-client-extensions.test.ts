@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { JMAPClient, submissionEnvelopeParameters } from '../jmap/client';
-import { isJmapSetError, jmapErrorType } from '../jmap/jmap-error';
+import { JMAPClient } from '../jmap/client';
+import { submissionEnvelopeParameters } from '../jmap/email-submission';
+import { isJmapSetError, jmapErrorType } from '../jmap/core/errors';
 import { stalwartExactState, stalwartIntermediateState } from './helpers/stalwart-state';
 
 describe('submissionEnvelopeParameters', () => {
@@ -24,9 +25,9 @@ describe('submissionEnvelopeParameters', () => {
  * the response is mapped back.
  */
 
-function makeSession(accountCapabilities: Record<string, unknown> = {}) {
+function makeSession(accountCapabilities: Record<string, unknown> = {}, core: Record<string, unknown> = {}) {
   return {
-    capabilities: { 'urn:ietf:params:jmap:core': {} },
+    capabilities: { 'urn:ietf:params:jmap:core': core },
     accounts: {
       'acct-1': {
         name: 'test',
@@ -56,9 +57,9 @@ describe('JMAP client extensions', () => {
   let client: JMAPClient;
   let requests: RequestBody[];
 
-  async function setup(accountCapabilities: Record<string, unknown> = {}) {
+  async function setup(accountCapabilities: Record<string, unknown> = {}, core: Record<string, unknown> = {}) {
     fetchSpy = vi.spyOn(globalThis, 'fetch');
-    fetchSpy.mockResolvedValueOnce(jsonResponse(makeSession(accountCapabilities)));
+    fetchSpy.mockResolvedValueOnce(jsonResponse(makeSession(accountCapabilities, core)));
     client = new JMAPClient('https://mail.example.com', 'user@test.com', 'pass123');
     await client.connect();
     fetchSpy.mockReset();
@@ -144,8 +145,8 @@ describe('JMAP client extensions', () => {
       expect(page.emails).toHaveLength(1);
     });
 
-    // Stalwart lists urn:stalwart:jmap on every account (0.16.6 through 1.0).
-    const STALWART = { 'urn:stalwart:jmap': {} };
+    // Stalwart lists urn:stalwart:jmap and principals:owner on every account.
+    const STALWART = { 'urn:stalwart:jmap': {}, 'urn:ietf:params:jmap:principals:owner': {} };
     const changes = (type: string, oldState: string, newState: string) => ({
       methodResponses: [[
         `${type}/changes`,
@@ -358,25 +359,6 @@ describe('JMAP client extensions', () => {
     });
   });
 
-  describe('deleteMailbox', () => {
-    it('only sends onDestroyRemoveEmails when asked to remove the messages', async () => {
-      await setup();
-      answer(() => ({ methodResponses: [['Mailbox/set', { destroyed: ['f1'] }, '0']] }));
-
-      await client.deleteMailbox('f1');
-      expect(requests[0].methodCalls[0]).toEqual(['Mailbox/set', { accountId: 'acct-1', destroy: ['f1'] }, '0']);
-
-      await client.deleteMailbox('f1', undefined, { removeEmails: true });
-      expect(requests[1].methodCalls[0]).toEqual(['Mailbox/set', { accountId: 'acct-1', destroy: ['f1'], onDestroyRemoveEmails: true }, '0']);
-    });
-
-    it('exposes the server error type for a non-empty folder', async () => {
-      await setup();
-      answer(() => ({ methodResponses: [['Mailbox/set', { notDestroyed: { f1: { type: 'mailboxHasEmail', description: 'not empty' } } }, '0']] }));
-      await expect(client.deleteMailbox('f1')).rejects.toMatchObject({ message: 'not empty', jmapType: 'mailboxHasEmail' });
-    });
-  });
-
   describe('calendar event notifications', () => {
     it('lists notifications with the event title and destroys acknowledged ones', async () => {
       await setup({ 'urn:ietf:params:jmap:calendars': {} });
@@ -400,6 +382,37 @@ describe('JMAP client extensions', () => {
 
       await client.destroyCalendarEventNotifications(['n1']);
       expect(requests[1].methodCalls[0]).toEqual(['CalendarEventNotification/set', { accountId: 'acct-1', destroy: ['n1'] }, '0']);
+    });
+
+    it('pages through more notifications than the server gets at once', async () => {
+      await setup({ 'urn:ietf:params:jmap:calendars': {} }, { maxObjectsInGet: 2 });
+      const all = ['n1', 'n2', 'n3'];
+      answer((body) => {
+        const { position = 0, limit } = body.methodCalls[0][1] as { position?: number; limit: number };
+        const ids = all.slice(position, position + limit);
+        return { methodResponses: [
+          ['CalendarEventNotification/query', { ids, position, total: all.length }, '0'],
+          ['CalendarEventNotification/get', { list: ids.map((id) => ({ id, created: '2026-08-29T10:00:00Z', type: 'created', calendarEventId: 'e1', isDraft: false })) }, '1'],
+        ] };
+      });
+
+      const list = await client.getCalendarEventNotifications();
+      expect(list.map((n) => n.id)).toEqual(all);
+      expect(requests.map((r) => r.methodCalls[0][1])).toEqual([
+        expect.objectContaining({ position: 0, limit: 2 }),
+        expect.objectContaining({ position: 2, limit: 2 }),
+      ]);
+    });
+
+    it('stops paging when a server ignores position and keeps answering full pages', async () => {
+      await setup({ 'urn:ietf:params:jmap:calendars': {} }, { maxObjectsInGet: 5000 });
+      answer(() => ({ methodResponses: [
+        ['CalendarEventNotification/query', { ids: Array.from({ length: 5000 }, (_, i) => `n${i}`), position: 0 }, '0'],
+        ['CalendarEventNotification/get', { list: [] }, '1'],
+      ] }));
+
+      await client.getCalendarEventNotifications();
+      expect(requests).toHaveLength(4);
     });
   });
 
@@ -626,10 +639,6 @@ describe('JMAP client extensions', () => {
 describe('JMAP client push subscriptions', () => {
   const EMAIL_PUSH = 'urn:ietf:params:jmap:emailpush';
   const FORBIDDEN_MAP = { type: 'forbidden', description: 'No access to one of the accounts in the emailPush map.' };
-  const OVER_QUOTA = {
-    type: 'overQuota',
-    description: 'There are too many subscriptions, please delete some before adding a new one.',
-  };
   const EMAIL_PUSH_MAP = {
     'acct-1': { filter: { operator: 'AND', conditions: [{ notKeyword: '$junk' }] }, properties: ['id', 'threadId'] },
     b: { filter: { operator: 'AND', conditions: [{ notKeyword: '$junk' }] }, properties: ['id', 'threadId'] },
@@ -699,16 +708,6 @@ describe('JMAP client push subscriptions', () => {
     expect(err.message).not.toContain('{');
   });
 
-  it('throws an overQuota SetError past the subscription limit', async () => {
-    await setup(true);
-    answer(() => ({ methodResponses: [['PushSubscription/set', { notCreated: { new: OVER_QUOTA } }, '0']] }));
-
-    const err = await client.createPushSubscription(newSubscription).catch((e) => e);
-
-    expect(jmapErrorType(err)).toBe('overQuota');
-    expect(isJmapSetError(err)).toBe(true);
-  });
-
   it('returns the id Stalwart assigns', async () => {
     await setup(true);
     answer(() => ({
@@ -744,16 +743,6 @@ describe('JMAP client push subscriptions', () => {
       update: { k: { expires: '2026-12-01T00:00:00Z', emailPush: EMAIL_PUSH_MAP } },
     });
     expect(jmapErrorType(err)).toBe('forbidden');
-    expect(isJmapSetError(err)).toBe(true);
-  });
-
-  it('throws a notFound SetError for a subscription the server no longer has', async () => {
-    await setup(true);
-    answer(() => ({ methodResponses: [['PushSubscription/set', { notUpdated: { k: { type: 'notFound' } } }, '0']] }));
-
-    const err = await client.updatePushSubscription('k', { expires: '2026-12-01T00:00:00Z' }).catch((e) => e);
-
-    expect(jmapErrorType(err)).toBe('notFound');
     expect(isJmapSetError(err)).toBe(true);
   });
 

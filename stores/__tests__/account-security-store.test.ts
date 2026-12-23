@@ -9,6 +9,10 @@ vi.mock('@/lib/stalwart/jmap-passthrough', () => ({
   },
 }));
 
+// The passthrough check reads the server config; without this it waits for
+// a real fetch to fail.
+vi.mock('@/hooks/use-config', () => ({ fetchConfig: async () => ({}) }));
+
 const updateBasicPassword = vi.fn(async (_password: string) => {});
 const auth = vi.hoisted(() => ({ isDemoMode: false }));
 
@@ -136,14 +140,14 @@ describe('account-security-store', () => {
   });
 
   describe('fetchCryptoInfo', () => {
-    it('reads encryption type from encryptionAtRest.@type', async () => {
+    it('reads a type it does not know as Disabled', async () => {
       mockedJmap.mockResolvedValueOnce([
         ['x:AccountSettings/get', { list: [{ encryptionAtRest: { '@type': 'Aes256' } }] }, '0'],
       ]);
 
       await useAccountSecurityStore.getState().fetchCryptoInfo();
 
-      expect(useAccountSecurityStore.getState().encryptionConfig.type).toBe('Aes256');
+      expect(useAccountSecurityStore.getState().encryptionConfig.type).toBe('Disabled');
     });
 
     it('defaults to Disabled when @type is missing or unknown', async () => {
@@ -154,6 +158,121 @@ describe('account-security-store', () => {
       await useAccountSecurityStore.getState().fetchCryptoInfo();
 
       expect(useAccountSecurityStore.getState().encryptionConfig.type).toBe('Disabled');
+    });
+
+    it('reads the Enabled type', async () => {
+      mockedJmap.mockResolvedValueOnce([
+        ['x:AccountSettings/get', { list: [{ encryptionAtRest: { '@type': 'Enabled', publicKey: 'k1', headerProtection: 'noConfidentiality' } }] }, '0'],
+      ]);
+
+      await useAccountSecurityStore.getState().fetchCryptoInfo();
+
+      expect(useAccountSecurityStore.getState().encryptionConfig).toMatchObject({ type: 'Enabled', publicKeyId: 'k1' });
+    });
+  });
+
+  // Answers each method call from a handler, so a test can play a server.
+  type Call = [string, Record<string, unknown>, string];
+  function serve(handlers: Record<string, (args: Record<string, unknown>) => unknown>) {
+    mockedJmap.mockImplementation(async (calls: Call[]) =>
+      calls.map(([method, args, id]) => [method, handlers[method]?.(args) ?? { ids: [], list: [] }, id]),
+    );
+  }
+  const sentCalls = (method: string) =>
+    mockedJmap.mock.calls.flatMap(([calls]) => (calls as Call[]).filter((c) => c[0] === method).map((c) => c[1]));
+
+  describe('createPublicKey', () => {
+    it('leaves out emailAddresses, which Stalwart 1.1.0 sets from the key', async () => {
+      serve({ 'x:PublicKey/set': () => ({ created: { new1: { id: 'pk1' } } }) });
+
+      const id = await useAccountSecurityStore.getState().createPublicKey({ description: 'Mine', key: 'ARMORED' });
+
+      expect(id).toBe('pk1');
+      const create = (sentCalls('x:PublicKey/set')[0].create as Record<string, Record<string, unknown>>).new1;
+      expect(create).toEqual({ description: 'Mine', key: 'ARMORED' });
+    });
+
+    it('still sends addresses when the caller names some', async () => {
+      serve({ 'x:PublicKey/set': () => ({ created: { new1: { id: 'pk1' } } }) });
+
+      await useAccountSecurityStore.getState().createPublicKey({ description: 'Mine', key: 'ARMORED', emailAddresses: ['a@example.com'] });
+
+      const create = (sentCalls('x:PublicKey/set')[0].create as Record<string, Record<string, unknown>>).new1;
+      expect(create.emailAddresses).toEqual({ 'a@example.com': true });
+    });
+
+    const serverSetRefused = (properties: string[]) => ({
+      notCreated: { new1: { type: 'invalidPatch', description: 'Cannot modify server set property', properties } },
+    });
+    const sentCreates = () =>
+      sentCalls('x:PublicKey/set').map((args) => (args.create as Record<string, Record<string, unknown>>).new1);
+
+    it('drops addresses and expiry once when Stalwart refuses them as server-set', async () => {
+      serve({
+        'x:PublicKey/set': (args) => {
+          const create = (args.create as Record<string, Record<string, unknown>>).new1;
+          // Like Stalwart 1.1.0, name only the first server-set property sent.
+          const sent = ['emailAddresses', 'expiresAt'].filter((p) => p in create);
+          return sent.length ? serverSetRefused(sent.slice(0, 1)) : { created: { new1: { id: 'pk1' } } };
+        },
+      });
+
+      const id = await useAccountSecurityStore.getState().createPublicKey({
+        description: 'Mine', key: 'ARMORED', emailAddresses: ['a@example.com'], expiresAt: '2030-01-01T00:00:00Z',
+      });
+
+      expect(id).toBe('pk1');
+      expect(sentCreates()).toEqual([
+        { description: 'Mine', key: 'ARMORED', emailAddresses: { 'a@example.com': true }, expiresAt: '2030-01-01T00:00:00Z' },
+        { description: 'Mine', key: 'ARMORED' },
+      ]);
+    });
+
+    it('does not retry when another property is refused', async () => {
+      serve({ 'x:PublicKey/set': () => serverSetRefused(['key']) });
+
+      await expect(
+        useAccountSecurityStore.getState().createPublicKey({ description: 'Mine', key: 'ARMORED', expiresAt: '2030-01-01T00:00:00Z' }),
+      ).rejects.toThrow('Cannot modify server set property');
+      expect(sentCreates()).toHaveLength(1);
+    });
+  });
+
+  describe('updateEncryptionAtRest', () => {
+    const sentTypes = () =>
+      sentCalls('x:AccountSettings/set').map(
+        (args) => ((args.update as Record<string, Record<string, Record<string, unknown>>>).singleton.encryptionAtRest)['@type'],
+      );
+
+    it('sends Enabled with the key', async () => {
+      serve({ 'x:AccountSettings/set': () => ({ updated: { singleton: null } }) });
+
+      await useAccountSecurityStore.getState().updateEncryptionAtRest({ type: 'Enabled', publicKeyId: 'pk1' });
+
+      expect(sentTypes()).toEqual(['Enabled']);
+      const enc = (sentCalls('x:AccountSettings/set')[0].update as Record<string, Record<string, unknown>>).singleton.encryptionAtRest;
+      expect(enc).toEqual({ '@type': 'Enabled', publicKey: 'pk1', encryptOnAppend: false, allowSpamTraining: false });
+    });
+
+    it('does not retry other refusals and reports the server message', async () => {
+      serve({
+        'x:AccountSettings/set': () => ({
+          notUpdated: { singleton: { type: 'invalidProperties', description: 'The selected public key does not exist.', properties: ['encryptionAtRest'] } },
+        }),
+      });
+
+      await expect(
+        useAccountSecurityStore.getState().updateEncryptionAtRest({ type: 'Enabled', publicKeyId: 'missing' }),
+      ).rejects.toThrow('The selected public key does not exist.');
+      expect(sentTypes()).toEqual(['Enabled']);
+    });
+
+    it('sends Disabled as is', async () => {
+      serve({ 'x:AccountSettings/set': () => ({ updated: { singleton: null } }) });
+
+      await useAccountSecurityStore.getState().updateEncryptionAtRest({ type: 'Disabled' });
+
+      expect(sentTypes()).toEqual(['Disabled']);
     });
   });
 
@@ -450,6 +569,76 @@ describe('account-security-store', () => {
       await expect(
         useAccountSecurityStore.getState().createAppPassword({ description: 'x' })
       ).rejects.toThrow(/did not return/i);
+    });
+
+    // Stalwart 1.1/1.2 with an OAuth session that lacks the "full" scope (#1853).
+    const refusal = (names: string) => [
+      'x:AppPassword/set',
+      { notCreated: { new: { type: 'forbidden', description: `You are not authorized to grant permissions: ${names}` } } },
+      '0',
+    ];
+    const authInfo = [
+      ['x:AccountPassword/get', { list: [{ otpAuth: {} }] }, '0'],
+      ['x:AppPassword/query', { ids: [] }, '1'],
+      ['x:ApiKey/query', { ids: [] }, '2'],
+    ];
+
+    it('leaves out the permissions the session may not grant and asks again', async () => {
+      mockedJmap
+        .mockResolvedValueOnce([refusal('interactAi, sysArchivedItemQuery, sysArchivedItemDestroy, sysArchivedItemUpdate, sysArchivedItemGet')])
+        .mockResolvedValueOnce([['x:AppPassword/set', { created: { new: { id: 'p', secret: 's' } } }, '0']])
+        .mockResolvedValueOnce(authInfo);
+
+      const result = await useAccountSecurityStore.getState().createAppPassword({ description: 'Phone' });
+
+      expect(result).toEqual({ id: 'p', secret: 's' });
+      expect(mockedJmap.mock.calls[0][0][0][1].create.new).toEqual({ description: 'Phone' });
+      expect(mockedJmap.mock.calls[1][0][0][1].create.new).toEqual({
+        description: 'Phone',
+        permissions: {
+          '@type': 'Disable',
+          permissions: {
+            interactAi: true, sysArchivedItemQuery: true, sysArchivedItemDestroy: true,
+            sysArchivedItemUpdate: true, sysArchivedItemGet: true,
+          },
+        },
+      });
+      expect(useAccountSecurityStore.getState().error).toBeNull();
+    });
+
+    it('keeps asking while the server names more than five', async () => {
+      mockedJmap
+        .mockResolvedValueOnce([refusal('a1, a2, a3, a4, a5 and 2 more')])
+        .mockResolvedValueOnce([refusal('a6, a7')])
+        .mockResolvedValueOnce([['x:AppPassword/set', { created: { new: { id: 'p', secret: 's' } } }, '0']])
+        .mockResolvedValueOnce(authInfo);
+
+      await useAccountSecurityStore.getState().createAppPassword({ description: 'Phone' });
+
+      expect(Object.keys(mockedJmap.mock.calls[2][0][0][1].create.new.permissions.permissions))
+        .toEqual(['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7']);
+    });
+
+    it('gives up when the server refuses the same permissions again', async () => {
+      mockedJmap
+        .mockResolvedValueOnce([refusal('interactAi')])
+        .mockResolvedValueOnce([refusal('interactAi')]);
+
+      await expect(
+        useAccountSecurityStore.getState().createAppPassword({ description: 'x' })
+      ).rejects.toThrow('You are not authorized to grant permissions: interactAi');
+      expect(mockedJmap).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not ask again after any other refusal', async () => {
+      mockedJmap.mockResolvedValueOnce([
+        ['x:AppPassword/set', { notCreated: { new: { type: 'forbidden', description: 'Too many app passwords' } } }, '0'],
+      ]);
+
+      await expect(
+        useAccountSecurityStore.getState().createAppPassword({ description: 'x' })
+      ).rejects.toThrow('Too many app passwords');
+      expect(mockedJmap).toHaveBeenCalledTimes(1);
     });
   });
 

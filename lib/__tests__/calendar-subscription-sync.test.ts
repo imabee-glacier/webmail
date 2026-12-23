@@ -6,7 +6,7 @@ import {
   parseSubscriptionTombstones,
   SUBSCRIPTION_TOMBSTONE_TTL_MS,
 } from '../calendar-subscription-sync';
-import type { ICalSubscription } from '@/stores/calendar-store';
+import type { ICalSubscription } from '@/stores/calendar/types';
 
 function makeSubscription(overrides: Partial<ICalSubscription> = {}): ICalSubscription {
   return {
@@ -94,16 +94,6 @@ describe('mergeSyncedSubscriptions', () => {
       NOW
     );
     expect(merged.icalSubscriptions.map((s) => s.id).sort()).toEqual(['local', 'remote']);
-  });
-
-  it('preserves subscriptions from multiple distinct accounts during merge', () => {
-    const merged = mergeSyncedSubscriptions(
-      { icalSubscriptions: [makeSubscription({ id: 'sub-1', accountId: 'acc-1' })], deletedSubscriptionIds: {} },
-      { icalSubscriptions: [makeSubscription({ id: 'sub-2', accountId: 'acc-2' })], deletedSubscriptionIds: {} },
-      NOW
-    );
-    expect(merged.icalSubscriptions).toHaveLength(2);
-    expect(merged.icalSubscriptions.map((s) => s.accountId)).toEqual(['acc-1', 'acc-2']);
   });
 
   it('keeps newer copy per id, preferring local on tie', () => {

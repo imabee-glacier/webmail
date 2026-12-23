@@ -66,8 +66,6 @@ vi.mock('@/stores/auth-store', () => ({
 }));
 const store = vi.hoisted(() => ({ fetched: null as Record<string, unknown> | null, fetchEmailContent: vi.fn() }));
 vi.mock('@/stores/email-store', () => ({
-  // Where the viewer downloads parts from; not what this file tests.
-  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client }),
   useEmailStore: selectorStore({
     // An own-folder message is read through the store, not by account.
     fetchEmailContent: async (client: unknown, id: string) => {
@@ -80,9 +78,18 @@ vi.mock('@/stores/email-store', () => ({
     moveToMailbox: async () => {},
     setEmailKeywordsLocal: () => {},
     mailboxes: [],
+    accountMailboxes: {},
+    accountSharedMailboxes: {
+      'userb@v10': [{ id: 'c:d', accountId: 'c', accountName: 'team@example.org', isShared: true }],
+    },
     emails: [],
     selectedEmail: null,
   }),
+}));
+vi.mock('@/stores/email/routing', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  // Where the viewer downloads parts from; not what this file tests.
+  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client }),
 }));
 vi.mock('@/stores/identity-store', () => ({
   useIdentityStore: selectorStore({ identities: [{ id: 'b', email: 'team@example.org', name: 'Team' }] }),
@@ -274,6 +281,7 @@ describe('Pro email view - replying and forwarding', () => {
     (viewerProps.current![action] as () => void)();
 
     expect(openComposeTab.mock.calls[0][0]).toMatchObject({
+      replyTo: { sharedMailboxEmail: 'team@example.org' },
       sourceEmailId: 'eaaaaab',
       sourceEmailSource: { clientAccountId: 'userb@v10', accountId: 'c' },
     });

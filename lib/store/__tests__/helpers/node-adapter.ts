@@ -17,6 +17,7 @@ export function openFileStore(file: string): StorageAdapter {
 function adapterFor(db: DatabaseSync): StorageAdapter {
   const tx = { depth: 0 };
   const prepared = new Map<string, ReturnType<DatabaseSync['prepare']>>();
+  const runPrepared = new Map<string, ReturnType<DatabaseSync['prepare']>>();
   const statement = (sql: string) => {
     let stmt = prepared.get(sql);
     if (!stmt) {
@@ -25,10 +26,23 @@ function adapterFor(db: DatabaseSync): StorageAdapter {
     }
     return stmt;
   };
+  // Node 26's node:sqlite throws ERR_OUT_OF_RANGE on run() when FTS5 deletes
+  // update internal shadow-table rowids above Number.MAX_SAFE_INTEGER unless
+  // readBigInts is enabled. Keeping run() statements separate ensures all()/get()
+  // still return plain JS numbers.
+  const runStatement = (sql: string) => {
+    let stmt = runPrepared.get(sql);
+    if (!stmt) {
+      stmt = db.prepare(sql);
+      stmt.setReadBigInts(true);
+      runPrepared.set(sql, stmt);
+    }
+    return stmt;
+  };
   return {
     exec: (sql) => db.exec(sql),
     run: (sql, params = []) => {
-      const result = statement(sql).run(...(params as SQLInputValue[]));
+      const result = runStatement(sql).run(...(params as SQLInputValue[]));
       return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) };
     },
     all: <T extends object = SqlRow>(sql: string, params: readonly SqlValue[] = []) => statement(sql).all(...(params as SQLInputValue[])) as T[],

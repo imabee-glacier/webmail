@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEvent, fireEvent, render, screen } from '@testing-library/react';
 import { ProTabBar, revealInStrip } from '@/components/pro/pro-tab-bar';
-import { PRO_TAB_DRAG_MIME, EMAIL_IDS_DRAG_MIME } from '@/components/pro/pro-shell-drop';
+import { PRO_TAB_DRAG_MIME } from '@/components/pro/pro-shell-drop';
+import { EMAIL_IDS_DRAG_MIME, EMAIL_SOURCES_DRAG_MIME } from '@/lib/email-drag-payload';
 import { useProTabStore, type ProTab } from '@/stores/pro-tab-store';
 
 /** jsdom's built-in DataTransfer doesn't fully support setData/getData in synthetic drag events. */
@@ -101,14 +102,13 @@ describe('ProTabBar (per-pane strip)', () => {
     const dt = new MockDataTransfer();
     fireEvent.dragStart(calEl, { dataTransfer: dt });
     expect(dt.getData(PRO_TAB_DRAG_MIME)).toBe('cal');
-    // jsdom rects are all-zero, so clientX 0 is not < left+width/2 -> 'after'
-    // is irrelevant here; drop directly with the recorded payload.
-    fireEvent.dragOver(homeEl, { dataTransfer: dt, clientX: 0 });
+    // Over the left half of the first tab: the dragged one goes before it.
+    homeEl.getBoundingClientRect = () => ({ left: 0, right: 100, top: 0, bottom: 36, width: 100, height: 36, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    const over = createEvent.dragOver(homeEl, { dataTransfer: dt });
+    Object.defineProperty(over, 'clientX', { value: 10 });
+    fireEvent(homeEl, over);
     fireEvent.drop(homeEl, { dataTransfer: dt });
-    const order = useProTabStore.getState().tabs.map((t) => t.id);
-    expect(order.indexOf('cal')).toBeLessThan(order.indexOf('home-mail') + 2);
-    expect(order).toContain('cal');
-    expect(order).toContain('home-mail');
+    expect(useProTabStore.getState().tabs.filter((t) => t.paneId === 'main').map((t) => t.id)).toEqual(['cal', 'home-mail']);
   });
 
   it('dropping a tab from the other pane onto this strip moves it across panes', () => {
@@ -131,7 +131,7 @@ describe('ProTabBar (per-pane strip)', () => {
     expect(s.splitOrientation).toBeNull();
   });
 
-  it('dropping dragged emails on the strip reports their ids', () => {
+  it('dropping dragged emails on the strip reports their separate sources even when ids repeat', () => {
     const onEmailDrop = vi.fn();
     render(
       <ProTabBar
@@ -145,9 +145,17 @@ describe('ProTabBar (per-pane strip)', () => {
       />,
     );
     const dt = new MockDataTransfer();
-    dt.setData(EMAIL_IDS_DRAG_MIME, JSON.stringify(['m1', 'm2']));
-    fireEvent.drop(screen.getAllByRole('tab')[0], { dataTransfer: dt });
-    expect(onEmailDrop).toHaveBeenCalledWith(['m1', 'm2']);
+    const sources = [
+      { emailId: 'm1', clientAccountId: 'login-a', accountId: 'primary' },
+      { emailId: 'm1', clientAccountId: 'login-b', accountId: 'primary' },
+    ];
+    dt.setData(EMAIL_IDS_DRAG_MIME, JSON.stringify(['m1', 'm1']));
+    const tab = screen.getAllByRole('tab')[0];
+    expect(fireEvent.drop(tab, { dataTransfer: dt })).toBe(false);
+    expect(onEmailDrop).not.toHaveBeenCalled();
+    dt.setData(EMAIL_SOURCES_DRAG_MIME, JSON.stringify(sources));
+    fireEvent.drop(tab, { dataTransfer: dt });
+    expect(onEmailDrop).toHaveBeenCalledWith(sources);
   });
 
   it("marks the focused pane's active tab with the accent edge", () => {

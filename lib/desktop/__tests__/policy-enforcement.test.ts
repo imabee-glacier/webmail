@@ -2,6 +2,10 @@
  * @vitest-environment node
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { NextRequest } from 'next/server';
 import type { ServerPolicy } from '../policy-schema';
 
@@ -53,7 +57,6 @@ vi.mock('@/lib/admin/plugin-dev', () => ({
   getDevPlugin: async () => null,
   readDevBundle: async () => '',
 }));
-vi.mock('@/lib/admin/plugin-signing', () => ({ signBytes: async () => 'sig' }));
 vi.mock('@/lib/admin/plugin-approvals', async (original) => ({
   ...(await original<object>()),
   decideApproval: vi.fn(async (pluginId: string) => { registry.decided.push(pluginId); return { pluginId, bundleHash: 'a'.repeat(64), status: 'approved' }; }),
@@ -100,10 +103,19 @@ function jsonRequest(url: string, method: string, body: unknown) {
   });
 }
 
+let configDir: string;
+
 beforeEach(() => {
+  configDir = mkdtempSync(path.join(tmpdir(), 'bw-policy-'));
+  vi.stubEnv('ADMIN_CONFIG_DIR', configDir);
+  vi.stubEnv('PLUGIN_SIGNING_KEY_FILE', '');
+  vi.stubEnv('PLUGIN_SIGNING_PQ_KEY_FILE', '');
   vi.stubEnv('NEXT_PUBLIC_BULWARK_DESKTOP', '1');
   vi.resetModules();
-  registry.plugins = [{ id: 'kept', name: 'Kept', version: '1.0.0', enabled: true, frameOrigins: ['https://kept.example'] }, { id: 'other', name: 'Other', version: '1.0.0', enabled: true, frameOrigins: ['https://other.example'] }];
+  registry.plugins = [
+    { id: 'kept', name: 'Kept', version: '1.0.0', enabled: true, permissions: [], frameOrigins: ['https://kept.example'] },
+    { id: 'other', name: 'Other', version: '1.0.0', enabled: true, permissions: [], frameOrigins: ['https://other.example'] },
+  ];
   registry.saved = [];
   registry.decided = [];
   registry.updated = [];
@@ -112,6 +124,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  rmSync(configDir, { recursive: true, force: true });
   setPolicy(undefined);
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -166,6 +179,12 @@ describe.each(['off', 'allowlist'] as const)('with PluginsMode %s and the plugin
   });
 
   it('its frame origins are not in the CSP', async () => {
+    // Both are signed as an install signs them; only the policy may leave one out.
+    const { signForInstall, storeSignatures } = await import('@/lib/admin/plugin-bundle-signatures');
+    for (const plugin of registry.plugins) {
+      plugin.bundleHash = createHash('sha256').update('code').digest('hex');
+      await storeSignatures(plugin.id as string, await signForInstall(plugin as { id: string; version: string }, 'code'));
+    }
     delete (globalThis as unknown as Record<symbol, unknown>)[Symbol.for('bulwark.admin.cspFrameOrigins')];
     const { getEnabledPluginFrameOrigins } = await import('@/lib/admin/csp-frame-origins');
     const origins = await getEnabledPluginFrameOrigins();

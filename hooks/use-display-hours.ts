@@ -16,6 +16,8 @@ interface UseDisplayHoursOptions {
   /** The sticky header above the hour rows, whose height the rows don't get. */
   headerRef?: RefObject<HTMLElement | null>;
   revealAt?: RevealTime | null;
+  /** True while the pane is hidden (an inactive Pro tab): its height is then not measured (#1762). */
+  isHidden?: () => boolean;
 }
 
 /** Room above an hour line for the label centred on it, in pixels. */
@@ -40,7 +42,7 @@ export function fillHourHeight(min: number, available: number, hourCount: number
  * place when the range or the row height changes underneath it. Rows fill
  * the pane when the hours are fewer than it has room for.
  */
-export function useDisplayHours({ scrollRef, minHourHeight, headerRef, revealAt }: UseDisplayHoursOptions) {
+export function useDisplayHours({ scrollRef, minHourHeight, headerRef, revealAt, isHidden }: UseDisplayHoursOptions) {
   const limitHours = useSettingsStore((s) => s.calendarLimitHours);
   const startHour = useSettingsStore((s) => s.calendarDayStartHour);
   const endHour = useSettingsStore((s) => s.calendarDayEndHour);
@@ -59,6 +61,7 @@ export function useDisplayHours({ scrollRef, minHourHeight, headerRef, revealAt 
     const root = scrollRef.current;
     if (!root) return;
     const measure = () => {
+      if (isHidden?.()) return;
       const headerHeight = headerRef?.current?.offsetHeight ?? 0;
       setAvailable(Math.max(0, root.clientHeight - headerHeight));
       // Where an event's title sticks while its block runs above the visible
@@ -71,7 +74,7 @@ export function useDisplayHours({ scrollRef, minHourHeight, headerRef, revealAt 
     observer.observe(root);
     if (headerRef?.current) observer.observe(headerRef.current);
     return () => observer.disconnect();
-  }, [scrollRef, headerRef]);
+  }, [scrollRef, headerRef, isHidden]);
   const hourHeight = fillHourHeight(minHourHeight, available, hourCount);
 
   // Opens an hour before now, once. Rows of any other height than the
@@ -126,16 +129,49 @@ export function useDisplayHours({ scrollRef, minHourHeight, headerRef, revealAt 
   useEffect(() => {
     if (!revealAt) return;
     const { minutes } = revealAt;
+    const bringIntoView = () => {
+      const root = scrollRef.current;
+      if (!root) return;
+      // The rows as drawn now: the range or the row height may have changed since.
+      const { startMinutes, hourHeight: height } = renderedRef.current;
+      const top = ((minutes - startMinutes) / 60) * height;
+      if (top < root.scrollTop || top > root.scrollTop + root.clientHeight - 2 * height) {
+        root.scrollTop = Math.max(0, top - height / 2);
+      }
+    };
     if (minutes < hours.startMinutes || minutes >= hours.endMinutes) {
       revealMinutes(minutes);
-      return;
+    } else {
+      bringIntoView();
     }
+    // Closing the editor moves the grid once more right after this, which
+    // left the saved event out of sight (an event at 07:00, the view from
+    // 13:00). Look again after the next two frames, unless the user scrolls
+    // in between.
+    if (typeof requestAnimationFrame !== "function") return;
     const root = scrollRef.current;
-    if (!root) return;
-    const top = ((minutes - hours.startMinutes) / 60) * hourHeight;
-    if (top < root.scrollTop || top > root.scrollTop + root.clientHeight - 2 * hourHeight) {
-      root.scrollTop = Math.max(0, top - hourHeight / 2);
-    }
+    let userScrolled = false;
+    const onUserScroll = () => { userScrolled = true; };
+    const stopWatching = () => {
+      root?.removeEventListener?.("wheel", onUserScroll);
+      root?.removeEventListener?.("touchmove", onUserScroll);
+      root?.removeEventListener?.("keydown", onUserScroll);
+    };
+    root?.addEventListener?.("wheel", onUserScroll, { passive: true });
+    root?.addEventListener?.("touchmove", onUserScroll, { passive: true });
+    root?.addEventListener?.("keydown", onUserScroll);
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => {
+        stopWatching();
+        if (!userScrolled) bringIntoView();
+      });
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+      stopWatching();
+    };
     // Only a new request moves the grid, not a change of range under it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revealNonce]);

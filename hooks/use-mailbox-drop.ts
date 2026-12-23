@@ -3,16 +3,20 @@
 import { useCallback, useState, DragEvent } from "react";
 import { useTranslations } from "next-intl";
 import { Mailbox, Email } from "@/lib/jmap/types";
-import { useEmailStore, isAggregateListView, restoreBatchesFor, type EmailRestoreBatch, type CrossAccountMoveReceipt } from "@/stores/email-store";
+import { useEmailStore } from "@/stores/email-store";
+import { isAggregateListView, mailboxesInView } from "@/stores/email/routing";
+import { restoreBatchesFor } from "@/stores/email/restore-points";
+import { type EmailRestoreBatch, type CrossAccountMoveReceipt } from "@/stores/email/types";
 import { useShallow } from "zustand/react/shallow";
 import { emailKeyFor } from "@/lib/thread-utils";
 import { useAuthStore } from "@/stores/auth-store";
 import { useDragDropContext } from "@/contexts/drag-drop-context";
 import { dragDropHooks } from "@/lib/plugin-hooks";
 import { toast } from "@/stores/toast-store";
-import { getMailboxPath } from "@/lib/utils";
+import { getMailboxPath } from "@/lib/mailbox-tree";
 import { batchToastTitle, selectionRowCount } from "@/lib/selection-toast";
 import { useSettingsStore } from "@/stores/settings-store";
+import { dropRowAction } from "@/lib/conversation-row";
 
 /**
  * Returns the source accountId for an email being dragged. In unified view
@@ -63,15 +67,16 @@ export function useMailboxDrop({ mailbox, accountId, onDropComplete, onSuccess, 
   const tRoot = useTranslations();
   const [isOver, setIsOver] = useState(false);
   const { client } = useAuthStore(useShallow((state) => ({ client: state.client })));
-  const { moveEmailsToMailbox, crossAccountMoveEmails, selectedEmailKeys, clearSelection, refreshCurrentMailbox, mailboxes } = useEmailStore(useShallow((state) => ({
+  // The selection is read when something is dropped, not subscribed to: a new
+  // selection (every folder switch makes one) drew every folder row again.
+  const { moveEmailsToMailbox, crossAccountMoveEmails, clearSelection, refreshCurrentMailbox, mailboxes } = useEmailStore(useShallow((state) => ({
     moveEmailsToMailbox: state.moveEmailsToMailbox,
     crossAccountMoveEmails: state.crossAccountMoveEmails,
-    selectedEmailKeys: state.selectedEmailKeys,
     clearSelection: state.clearSelection,
     refreshCurrentMailbox: state.refreshCurrentMailbox,
     mailboxes: state.mailboxes,
   })));
-  const { isDragging, sourceMailboxId, draggedEmails, endDrag, markDropped } = useDragDropContext();
+  const { isDragging, sourceMailboxId, draggedEmails: dragged, rowFor, endDrag, markDropped } = useDragDropContext();
 
   // Determine if this is a valid drop target
   const isValidTarget = useCallback(() => {
@@ -135,7 +140,23 @@ export function useMailboxDrop({ mailbox, accountId, onDropComplete, onSuccess, 
         return;
       }
 
-      const emailIds: string[] = JSON.parse(emailIdsJson);
+      let emailIds: string[] = JSON.parse(emailIdsJson);
+      // Conversation rows dropped on Archive or Junk: what the row's Archive
+      // or Spam takes, so the user's Sent copies stay in Sent
+      // (lib/conversation-row.ts).
+      const action = dropRowAction(mailbox.role);
+      let draggedEmails = dragged;
+      if (rowFor && action !== "move") {
+        const taken = new Set(rowFor(action).map(emailKeyFor));
+        draggedEmails = dragged.filter((em) => taken.has(emailKeyFor(em)));
+        const ids = new Set(draggedEmails.map((em) => em.id));
+        emailIds = emailIds.filter((id) => ids.has(id));
+        if (emailIds.length === 0) {
+          toast.info(tRoot(action === "archive" ? "notifications.archive_own_copies" : "notifications.spam_own_copies", { count: dragged.length }));
+          endDrag();
+          return;
+        }
+      }
       markDropped();
 
       // The local account the folder belongs to: the one whose list it is in.
@@ -174,7 +195,9 @@ export function useMailboxDrop({ mailbox, accountId, onDropComplete, onSuccess, 
         //      no atomic Email/set across accounts, even via the same client.
         //   2. Destination is a primary mailbox on a different connected local
         //      account than the source — the historical multi-account case.
-        const sourceMb = useEmailStore.getState().mailboxes.find(mb => mb.id === sourceMailboxId);
+        // The folder on screen, in the list of the login on screen (the
+        // browsed one's): the same id is another folder in the active login's.
+        const sourceMb = mailboxesInView(useEmailStore.getState()).find(mb => mb.id === sourceMailboxId);
         const sourceJmapAccountId = sourceMb?.accountId;
         const destJmapAccountId = mailbox.accountId;
         const sourceAccountIds = Array.from(bySource.keys());
@@ -220,6 +243,7 @@ export function useMailboxDrop({ mailbox, accountId, onDropComplete, onSuccess, 
 
       // Clear selection if any selected emails were moved. The selection is
       // keyed by owning account, so compare the dragged emails, not their ids.
+      const { selectedEmailKeys } = useEmailStore.getState();
       if (draggedEmails.some(em => selectedEmailKeys.has(emailKeyFor(em)))) {
         clearSelection();
       }
@@ -261,7 +285,7 @@ export function useMailboxDrop({ mailbox, accountId, onDropComplete, onSuccess, 
     } finally {
       endDrag();
     }
-  }, [client, mailbox, accountId, mailboxes, isValidTarget, moveEmailsToMailbox, crossAccountMoveEmails, draggedEmails, sourceMailboxId, selectedEmailKeys, clearSelection, refreshCurrentMailbox, endDrag, markDropped, onDropComplete, onSuccess, onError, tListExtra, tRoot]);
+  }, [client, mailbox, accountId, mailboxes, isValidTarget, moveEmailsToMailbox, crossAccountMoveEmails, dragged, rowFor, sourceMailboxId, clearSelection, refreshCurrentMailbox, endDrag, markDropped, onDropComplete, onSuccess, onError, tListExtra, tRoot]);
 
   const valid = isValidTarget();
 

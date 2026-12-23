@@ -7,7 +7,10 @@ import {
   getPublicKeyBase64,
   invalidatePluginSigningCache,
   signBytes,
+  signPrivilegedFrameBundle,
+  verifyBytes,
 } from '../plugin-signing';
+import { FRAME_BUNDLE_SIGNATURE_PREFIX } from '@/lib/plugin-sandbox/protocol';
 
 let dir: string;
 
@@ -30,14 +33,18 @@ function privateKeyPem(type: 'ed25519' | 'rsa' = 'ed25519'): string {
 }
 
 describe('plugin signing key storage', () => {
-  it('loads an external Ed25519 PKCS#8 key without touching it or the config directory', async () => {
+  it('loads external keys without touching them or the config directory', async () => {
     const keyPath = path.join(dir, 'secrets', 'plugin-signing.pem');
+    const pqKeyPath = path.join(dir, 'secrets', 'plugin-signing-pq.key');
     const configDir = path.join(dir, 'immutable-config');
     await mkdir(path.dirname(keyPath));
     const pem = privateKeyPem();
     await writeFile(keyPath, pem, { mode: 0o400 });
+    const pqKey = `{"alg":"mldsa65-ed25519","secretKey":"${Buffer.alloc(64, 7).toString('base64')}"}`;
+    await writeFile(pqKeyPath, pqKey, { mode: 0o400 });
     const before = await stat(keyPath);
     vi.stubEnv('PLUGIN_SIGNING_KEY_FILE', keyPath);
+    vi.stubEnv('PLUGIN_SIGNING_PQ_KEY_FILE', pqKeyPath);
     vi.stubEnv('ADMIN_CONFIG_DIR', configDir);
     vi.stubEnv('ADMIN_CONFIG_READONLY', 'true');
 
@@ -50,6 +57,7 @@ describe('plugin signing key storage', () => {
     const after = await stat(keyPath);
     expect(after.mode).toBe(before.mode);
     expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(await readFile(pqKeyPath, 'utf8')).toBe(pqKey);
     await expect(access(configDir)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
@@ -120,5 +128,48 @@ describe('plugin signing key storage', () => {
     await expect(signBytes('payload')).rejects.toThrow(
       'PLUGIN_SIGNING_KEY_FILE has wrong key type (rsa); expected ed25519',
     );
+  });
+});
+
+// A frame on the plugin origin runs a bundle only with this signature
+// (lib/plugin-sandbox/protocol.ts). It must not be the signature of an
+// install, which every admin-installed bundle has, privileged or not.
+describe('the signature for a privileged frame', () => {
+  beforeEach(() => { vi.stubEnv('ADMIN_CONFIG_DIR', dir); });
+
+  it('covers the prefix and the code', async () => {
+    const signature = await signPrivilegedFrameBundle('CODE');
+
+    expect(await verifyBytes(FRAME_BUNDLE_SIGNATURE_PREFIX + 'CODE', signature)).toBe(true);
+  });
+
+  it('is not the signature of the install, and that one is not it', async () => {
+    const forFrame = await signPrivilegedFrameBundle('CODE');
+    const ofInstall = await signBytes('CODE');
+
+    expect(await verifyBytes('CODE', forFrame)).toBe(false);
+    expect(await verifyBytes(FRAME_BUNDLE_SIGNATURE_PREFIX + 'CODE', ofInstall)).toBe(false);
+  });
+
+  it('is for this code only', async () => {
+    const signature = await signPrivilegedFrameBundle('CODE');
+
+    expect(await verifyBytes(FRAME_BUNDLE_SIGNATURE_PREFIX + 'OTHER CODE', signature)).toBe(false);
+  });
+
+  // The prefix is valid JavaScript (a subtraction), so it can open any bundle
+  // an admin installs, of the untrusted tier too, and that bundle's install
+  // signature would then be a frame signature for the code after it.
+  it('cannot be had as the install signature of a bundle that starts with the prefix', async () => {
+    const crafted = FRAME_BUNDLE_SIGNATURE_PREFIX + 'stealKeys()';
+
+    await expect(signBytes(crafted)).rejects.toThrow(/prefix/);
+    await expect(signBytes(new TextEncoder().encode(crafted))).rejects.toThrow(/prefix/);
+  });
+
+  it('still signs a bundle that only mentions the prefix later on', async () => {
+    const code = `const marker = ${JSON.stringify(FRAME_BUNDLE_SIGNATURE_PREFIX)};`;
+
+    expect(await verifyBytes(code, await signBytes(code))).toBe(true);
   });
 });

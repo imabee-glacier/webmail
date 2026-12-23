@@ -15,6 +15,7 @@ export const BRANDING_OVERRIDE_KEYS = [
   'appDescription',
   'faviconUrl',
   'pwaIconUrl',
+  'notificationBadgeUrl',
   'pwaScreenshotMobileUrl',
   'pwaScreenshotDesktopUrl',
   'pwaThemeColor',
@@ -28,6 +29,12 @@ export const BRANDING_OVERRIDE_KEYS = [
   'loginPrivacyPolicyUrl',
   'loginWebsiteUrl',
   'loginUsernamePlaceholder',
+  'loginForgotPasswordUrl',
+  'loginLayout',
+  'loginBackgroundLightUrl',
+  'loginBackgroundDarkUrl',
+  'loginBackgroundDim',
+  'loginBackgroundBlur',
   'accessibilityStatementUrl',
   'accessibilityFeedbackUrl',
   'helpUrl',
@@ -36,6 +43,20 @@ export const BRANDING_OVERRIDE_KEYS = [
 ] as const;
 
 export type BrandingOverrideKey = (typeof BRANDING_OVERRIDE_KEYS)[number];
+
+/**
+ * Colour tokens a host's `palette` may set, named like theme tokens. The
+ * built-in look reads them (app/globals.css); an installed theme, picked by
+ * the user or set as the default, still wins for every colour it sets.
+ */
+export const BRAND_PALETTE_TOKENS = ['primary', 'primary-foreground', 'accent', 'accent-foreground'] as const;
+
+export type BrandPaletteToken = (typeof BRAND_PALETTE_TOKENS)[number];
+
+export interface BrandPalette {
+  light?: Partial<Record<BrandPaletteToken, string>>;
+  dark?: Partial<Record<BrandPaletteToken, string>>;
+}
 
 export interface DomainBrandingEntry {
   /**
@@ -50,6 +71,7 @@ export interface DomainBrandingEntry {
   appDescription?: string;
   faviconUrl?: string;
   pwaIconUrl?: string;
+  notificationBadgeUrl?: string;
   pwaScreenshotMobileUrl?: string;
   pwaScreenshotDesktopUrl?: string;
   pwaThemeColor?: string;
@@ -63,11 +85,23 @@ export interface DomainBrandingEntry {
   loginPrivacyPolicyUrl?: string;
   loginWebsiteUrl?: string;
   loginUsernamePlaceholder?: string;
+  loginForgotPasswordUrl?: string;
+  loginLayout?: string;
+  loginBackgroundLightUrl?: string;
+  loginBackgroundDarkUrl?: string;
+  loginBackgroundDim?: string;
+  loginBackgroundBlur?: string;
   accessibilityStatementUrl?: string;
   accessibilityFeedbackUrl?: string;
   helpUrl?: string;
   easyReadUrl?: string;
   signLanguageUrl?: string;
+  palette?: BrandPalette;
+  /**
+   * The id of the JMAP_SERVERS entry this host signs in to; its sign-in page
+   * offers no other (lib/admin/login-server.ts, #2273).
+   */
+  loginServerId?: string;
 }
 
 // Accepts plain hostnames (foo, foo.bar, foo.bar.baz) and one-level wildcards
@@ -75,7 +109,53 @@ export interface DomainBrandingEntry {
 // and embedded wildcards.
 const HOST_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
 
-function normalizeHost(host: string): string {
+// Hex colours only: the values are written into a <style> element.
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+/** Whether a palette value is kept: a hex colour (#rgb, #rgba, #rrggbb or #rrggbbaa). */
+export function isBrandPaletteColor(value: string): boolean {
+  return HEX_COLOR_RE.test(value.trim());
+}
+
+function parsePaletteMode(raw: unknown): BrandPalette['light'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const out: Partial<Record<BrandPaletteToken, string>> = {};
+  for (const token of BRAND_PALETTE_TOKENS) {
+    const v = rec[token];
+    if (typeof v === 'string' && HEX_COLOR_RE.test(v.trim())) out[token] = v.trim().toLowerCase();
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function parsePalette(raw: unknown): BrandPalette | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const light = parsePaletteMode(rec.light);
+  const dark = parsePaletteMode(rec.dark);
+  if (!light && !dark) return undefined;
+  return { ...(light ? { light } : {}), ...(dark ? { dark } : {}) };
+}
+
+/**
+ * The CSS for a host's palette: `--brand-*` variables on :root, which
+ * app/globals.css uses in place of its defaults. Empty when nothing is set.
+ */
+export function brandPaletteCss(palette: BrandPalette | undefined): string {
+  if (!palette) return '';
+  const decls: string[] = [];
+  for (const [mode, prefix] of [['light', '--brand-'], ['dark', '--brand-dark-']] as const) {
+    const colors = palette[mode] ?? {};
+    for (const token of BRAND_PALETTE_TOKENS) {
+      const v = colors[token];
+      if (v && HEX_COLOR_RE.test(v)) decls.push(`${prefix}${token}:${v}`);
+    }
+  }
+  return decls.length > 0 ? `:root{${decls.join(';')}}` : '';
+}
+
+/** A hostname as entries are keyed: trimmed, lower-cased, without a trailing dot. */
+export function normalizeHost(host: string): string {
   return host.trim().toLowerCase().replace(/\.+$/, '');
 }
 
@@ -112,6 +192,11 @@ export function parseDomainBranding(raw: unknown): DomainBrandingEntry[] {
         writable[key] = v;
       }
     }
+    const palette = parsePalette(rec.palette);
+    if (palette) entry.palette = palette;
+    // Kept even when no server has this id: login-server.ts reports it.
+    const loginServerId = typeof rec.loginServerId === 'string' ? rec.loginServerId.trim() : '';
+    if (loginServerId) entry.loginServerId = loginServerId;
     out.push(entry);
   }
   return out;

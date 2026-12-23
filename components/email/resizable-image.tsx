@@ -5,7 +5,9 @@ import { Node, mergeAttributes } from "@tiptap/core";
 import { NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import type { NodeViewProps } from "@tiptap/react";
 import { useRemoteContentHeldBackAnywhere } from "@/hooks/use-third-party-mode";
-import { TRANSPARENT_BLOCKED_PIXEL } from "@/lib/email-sanitization";
+import { useRemoteContentProxyBase } from "@/hooks/use-remote-content-proxy";
+import { TRANSPARENT_BLOCKED_PIXEL } from "@/lib/email-external-resources";
+import { proxiedResourceUrl } from "@/lib/remote-content-proxy";
 
 export interface ResizableImageOptions {
   /** Open the alt text dialog for the image at this position. */
@@ -27,7 +29,14 @@ function ResizableImageView({ node, updateAttributes, selected, extension, getPo
   // known yet; the address stays in the message.
   const heldBack = useRemoteContentHeldBackAnywhere();
   const src = typeof node.attrs.src === "string" ? node.attrs.src : "";
-  const parked = heldBack && /^(https?:)?\/\//i.test(src.trim());
+  const remote = /^(https?:)?\/\//i.test(src.trim());
+  const parked = heldBack && remote;
+  // Otherwise it loads through this server while the admin's gate is on
+  // (#1872); the node keeps the address that is sent.
+  const proxyBase = useRemoteContentProxyBase();
+  const shownSrc = parked
+    ? TRANSPARENT_BLOCKED_PIXEL
+    : remote && proxyBase ? (proxiedResourceUrl(src, proxyBase) ?? TRANSPARENT_BLOCKED_PIXEL) : node.attrs.src;
   const startState = useRef<{ x: number; y: number; width: number; height: number; handle: string }>({
     x: 0, y: 0, width: 0, height: 0, handle: "",
   });
@@ -90,7 +99,7 @@ function ResizableImageView({ node, updateAttributes, selected, extension, getPo
       >
         <img
           ref={imgRef}
-          src={parked ? TRANSPARENT_BLOCKED_PIXEL : node.attrs.src}
+          src={shownSrc}
           data-remote-parked={parked ? "" : undefined}
           alt={node.attrs.alt || ""}
           title={node.attrs.title || undefined}
@@ -178,7 +187,15 @@ export const ResizableImage = Node.create<ResizableImageOptions>({
         renderHTML: (attrs) => (attrs.alt == null ? {} : { alt: attrs.alt }),
       },
       title: { default: null },
-      width: { default: null },
+      // In pixels. renderHTML writes it as a style, so both spellings are read.
+      width: {
+        default: null,
+        parseHTML: (el) => {
+          const px = /^\s*(\d+(?:\.\d+)?)px\s*$/.exec(el.style.width)?.[1] ?? el.getAttribute("width");
+          const width = px && /^\d+(\.\d+)?$/.test(px) ? Math.round(Number(px)) : 0;
+          return width > 0 ? width : null;
+        },
+      },
       cid: {
         default: null,
         parseHTML: (el) => {

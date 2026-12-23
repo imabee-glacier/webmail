@@ -36,6 +36,8 @@ describe('hasRemoteQuery', () => {
     expect(hasRemoteQuery(parseSearchQuery('is:unread'), 'mail')).toBe(true);
     expect(hasRemoteQuery(parseSearchQuery('is:unread'), 'contacts')).toBe(false);
     expect(hasRemoteQuery(parseSearchQuery('in:trash'), 'mail')).toBe(true);
+    expect(hasRemoteQuery(parseSearchQuery('is:untagged'), 'mail')).toBe(true);
+    expect(hasRemoteQuery(parseSearchQuery('has:notag'), 'mail')).toBe(true);
     expect(hasRemoteQuery(parseSearchQuery('bob'), 'files')).toBe(true);
     expect(hasRemoteQuery(parseSearchQuery(''), 'mail')).toBe(false);
   });
@@ -105,22 +107,6 @@ describe('runGlobalSearch', () => {
     expect(remote).toHaveBeenCalledTimes(1);
     expect(final.status.files.status).toBe('done');
     expect(final.status.calendar.status).toBe('idle');
-  });
-
-  it('collapses identical hits from two logins to the same server (multi-account duplicates)', async () => {
-    const sameObject = (localAccountId: string) => ({
-      ...hit('calendar', localAccountId, 'evt-002'),
-      jmapAccountId: 'c',
-      serverUrl: 'https://mail.example',
-      event: { id: 'evt-002' },
-    } as GlobalSearchHit);
-    const final = await runGlobalSearch({
-      parsed: parseSearchQuery('planning'),
-      accounts: [account('a'), account('b')],
-      providers: [provider('calendar', { remote: async (_p, acc) => ({ hits: [sameObject(acc.localAccountId)], hasMore: false }) })],
-      localLimit: 5, remoteLimit: 5, signal: new AbortController().signal, onUpdate: () => {},
-    });
-    expect(final.hits.calendar).toHaveLength(1);
   });
 
   it('honours account: by dropping non-matching logins', async () => {

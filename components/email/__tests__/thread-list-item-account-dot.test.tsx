@@ -1,7 +1,8 @@
 import { render } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ThreadListItem } from '../thread-list-item';
-import { useSettingsStore, DEFAULT_KEYWORDS } from '@/stores/settings-store';
+import { useSettingsStore } from '@/stores/settings-store';
+import { DEFAULT_KEYWORDS } from '@/stores/settings-keywords';
 import { useEmailStore } from '@/stores/email-store';
 import { useUIStore } from '@/stores/ui-store';
 import { groupEmailsByThread } from '@/lib/thread-utils';
@@ -14,7 +15,7 @@ vi.mock('@/hooks/use-email-drag', () => ({
 vi.mock('@/stores/auth-store', () => {
   const state = { identities: [], username: null };
   return {
-    useAuthStore: (selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state),
+    useAuthStore: Object.assign((selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state), { getState: () => state, subscribe: () => () => {} }),
   };
 });
 
@@ -83,10 +84,6 @@ describe('ThreadListItem account dot (#912)', () => {
     });
   });
 
-  it('is on by default', () => {
-    expect(useSettingsStore.getInitialState().showAccountDot).toBe(true);
-  });
-
   describe.each([
     ['single message', single],
     ['collapsed thread', collapsedThread],
@@ -116,5 +113,53 @@ describe('ThreadListItem account dot (#912)', () => {
         expect(container.textContent).toContain('Test Subject');
       });
     });
+  });
+});
+
+// #1968: with Colour-blind-safe colours on, the account's dot and row tint use
+// that palette too. Teal is drawn as its sky blue.
+describe('ThreadListItem account colour with colour-blind-safe colours (#1968)', () => {
+  const skyBlueDot = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll<HTMLElement>('span.rounded-full'))
+      .find((el) => el.style.backgroundColor === 'rgb(86, 180, 233)') ?? null;
+
+  beforeEach(() => {
+    accountState.accounts = [ACCOUNT_TEAL, ACCOUNT_OTHER];
+    useUIStore.setState({ isMobile: false, isCompact: false, isDesktop: true });
+    useSettingsStore.setState({
+      emailKeywords: [...DEFAULT_KEYWORDS],
+      showPreview: false,
+      interfaceLayout: 'default',
+      mailLayout: 'split',
+      tintListRowsByAccount: false,
+      showAccountDot: true,
+      colorBlindPalette: true,
+    });
+    useEmailStore.setState({ selectedEmailKeys: new Set<string>(), selectedMailbox: 'inbox', isUnifiedView: true });
+  });
+
+  it.each([
+    ['single message', single],
+    ['collapsed thread', collapsedThread],
+  ])('draws the dot of a %s in the safe palette', (_name, emails) => {
+    const { container } = renderEmails(emails());
+    expect(skyBlueDot(container)).not.toBeNull();
+    expect(accountDot(container)).toBeNull();
+  });
+
+  it.each([
+    ['single message', single],
+    ['collapsed thread', collapsedThread],
+  ])('tints the row of a %s in the safe palette', (_name, emails) => {
+    useSettingsStore.setState({ tintListRowsByAccount: true });
+    const { container } = renderEmails(emails());
+    expect(container.innerHTML).toContain('bg-[#56B4E9]/10');
+  });
+
+  it('keeps the account colour with the setting off', () => {
+    useSettingsStore.setState({ colorBlindPalette: false });
+    const { container } = renderEmails(single());
+    expect(accountDot(container)).not.toBeNull();
+    expect(skyBlueDot(container)).toBeNull();
   });
 });

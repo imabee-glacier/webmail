@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, renderHook, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, waitFor as rtlWaitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DragEvent } from 'react';
 import JSZip from 'jszip';
@@ -6,12 +6,16 @@ import { JMAPClient } from '@/lib/jmap/client';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import { emailKeyFor, groupEmailsByThread } from '@/lib/thread-utils';
 import { ThreadListItem } from '@/components/email/thread-list-item';
+import { droppedEmailTabs } from '@/components/pro/pro-tab-address';
+import { EMAIL_SOURCES_DRAG_MIME, parseEmailSourcesPayload } from '@/lib/email-drag-payload';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useUIStore } from '@/stores/ui-store';
 import { toast } from '@/stores/toast-store';
+import { useConversationDrag } from '../use-email-file-drag';
 import { useEmailDrag } from '../use-email-drag';
+import { HOVER_PREFETCH_MAX_BYTES } from '../use-attachment-drag';
 
 const { startDrag, endDrag } = vi.hoisted(() => ({ startDrag: vi.fn(), endDrag: vi.fn() }));
 vi.mock('@/contexts/drag-drop-context', () => ({
@@ -21,6 +25,10 @@ vi.mock('@/contexts/drag-drop-context', () => ({
 // Synthetic sessions and message bytes only. Do not mock the JMAP client: URL
 // expansion, owner scoping, Basic/Bearer authentication and blob methods are real.
 // DataTransfer is mocked; this does not verify native browser/desktop dragging.
+// The downloads, ZIP builds and drags here finish in a few milliseconds:
+// look for them that often, not every 50 ms.
+const waitFor: typeof rtlWaitFor = (callback, options) => rtlWaitFor(callback, { interval: 5, ...options });
+
 const MAIL = 'urn:ietf:params:jmap:mail';
 const server = 'https://drag.example.test';
 const authA = `Basic ${btoa('a@example.test:synthetic-password')}`;
@@ -126,6 +134,22 @@ function select(emails: Email[]) {
   useEmailStore.setState({ emails, selectedEmailKeys: new Set(emails.map(emailKeyFor)), isUnifiedView: true });
 }
 
+describe('dragging a message from Unified Inbox onto the Pro tab strip', () => {
+  it.each([false, true])('does not lose the dragged source when the namesake is present (list refreshed: %s)', (refresh) => {
+    const target = mail({ subject: 'Dragged', sourceClientAccountId: 'login-b', sourceAccountId: 'primary-b' });
+    const namesake = mail({ subject: 'Not dragged', sourceClientAccountId: 'login-a', sourceAccountId: 'primary-a' });
+    useEmailStore.setState({ emails: [namesake, target], selectedEmailKeys: new Set(), isUnifiedView: true });
+    const { result } = renderHook(() => useEmailDrag({ email: target, sourceMailboxId: '__unified_inbox__' }));
+    const payload = drag(result.current.dragHandlers);
+
+    if (refresh) act(() => useEmailStore.setState({ emails: [namesake] }));
+    const tabs = droppedEmailTabs(parseEmailSourcesPayload(payload.get(EMAIL_SOURCES_DRAG_MIME) ?? ''), 'Message');
+
+    if (refresh) expect(tabs).toEqual([]);
+    else expect(tabs).toMatchObject([{ clientAccountId: 'login-b', accountId: 'primary-b', emailId: target.id }]);
+  });
+});
+
 beforeEach(async () => {
   clients = new Map();
   liveClients = [];
@@ -189,7 +213,8 @@ describe('message drag blob routing', () => {
     expect(payload.get('DownloadURL')).toMatch(/^message\/rfc822:Hello world.eml:blob:/);
     expect(payload.get('application/x-email-ids')).toBe('["same-id"]');
     expect(payload.get('text/plain')).toBe('Hello world');
-    expect(payload.get('text/uri-list')).toContain('/mail/message/same-id?view=fullscreen');
+    // The link names its login, so the Pro shell opens it too.
+    expect(payload.get('text/uri-list')).toMatch(/\/mail\/message\/same-id\?account=[^&]+&view=fullscreen/);
     expect(startDrag).toHaveBeenLastCalledWith([email], 'inbox');
   });
 
@@ -392,6 +417,47 @@ describe('message drag blob routing', () => {
     expect(revoke).toHaveBeenCalledWith([...objects.keys()][1]);
   });
 
+  it('leaves a large message for the drag: crossing its row fetches nothing, a drag starts the fetch', async () => {
+    const email = mail({ size: HOVER_PREFETCH_MAX_BYTES + 1 });
+    const { result } = renderHook(() => useEmailDrag({ email, sourceMailboxId: 'inbox' }));
+    act(() => result.current.dragHandlers.onPointerEnter?.());
+    await act(async () => { await Promise.resolve(); });
+    expect(requests).toEqual([]);
+
+    expect(drag(result.current.dragHandlers).has('DownloadURL')).toBe(false);
+    await waitFor(() => expect(requests).toEqual([{ owner: 'primary-a', blob: 'same-blob', auth: authA }]));
+    await waitFor(() => expect(drag(result.current.dragHandlers).has('DownloadURL')).toBe(true), { container: document.createElement('div') });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('waits for a drag to fetch a large conversation message from its captured account', async () => {
+    const email = mail({ size: HOVER_PREFETCH_MAX_BYTES + 1 });
+    const source = { client: clients.get('login-b')!, clientAccountId: 'login-b', accountId: 'shared-b' };
+    const { result } = renderHook(() => useConversationDrag(email, source, true));
+    act(() => result.current!.onPointerEnter());
+    await act(async () => { await Promise.resolve(); });
+    expect(requests).toEqual([]);
+
+    const setData = vi.fn();
+    const event = { dataTransfer: { setData }, preventDefault: vi.fn() } as unknown as DragEvent<HTMLElement>;
+    act(() => result.current!.onDragStart(event));
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    await waitFor(() => expect(objects.size).toBe(1));
+    act(() => result.current!.onDragStart(event));
+    expect(setData).toHaveBeenCalledExactlyOnceWith('DownloadURL', expect.stringMatching(/^message\/rfc822:Message.eml:blob:/));
+    expect(requests).toEqual([{ owner: 'shared-b', blob: 'same-blob', auth: authB }]);
+  });
+
+  it('leaves a selection that is large together for the drag', async () => {
+    const half = HOVER_PREFETCH_MAX_BYTES / 2 + 1;
+    const emails = [mail({ id: 'one', size: half }), mail({ id: 'two', blobId: 'two-blob', size: half })];
+    useEmailStore.setState({ emails, selectedEmailKeys: new Set(emails.map(emailKeyFor)) });
+    const { result } = renderHook(() => useEmailDrag({ email: emails[0], sourceMailboxId: 'inbox' }));
+    act(() => result.current.dragHandlers.onPointerEnter?.());
+    await act(async () => { await Promise.resolve(); });
+    expect(requests).toEqual([]);
+  });
+
   it('keeps a pending cold-drag prefetch across dragend and publishes only on the synchronous retry', async () => {
     let finish!: (response: Response) => void;
     fetchMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -496,7 +562,8 @@ describe('ZIP failure handling and retry', () => {
     expect(generation).not.toHaveBeenCalled();
     expect(payload.has('DownloadURL')).toBe(false);
     expect(payload.get('application/x-email-ids')).toBe('["one","two"]');
-    expect(startDrag).toHaveBeenLastCalledWith(pair(), 'inbox');
+    // A whole conversation ticked: the drop gets what each row action takes of it.
+    expect(startDrag).toHaveBeenLastCalledWith(pair(), 'inbox', expect.any(Function));
   });
 
   it.each(['missing blob', 'all missing blobs', 'unavailable client', 'all unavailable clients'])('rejects the entire selection for %s', async (reason) => {
@@ -685,7 +752,7 @@ describe('message row drag hover wiring', () => {
     const { payload, dataTransfer } = rowDrag(row);
     expect(payload.has('DownloadURL')).toBe(true); // synchronous dragstart
     expect(dataTransfer.effectAllowed).toBe('copyMove');
-    expect(startDrag).toHaveBeenLastCalledWith(expect.arrayContaining(emails), 'inbox');
+    expect(startDrag).toHaveBeenLastCalledWith(expect.arrayContaining(emails), 'inbox', ...(kind === 'thread header' ? [expect.any(Function)] : []));
     if (kind === 'single message') {
       expect(await text(payloadBlob(payload))).toBe(bytes('shared-b', authB));
     } else {

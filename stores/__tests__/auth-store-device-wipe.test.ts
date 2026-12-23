@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createConfig } from '@/lib/__tests__/fixtures/config';
 
 // Where the auth store meets wipes: the check at a start comes before any local
 // data, a refused login fires the hook on every path and only ever hides the data,
@@ -33,9 +34,7 @@ vi.mock('@/lib/jmap/client', () => {
     getSharedAccounts() { return []; }
     getAccountInfo() { return undefined; }
   }
-  class RateLimitError extends Error {}
-  class RequestTimeoutError extends Error {}
-  return { JMAPClient, RateLimitError, RequestTimeoutError, generateMessageId: () => '<x@y>' };
+  return { JMAPClient, generateMessageId: () => '<x@y>' };
 });
 
 const order = vi.hoisted(() => [] as string[]);
@@ -47,6 +46,8 @@ vi.mock('@/lib/offline/offline-mode', () => ({
   registerOfflineHooks: () => {},
   offlineSessionFor: async () => { order.push('local copy'); return {}; },
   markStartedOffline: () => {},
+  // Real storage deletion is covered by auth-store-retain-accounts.
+  wipeAccount: async () => {},
 }));
 
 const heard = vi.hoisted(() => [] as string[]);
@@ -59,11 +60,11 @@ vi.mock('@/lib/offline/credentials-rejected', () => ({
 
 import { readRefusedLogins, CREDENTIALS_REFUSED_CONFIRM_MS, markWipePending, clearWipePending } from '@/lib/devices/wipe-state';
 
-// Fresh for each test: a sign-out leaves slots closing in the module for a while.
-let isEvicted: typeof import('@/lib/offline/state').isEvicted;
-let useOfflineStore: typeof import('@/lib/offline/state').useOfflineStore;
-let useAccountStore: typeof import('@/stores/account-store').useAccountStore;
-let useAuthStore: typeof import('@/stores/auth-store').useAuthStore;
+import { isEvicted, useOfflineStore } from '@/lib/offline/state';
+import { onAccountRemoved, useAccountStore } from '@/stores/account-store';
+import { useAuthStore } from '@/stores/auth-store';
+import * as nav from '@/lib/browser-navigation';
+import { clients as connectedClients, refusedAtConnect } from '@/stores/auth/connected-clients';
 
 const ALICE = 'alice@mail.example.test';
 const BOB = 'bob@mail.example.test';
@@ -76,10 +77,10 @@ function account(id: string, slot: number, authMode: 'basic' | 'oauth') {
 }
 
 /** How accounts leave: 'explicit' is what takes their data with it. */
-async function removalReasons(): Promise<string[]> {
-  const { onAccountRemoved } = await import('@/stores/account-store');
+let stopListening = () => {};
+function removalReasons(): string[] {
   const reasons: string[] = [];
-  onAccountRemoved((_id, reason) => { reasons.push(reason); });
+  stopListening = onAccountRemoved((_id, reason) => { reasons.push(reason); });
   return reasons;
 }
 
@@ -87,12 +88,11 @@ type Answer = (url: string, method: string) => Response | null;
 let answer: Answer;
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-beforeEach(async () => {
-  vi.resetModules();
-  ({ useOfflineStore, isEvicted } = await import('@/lib/offline/state'));
-  ({ useAccountStore } = await import('@/stores/account-store'));
-  ({ useAuthStore } = await import('@/stores/auth-store'));
-  const nav = await import('@/lib/browser-navigation');
+beforeEach(() => {
+  // One page load per test: no client is left from the test before.
+  stopListening();
+  connectedClients.clear();
+  refusedAtConnect.clear();
   localStorage.clear();
   sessionStorage.clear();
   order.length = 0;
@@ -108,6 +108,7 @@ beforeEach(async () => {
     const url = String(input);
     const given = answer(url, init?.method ?? 'GET');
     if (given) return given;
+    if (url.includes('/api/config')) return json(200, createConfig());
     if (url.includes('/api/auth/session') && init?.method === 'PUT') return json(200, { serverUrl: 'https://mail.example.test', username: 'alice', password: 'p' });
     if (url.includes('/api/auth/token') && init?.method === 'PUT') return json(200, { access_token: 't', expires_in: 3600 });
     return json(200, {});
@@ -115,7 +116,7 @@ beforeEach(async () => {
   useOfflineStore.setState({ enabled: [] });
   useAuthStore.setState({ isAuthenticated: false, activeAccountId: null, client: null });
   useAccountStore.setState({ accounts: [], activeAccountId: null, defaultAccountId: null } as never);
-}, 60_000);
+});
 
 describe('a start', () => {
   beforeEach(() => {
@@ -175,7 +176,7 @@ describe('a login the server ended, at a start', () => {
   });
 
   it('invalid_grant fires the hook, for certain, and only hides the data', async () => {
-    const reasons = await removalReasons();
+    const reasons = removalReasons();
     useOfflineStore.setState({ enabled: [ALICE] });
     answer = (url, method) => (url.includes('/api/auth/token') && method === 'PUT' ? json(401, { error: 'invalid_grant' }) : null);
     await useAuthStore.getState().checkAuth();
@@ -196,7 +197,7 @@ describe('a login the server ended, at a start', () => {
     useAccountStore.setState({ accounts: [account(ALICE, 0, mode as 'basic' | 'oauth')] } as never);
     answer = (url, method) => (url.includes(route) && method === 'PUT' ? json(401, { error: 'session_expired', maxHours: 8 }) : null);
     await useAuthStore.getState().checkAuth();
-    await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ALICE)).toBeUndefined());
+    await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ALICE)?.awaitingSignIn).toBe(true));
     expect(heard).toEqual([ALICE]);
     expect(kinds).toEqual(['session']);
     expect(readRefusedLogins()[ALICE]).toMatchObject({ kind: 'session', certain: true });
@@ -231,13 +232,13 @@ describe('a login the server ended, at a switch', () => {
   });
 
   it('invalid_grant fires the hook and hides the account, keeping its data', async () => {
-    const reasons = await removalReasons();
+    const reasons = removalReasons();
     useOfflineStore.setState({ enabled: [ALICE, BOB] });
     answer = (url, method) => (url.includes('/api/auth/token') && method === 'PUT' ? json(401, { error: 'invalid_grant' }) : null);
     await useAuthStore.getState().switchAccount(BOB);
     expect(heard).toEqual([BOB]);
     expect(reasons).toEqual(['evicted']);
-    expect(useAccountStore.getState().getAccountById(BOB)).toBeUndefined();
+    expect(useAccountStore.getState().getAccountById(BOB)?.awaitingSignIn).toBe(true);
     expect(isEvicted(BOB)).toBe(true);
     expect(useOfflineStore.getState().enabled).toContain(BOB);
   });
@@ -275,7 +276,7 @@ describe('a refusal with another account signed in', () => {
 
 describe('a login with no "Remember me", when the browser closed', () => {
   it('still takes its data with it: that was the choice on a shared computer', async () => {
-    const reasons = await removalReasons();
+    const reasons = removalReasons();
     useAccountStore.setState({ accounts: [{ ...account(ALICE, 0, 'basic'), rememberMe: false }], activeAccountId: ALICE, defaultAccountId: ALICE } as never);
     useAuthStore.setState({ activeAccountId: ALICE });
     useOfflineStore.setState({ enabled: [ALICE] });
@@ -303,7 +304,7 @@ describe('a password the server keeps refusing', () => {
     await vi.waitFor(() => expect(heard).toEqual([ALICE]));
     expect(Object.keys(readRefusedLogins())).toEqual([ALICE]);
     expect(certain).toEqual([false]);
-    expect(useAccountStore.getState().accounts).toEqual([]);
+    expect(useAccountStore.getState().getAccountById(ALICE)?.awaitingSignIn).toBe(true);
     expect(isEvicted(ALICE)).toBe(true);
   });
 
@@ -315,7 +316,7 @@ describe('a password the server keeps refusing', () => {
       answer = (url, method) => (url.includes('/api/auth/session') && method === 'PUT' ? json(401, { error: 'No session' }) : null);
       await useAuthStore.getState().switchAccount(BOB);
       // Got as far as the failure that would read the mark.
-      expect(useAccountStore.getState().getAccountById(BOB)).toBeUndefined();
+      expect(useAccountStore.getState().getAccountById(BOB)?.awaitingSignIn).toBe(true);
     }
 
     beforeEach(() => {
@@ -384,7 +385,7 @@ describe('a password the server keeps refusing', () => {
       const client = await running();
       useOfflineStore.setState({ enabled: [ALICE] });
       client.refused(CREDENTIALS_REFUSED_CONFIRM_MS);
-      await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ALICE)).toBeUndefined());
+      await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ALICE)?.awaitingSignIn).toBe(true));
       expect(Object.keys(readRefusedLogins())).toEqual([ALICE]);
       expect(heard).toEqual([ALICE]);
       expect(certain).toEqual([true]);

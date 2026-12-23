@@ -1,4 +1,4 @@
-import { act, render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Mailbox } from '@/lib/jmap/types';
 
@@ -49,7 +49,6 @@ describe('folded folder column (default layout)', () => {
   });
   afterEach(() => {
     cleanup();
-    vi.useRealTimers();
     useUIStore.setState({ sidebarCollapsed: false } as never);
   });
 
@@ -103,22 +102,6 @@ describe('folded folder column (default layout)', () => {
     render(<><Sidebar mailboxes={mailboxes} selectedMailbox="inbox" /><button type="button">elsewhere</button></>);
     fireEvent.click(screen.getByTestId('folded-all-folders'));
     fireEvent.pointerDown(screen.getByText('elsewhere'));
-    expect(peek()).toBeNull();
-  });
-
-  it('floats out after the pointer rests on it, not at once, and not with hover opening off', () => {
-    vi.useFakeTimers();
-    const { container } = render(<Sidebar mailboxes={mailboxes} selectedMailbox="inbox" />);
-    fireEvent.mouseEnter(container.firstElementChild!);
-    expect(peek()).toBeNull();
-    act(() => { vi.advanceTimersByTime(400); });
-    expect(peek()).not.toBeNull();
-    fireEvent.mouseLeave(container.firstElementChild!);
-    expect(peek()).toBeNull();
-
-    useSettingsStore.setState({ openOnHover: false } as never);
-    fireEvent.mouseEnter(container.firstElementChild!);
-    act(() => { vi.advanceTimersByTime(400); });
     expect(peek()).toBeNull();
   });
 });

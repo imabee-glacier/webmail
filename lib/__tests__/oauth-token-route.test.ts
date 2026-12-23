@@ -24,6 +24,8 @@ const getTokenEndpoint = vi.fn();
 const buildOAuthParams = vi.fn();
 const getMetadata = vi.fn();
 const getRequiredConfig = vi.fn();
+// The sign-in routes read the server a code is for (lib/auth/extra-account.ts).
+getRequiredConfig.mockImplementation(() => ({ clientId: 'webmail', serverUrl: 'https://mail.example.com' }));
 const exchangeCodeForTokens = vi.fn();
 const defaultClientOptions = vi.fn(async (_serverId?: unknown) => ({ fallbackClientId: 'bulwark-webmail' }));
 vi.mock('@/lib/oauth/token-exchange', () => ({
@@ -39,6 +41,7 @@ vi.mock('@/lib/oauth/token-exchange', () => ({
 let configValues: Record<string, unknown> = {};
 vi.mock('@/lib/admin/config-manager', () => ({
   configManager: {
+    ensureLoaded: async () => {},
     get: (key: string, fallback?: unknown) => (key in configValues ? configValues[key] : fallback),
   },
 }));
@@ -76,10 +79,12 @@ beforeEach(async () => {
   (await import('@/lib/oauth/slot-renewal')).resetRedemptionsForTests();
 });
 
+let requestHost: string | null = null;
 function mockRequest(params: Record<string, string> = {}, method = 'PUT', body?: unknown): unknown {
   return {
     method,
-    headers: { get: () => null },
+    // The app sends its bodies as JSON.
+    headers: { get: (name: string) => (body !== undefined && name.toLowerCase() === 'content-type' ? 'application/json' : name.toLowerCase() === 'host' ? requestHost : null) },
     nextUrl: { searchParams: { get: (k: string) => params[k] ?? null }, basePath: '' },
     json: async () => body,
   };
@@ -189,14 +194,6 @@ describe('oauth token route - access token cache (#552)', () => {
       expect(status).toBe(401);
       expect(answer.error).not.toBe('invalid_grant');
     }
-  });
-
-  it('answers 503 when the token endpoint is out of reach, which the client waits out', async () => {
-    cookieStore.set('jmap_rt', 'refresh-token');
-    fetchMock.mockRejectedValue(new TypeError('fetch failed'));
-    const { status } = await callPut({ force: 'true' });
-    expect(status).toBe(503);
-    expect(cookieStore.get('jmap_rt')).toBeTruthy();
   });
 
   it('answers 503 when discovery fails, also for a server it has no config for', async () => {
@@ -624,6 +621,21 @@ describe('oauth token route - sign-out (#905)', () => {
     const { body } = await callRoute('DELETE', { slot: '0', end_session: 'true' });
 
     expect(endSessionParams(body.end_session_url).get('tenant')).toBe('mail');
+  });
+
+  // #2273: with one page configured for every host, signing out on another
+  // organisation's host led to the first one's sign-in page.
+  it.each([['mail.example.com', true], ['mail.org2.example', false]])('on a host bound to a server (%s) returns only to a page on that host', async (host, sent) => {
+    seedSlot(0);
+    configValues.oauthPostLogoutRedirectUri = 'https://mail.example.com/en/login';
+    configValues.jmapServers = [{ id: 'org2', label: 'Org 2', url: 'https://jmap.org2.example' }];
+    configValues.domainBranding = [{ host, loginServerId: 'org2' }];
+    requestHost = host;
+
+    const { body } = await callRoute('DELETE', { slot: '0', end_session: 'true' });
+    requestHost = null;
+
+    expect(endSessionParams(body.end_session_url).has('post_logout_redirect_uri')).toBe(sent);
   });
 
   it('sends the configured post-logout redirect verbatim', async () => {

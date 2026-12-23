@@ -2,7 +2,7 @@
 
 import { useTranslations } from "next-intl";
 import { X } from "@/components/icons";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { SearchFilters, sizeFilterBytes } from "@/lib/jmap/search-utils";
 
 interface SearchChipsProps {
@@ -67,6 +67,9 @@ export function SearchChips({
   }
   if (sizeFilterBytes(filters.maxSizeKb) !== null) {
     chips.push({ key: "maxSizeKb", label: t("size_max"), value: `${filters.maxSizeKb} KB` });
+  }
+  if (filters.untagged) {
+    chips.push({ key: "untagged", label: t("no_tags"), value: "" });
   }
   if (filters.pluginFilter) {
     chips.push({ key: "pluginFilter", label: filters.pluginFilter.label, value: "" });

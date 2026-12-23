@@ -1,12 +1,19 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useTranslations } from 'next-intl';
 import { SettingItem, SettingsSection } from '@/components/settings/settings-section';
 import { isValidEmail } from '@/lib/validation';
 import { InheritNote } from '../org-page';
 import type { OrgPolicyDraft } from '../use-org-policy-draft';
+import { useAdminNavText } from '@/components/admin/admin-nav-text';
+import { docsLinkClass } from '@/components/admin/docs-link';
+import { noteClass } from '@/components/admin/config-items';
 
 const DOCS_URL = 'https://bulwarkmail.org/docs/guides/organisation/find-a-time';
+const EXAMPLE_GROUP = 'staff@example.com';
+/** The name of the Stalwart setting, as Stalwart's admin shows it. */
+const DIRECTORY_SETTING = 'Allow Directory Queries';
 
 /**
  * Organisation > Calendars > Free/busy sharing: a group that every user's
@@ -14,22 +21,31 @@ const DOCS_URL = 'https://bulwarkmail.org/docs/guides/organisation/find-a-time';
  * (organisation.calendars.freeBusyGroup, '' is off).
  */
 export function FreeBusySection({ draft }: { draft: OrgPolicyDraft }) {
+  const t = useTranslations('admin.org.free_busy');
+  const tOrg = useTranslations('admin.org');
+  const nav = useAdminNavText();
   const { value, own, everyone } = draft.orgValue('calendars', 'freeBusyGroup');
   const [text, setText] = useState(value);
-  // The field follows the scope picked in the scope bar and a discard.
-  useEffect(() => setText(value), [value]);
+  // The field follows the scope picked in the scope bar and a discard. Set
+  // while rendering, not in an effect: an effect left over from the first
+  // render could run after the first keystroke and put the stored value back.
+  const [shownValue, setShownValue] = useState(value);
+  if (value !== shownValue) {
+    setShownValue(value);
+    setText(value);
+  }
   const trimmed = text.trim().toLowerCase();
   const invalid = trimmed !== '' && !isValidEmail(trimmed);
 
   return (
     <SettingsSection
       id="free-busy"
-      title="Free/busy sharing"
-      description="Suggest times and the attendee list only see busy times in calendars shared with the organiser. Name a group everyone is in, and Bulwark shares each user's busy times (not their events) with it."
+      title={nav.section('org-calendars', 'free-busy')}
+      description={t('description')}
     >
       <SettingItem
-        label="Share free/busy with"
-        description="A group address, for example staff@example.com. Empty turns it off."
+        label={t('group')}
+        description={t('group_hint')}
       >
         <div className="flex flex-col items-start gap-1 sm:items-end">
           <input
@@ -38,10 +54,10 @@ export function FreeBusySection({ draft }: { draft: OrgPolicyDraft }) {
             inputMode="email"
             autoComplete="off"
             spellCheck={false}
-            aria-label="Share free/busy with (group address)"
+            aria-label={t('group_field')}
             aria-invalid={invalid}
             aria-describedby={invalid ? 'org-free-busy-group-error' : undefined}
-            placeholder="staff@example.com"
+            placeholder={EXAMPLE_GROUP}
             value={text}
             onChange={(e) => {
               setText(e.target.value);
@@ -51,30 +67,21 @@ export function FreeBusySection({ draft }: { draft: OrgPolicyDraft }) {
             className="h-9 w-full max-w-xs rounded-md border border-input bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden sm:w-72"
           />
           {invalid && (
-            <p id="org-free-busy-group-error" className="text-xs text-destructive">Enter a group address like staff@example.com.</p>
+            <p id="org-free-busy-group-error" className="text-xs text-destructive">{t('invalid', { example: EXAMPLE_GROUP })}</p>
           )}
           <InheritNote
             draft={draft}
             own={own}
-            everyone={everyone || 'off'}
+            everyone={everyone || tOrg('value_off')}
             onReset={() => draft.clearOrgValue('calendars', 'freeBusyGroup')}
           />
         </div>
       </SettingItem>
-      <div className="space-y-1 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground" data-testid="org-free-busy-notes">
+      <div className={`space-y-1 ${noteClass}`} data-testid="org-free-busy-notes">
         <p>
-          Bulwark adds the share to each user&apos;s default calendar when they sign in. It only adds: shares users made
-          themselves stay, and a user who removes it gets it back at the next sign-in. It shows in the user&apos;s sharing list.
-        </p>
-        <p>
-          Users who only use other apps (CalDAV, phones) and never sign in to Bulwark aren&apos;t covered. Users can also
-          share their own free/busy under Settings &gt; Calendar.
-        </p>
-        <p>
-          Looking people up also needs directory queries on in Stalwart (Settings &gt; Files &amp; Sharing &gt; Sharing &gt;
-          Allow Directory Queries).{' '}
-          <a href={DOCS_URL} target="_blank" rel="noopener noreferrer" className="font-medium text-primary underline-offset-2 hover:underline">
-            How to set it up
+          {t('note', { setting: DIRECTORY_SETTING })}{' '}
+          <a href={DOCS_URL} target="_blank" rel="noopener noreferrer" className={docsLinkClass}>
+            {t('docs')}
           </a>
         </p>
       </div>

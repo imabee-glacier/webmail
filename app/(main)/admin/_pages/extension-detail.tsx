@@ -1,7 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
-import { Puzzle, SwatchBook, Loader2, Eye, EyeOff, Lock, RotateCcw, Trash2, Shield, ShieldAlert, Store, Upload } from '@/components/icons';
+import { SECRET_MASK } from '@/lib/plugin-secrets/sealed';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Puzzle, SwatchBook, Loader2, Lock, RotateCcw, Trash2, Shield, Store, Upload, AlertTriangle } from '@/components/icons';
 import { apiFetch } from '@/lib/browser-navigation';
 import { adminPath } from '@/lib/admin/admin-nav';
 import { HIGH_RISK_PERMISSIONS } from '@/lib/plugin-sandbox/permission-text';
@@ -16,28 +17,25 @@ import { AdminLink } from '@/components/admin/admin-link';
 import { AdminSaveBar } from '@/components/admin/save-bar';
 import { Badge } from '@/components/admin/badge';
 import { useAdminFeedback } from '@/components/admin/feedback';
-import { inputClass } from '@/components/admin/config-items';
 import { ExtensionIcon } from '@/components/admin/extension-icon';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import { useExtensionIcons } from './use-extension-icons';
 import { pluginTypeLabel } from './plugin-type-label';
-import { useTranslations } from 'next-intl';
+import { useLocale, useTranslations } from 'next-intl';
+import { lookup } from '@/lib/plugin-sandbox/plugin-i18n';
+import type { PluginField } from '@/lib/plugin-setting-fields';
+import { pluginFieldGroups, pluginFieldProblems } from '@/components/settings/plugin-fields';
 import { permissionKey } from '@/lib/plugin-sandbox/permission-text';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { useConfirmDialog } from '@/hooks/use-confirm-dialog';
+import { useLatestRequest } from '@/hooks/use-latest-request';
 import { ChangelogNotes } from '@/components/admin/changelog';
+import { rollbackVersion, withdrawnNote } from './marketplace';
+import { useAdminNavText } from '@/components/admin/admin-nav-text';
+import type { Translate } from '@/lib/admin/extension-grants';
 
-export interface ConfigField {
-  type: 'string' | 'secret' | 'boolean' | 'number' | 'select';
-  label: string;
-  description?: string;
-  required?: boolean;
-  default?: unknown;
-  placeholder?: string;
-  options?: { label: string; value: string }[];
-  /** A string that takes several lines (instructions, templates): a full-width text box. */
-  multiline?: boolean;
-}
+/** A setting of the plugin's `configSchema`: the same fields as its user settings (lib/plugin-setting-fields.ts). */
+export type ConfigField = PluginField;
 
 /** A plugin or theme as /api/admin/plugins and /api/admin/themes list it. */
 export interface ExtensionEntry {
@@ -64,9 +62,15 @@ export interface ExtensionEntry {
   changelog?: string;
   /** The changelogs of the kept versions that have one, by version. */
   previousChangelogs?: Record<string, string>;
+  /** Kept versions the directory had withdrawn when they were installed, or may have ('unknown'). */
+  previousWithdrawn?: Record<string, { reason: string | null } | 'unknown'>;
   /** Loaded from the dev plugins directory rather than installed. */
   dev?: boolean;
   configSchema?: Record<string, ConfigField>;
+  /** The plugin's own translations, for the labels of its settings. */
+  locales?: Record<string, Record<string, string>>;
+  /** Plugins: the accounts it lets users connect (manifest credentials). */
+  credentials?: Record<string, { scope?: string; label?: string; revoke?: unknown }>;
 }
 
 type Kind = 'plugin' | 'theme';
@@ -76,10 +80,10 @@ type Kind = 'plugin' | 'theme';
  * dialog's catalogue), with its id small beside it for those who know it.
  */
 function PermissionText({ perm }: { perm: string }) {
-  const t = useTranslations('plugins.permissions');
+  const tPermissions = useTranslations('plugins.permissions');
   return (
     <span className="min-w-0 flex-1">
-      <span className="text-sm text-foreground">{t(`${permissionKey(perm)}.title`)}</span>{' '}
+      <span className="text-sm text-foreground">{tPermissions(`${permissionKey(perm)}.title`)}</span>{' '}
       <code className="font-mono text-[0.6875rem] text-muted-foreground">{perm}</code>
     </span>
   );
@@ -88,32 +92,25 @@ function PermissionText({ perm }: { perm: string }) {
 /** What users get from an installed plugin, as one choice (PATCH: forceEnabled + defaultOff). */
 export type PluginUserMode = 'default-on' | 'always' | 'default-off';
 
-export const PLUGIN_USER_MODES: ReadonlyArray<{ value: PluginUserMode; label: string; description: string }> = [
-  {
-    value: 'default-on',
-    label: 'On for everyone, users can turn it off',
-    description: 'Every user gets it turned on. Anyone can turn it off for their own account in Settings > Add-ons.',
-  },
-  {
-    value: 'always',
-    label: 'On for everyone, always',
-    description: 'Every user gets it turned on and can\'t turn it off.',
-  },
-  {
-    value: 'default-off',
-    label: 'Off until users turn it on',
-    description: 'Users see it in Settings > Add-ons, turned off, and can turn it on for their own account.',
-  },
-];
+export const PLUGIN_USER_MODES: readonly PluginUserMode[] = ['default-on', 'always', 'default-off'];
+
+/** A user mode in words: the choice and what it means. */
+function userModeText(mode: PluginUserMode, t: Translate): { label: string; description: string } {
+  switch (mode) {
+    case 'default-on': return { label: t('mode_default_on'), description: t('mode_default_on_description') };
+    case 'always': return { label: t('mode_always'), description: t('mode_always_description') };
+    case 'default-off': return { label: t('mode_default_off'), description: t('mode_default_off_description') };
+  }
+}
 
 export function pluginUserMode(entry: { forceEnabled?: boolean; defaultOff?: boolean }): PluginUserMode {
   if (entry.forceEnabled) return 'always';
   return entry.defaultOff ? 'default-off' : 'default-on';
 }
 
-const KIND_LABEL: Record<Kind, { one: string; many: string; endpoint: string }> = {
-  plugin: { one: 'plugin', many: 'Plugins', endpoint: '/api/admin/plugins' },
-  theme: { one: 'theme', many: 'Themes', endpoint: '/api/admin/themes' },
+const KIND_ENDPOINT: Record<Kind, string> = {
+  plugin: '/api/admin/plugins',
+  theme: '/api/admin/themes',
 };
 
 interface Props {
@@ -126,30 +123,47 @@ interface Props {
  * can turn it off, what it may do, and the versions kept for a rollback.
  */
 export function ExtensionDetailPage({ kind, id }: Props) {
+  const t = useTranslations('admin.extension');
+  const tAdminCommon = useTranslations('admin.common');
+  const tOrg = useTranslations('admin.org');
+  const tCommon = useTranslations('common');
+  const nav = useAdminNavText();
   const { dialogProps: confirmProps, confirm } = useConfirmDialog();
-  const words = KIND_LABEL[kind];
+  const listEndpoint = KIND_ENDPOINT[kind];
   const listHref = adminPath(kind === 'plugin' ? 'plugins' : 'themes');
   const [entry, setEntry] = useState<ExtensionEntry | null>(null);
   const [loading, setLoading] = useState(true);
   const [config, setConfig] = useState<Record<string, unknown>>({});
-  const [formValues, setFormValues] = useState<Record<string, string>>({});
-  const [revealSecrets, setRevealSecrets] = useState<Record<string, boolean>>({});
+  const [formValues, setFormValues] = useState<Record<string, unknown>>({});
+  // After a Save with a problem, every field shows its own.
+  const [showErrors, setShowErrors] = useState(false);
+  const locale = useLocale();
   const [saving, setSaving] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const setMessage = useAdminFeedback();
   const iconFor = useExtensionIcons();
 
+  // The page stays mounted from one extension to the next: only a load for
+  // the extension on screen fills it, also when an action's reload for the
+  // one before (a rollback) finishes after the switch.
+  const beginLoad = useLatestRequest(`${kind}:${id}`);
   const load = useCallback(async () => {
+    const current = beginLoad(`${kind}:${id}`);
+    // Asked from a screen that is gone (an action's follow-up): nothing to show.
+    if (!current()) return;
     const [listRes, configRes] = await Promise.all([
-      apiFetch(words.endpoint),
+      apiFetch(listEndpoint),
       kind === 'plugin' ? apiFetch(`/api/admin/plugins/${encodeURIComponent(id)}/config`) : Promise.resolve(null),
     ]);
     if (listRes.ok) {
       const entries: ExtensionEntry[] = await listRes.json();
-      setEntry(entries.find((e) => e.id === id) ?? null);
+      if (current()) setEntry(entries.find((e) => e.id === id) ?? null);
     }
-    if (configRes?.ok) setConfig(await configRes.json());
-  }, [id, kind, words.endpoint]);
+    if (configRes?.ok) {
+      const loaded = await configRes.json();
+      if (current()) setConfig(loaded);
+    }
+  }, [id, kind, listEndpoint, beginLoad]);
 
   useEffect(() => {
     let cancelled = false;
@@ -158,27 +172,42 @@ export function ExtensionDetailPage({ kind, id }: Props) {
     return () => { cancelled = true; };
   }, [load]);
 
+  // A link to one section (/admin/plugins/<id>#settings, as a plugin's
+  // api.admin.openConfigPage makes): the sections are only there once the
+  // plugin has loaded, long after the browser looked for the address's anchor.
+  const loadedId = entry?.id;
+  useEffect(() => {
+    if (!loadedId) return;
+    const section = window.location.hash.slice(1);
+    if (!/^[a-z][a-z0-9-]*$/.test(section)) return;
+    document.querySelector(`[data-settings-section="${section}"]`)?.scrollIntoView?.({ block: 'start' });
+  }, [loadedId]);
+
   const schema = entry?.configSchema;
   const hasSchema = !!schema && Object.keys(schema).length > 0;
 
   const savedValues = useMemo(() => {
-    const initial: Record<string, string> = {};
+    const initial: Record<string, unknown> = {};
     if (!schema) return initial;
     for (const [key, field] of Object.entries(schema)) {
       const stored = config[key];
-      if (stored !== undefined && stored !== null) initial[key] = String(stored);
-      else if (field.default !== undefined) initial[key] = String(field.default);
-      else initial[key] = '';
+      if (field.type === 'secret') initial[key] = '';
+      else if (stored !== undefined && stored !== null) initial[key] = stored;
+      else if (field.default !== undefined) initial[key] = field.default;
+      else initial[key] = field.type === 'list' ? [] : field.type === 'boolean' ? false : '';
     }
     return initial;
   }, [schema, config]);
+  const storedSecrets = useMemo(() => new Set(Object.entries(schema ?? {})
+    .filter(([key, field]) => field.type === 'secret' && config[key] !== undefined && config[key] !== null && config[key] !== '')
+    .map(([key]) => key)), [schema, config]);
 
   useEffect(() => {
     if (!schema) return;
     setFormValues(savedValues);
   }, [schema, savedValues]);
 
-  const dirty = Object.keys(savedValues).some((key) => (formValues[key] ?? '') !== savedValues[key]);
+  const dirty = Object.keys(savedValues).some((key) => JSON.stringify(formValues[key] ?? '') !== JSON.stringify(savedValues[key]));
   // On/off and what users get wait for Save like the settings below.
   const [availabilityDraft, setAvailabilityDraft] = useState<{ enabled?: boolean; forceEnabled?: boolean; defaultOff?: boolean }>({});
   const shownForced = availabilityDraft.forceEnabled ?? !!entry?.forceEnabled;
@@ -192,14 +221,32 @@ export function ExtensionDetailPage({ kind, id }: Props) {
   );
   useAdminUnsavedChanges(`${kind}-config`, dirty || availabilityDirty);
 
+  // The plugin's settings, drawn like a user's plugin settings; changes wait for Save.
+  const translate = (text: string) => (entry?.locales ? lookup(entry.locales, locale, text) ?? text : text);
+  const configGroups = kind === 'plugin' && schema
+    ? pluginFieldGroups({
+        schema,
+        values: formValues,
+        onChange: (key, value) => setFormValues((prev) => ({ ...prev, [key]: value })),
+        translate,
+        commit: 'change',
+        storedSecrets,
+        showErrors,
+        idPrefix: 'plugin-config',
+      })
+    : [];
+
   async function saveConfig() {
     if (!schema) return;
-    for (const [key, field] of Object.entries(schema)) {
-      if (field.required && !formValues[key]?.trim()) {
-        setMessage({ type: 'error', text: `"${field.label}" is required` });
-        return;
-      }
+    const problems = Object.keys(pluginFieldProblems(schema, formValues, storedSecrets));
+    if (problems.length > 0) {
+      setShowErrors(true);
+      const first = schema[problems[0]];
+      setMessage({ type: 'error', text: t('check_field', { field: translate(first.label), more: problems.length - 1 }) });
+      document.getElementById(`plugin-config-${problems[0]}`)?.focus();
+      return;
     }
+    setShowErrors(false);
     setSaving(true);
     setMessage(null);
     try {
@@ -214,11 +261,11 @@ export function ExtensionDetailPage({ kind, id }: Props) {
       const endpoint = `/api/admin/plugins/${encodeURIComponent(id)}/config`;
       for (const [key, field] of Object.entries(schema)) {
         const newVal = formValues[key] ?? '';
-        const oldVal = config[key] !== undefined ? String(config[key]) : '';
-        if (newVal === oldVal) continue;
+        if (JSON.stringify(newVal) === JSON.stringify(config[key] ?? '')) continue;
         if (field.type === 'secret' && !newVal && config[key]) continue;
 
-        if (!newVal && !field.required) {
+        // Empty text or number: the setting goes back to unset (its default).
+        if (newVal === '' && !field.required) {
           const res = await apiFetch(endpoint, {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/json' },
@@ -229,22 +276,20 @@ export function ExtensionDetailPage({ kind, id }: Props) {
           continue;
         }
 
-        let value: unknown = newVal;
-        if (field.type === 'boolean') value = newVal === 'true';
-        else if (field.type === 'number') value = Number(newVal);
+        const value: unknown = typeof newVal === 'string' && field.type !== 'secret' && !field.multiline ? newVal.trim() : newVal;
         const res = await apiFetch(endpoint, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ key, value }),
         });
-        if (res.ok) setConfig((prev) => ({ ...prev, [key]: value }));
+        if (res.ok) setConfig((prev) => ({ ...prev, [key]: field.type === 'secret' ? SECRET_MASK : value }));
         else await noteError(res);
       }
       setMessage(failed
-        ? { type: 'error', text: firstError ?? 'Some settings could not be saved' }
-        : { type: 'success', text: 'Settings saved' });
+        ? { type: 'error', text: firstError ?? t('settings_partial') }
+        : { type: 'success', text: t('settings_saved') });
     } catch {
-      setMessage({ type: 'error', text: 'Could not save the settings' });
+      setMessage({ type: 'error', text: t('settings_failed') });
     } finally {
       setSaving(false);
     }
@@ -254,14 +299,14 @@ export function ExtensionDetailPage({ kind, id }: Props) {
     setBusy(what);
     setMessage(null);
     try {
-      const res = await apiFetch(words.endpoint, {
+      const res = await apiFetch(listEndpoint, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id, ...body }),
       });
       if (res.ok) return true;
       const data = await res.json().catch(() => ({}));
-      setMessage({ type: 'error', text: data.error || `Could not change the ${words.one}` });
+      setMessage({ type: 'error', text: data.error || t('change_failed', { kind }) });
       return false;
     } finally {
       setBusy(null);
@@ -283,33 +328,28 @@ export function ExtensionDetailPage({ kind, id }: Props) {
   async function save() {
     if (availabilityDirty && !(await saveAvailability())) return;
     if (dirty) await saveConfig();
-    else setMessage({ type: 'success', text: 'Saved' });
+    else setMessage({ type: 'success', text: t('saved') });
   }
 
   async function rollback(version: string) {
     if (!entry) return;
     const ok = await confirm({
-      title: `Roll back to v${version}?`,
-      message: `"${entry.name}" v${version} replaces v${entry.version}. The copy kept on this server is used.`
-        + (entry.changelog ? ` What v${entry.version} changed, listed under Versions, is undone.` : ''),
-      confirmText: 'Roll back',
-      cancelText: 'Cancel',
+      title: t('rollback_title', { version }),
+      message: t('rollback_message', { name: entry.name, version, installed: entry.version })
+        + (entry.changelog ? ` ${t('rollback_undoes', { installed: entry.version })}` : '')
+        + withdrawnNote(version, entry.previousWithdrawn?.[version], t),
+      confirmText: t('roll_back'),
     });
     if (!ok) return;
     setBusy(`rollback:${version}`);
     setMessage(null);
     try {
-      const res = await apiFetch(`/api/admin/extensions/${kind}/${encodeURIComponent(id)}/rollback`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ version }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setMessage({ type: 'success', text: `"${entry.name}" rolled back to v${version}` });
+      const result = await rollbackVersion({ kind, id, name: entry.name, version }, confirm, t);
+      if (result.ok) {
+        setMessage({ type: 'success', text: t('rolled_back', { name: entry.name, version }) });
         await load();
       } else {
-        setMessage({ type: 'error', text: data.error || 'Rollback failed' });
+        setMessage({ type: 'error', text: result.error });
       }
     } finally {
       setBusy(null);
@@ -319,16 +359,18 @@ export function ExtensionDetailPage({ kind, id }: Props) {
   async function remove() {
     if (!entry) return;
     const ok = await confirm({
-      title: `Remove "${entry.name}"?`,
-      message: 'It is removed for every user, with the versions kept on this server. This cannot be undone.',
-      confirmText: 'Remove',
-      cancelText: 'Cancel',
+      title: t('remove_title', { name: entry.name }),
+      // A plugin's settings and stored keys go with it; a theme has neither.
+      message: kind === 'plugin'
+        ? t('remove_plugin_message') + connectedAccountsNote(entry, t)
+        : t('remove_theme_message'),
+      confirmText: t('remove'),
       variant: 'destructive',
     });
     if (!ok) return;
     setBusy('remove');
     setMessage(null);
-    const res = await apiFetch(words.endpoint, {
+    const res = await apiFetch(listEndpoint, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id }),
@@ -338,19 +380,19 @@ export function ExtensionDetailPage({ kind, id }: Props) {
       return;
     }
     const data = await res.json().catch(() => ({}));
-    setMessage({ type: 'error', text: data.error || 'Could not remove it' });
+    setMessage({ type: 'error', text: data.error || t('remove_failed') });
     setBusy(null);
   }
 
-  const back = { href: listHref, label: words.many };
+  const back = { href: listHref, label: nav.page(kind === 'plugin' ? 'plugins' : 'themes') };
   const Icon = kind === 'plugin' ? Puzzle : SwatchBook;
 
   if (loading && !entry) {
     return (
       <div>
-        <AdminPageHeader back={back} title={<span className="text-muted-foreground">Loading</span>} />
+        <AdminPageHeader back={back} title={<span className="text-muted-foreground">{tOrg('loading')}</span>} />
         <div className="flex items-center justify-center py-12 text-sm text-muted-foreground">
-          <Loader2 className="me-2 h-4 w-4 animate-spin" /> Loading
+          <Loader2 className="me-2 h-4 w-4 animate-spin" /> {tOrg('loading')}
         </div>
       </div>
     );
@@ -359,7 +401,11 @@ export function ExtensionDetailPage({ kind, id }: Props) {
   if (!entry) {
     return (
       <div>
-        <AdminPageHeader back={back} title={`${words.one[0].toUpperCase()}${words.one.slice(1)} not found`} description={<>Nothing is installed under the id <code className="font-mono text-xs">{id}</code>.</>} />
+        <AdminPageHeader
+          back={back}
+          title={t('not_found', { kind })}
+          description={t.rich('not_found_description', { id, code: (chunks) => <code className="font-mono text-xs">{chunks}</code> })}
+        />
       </div>
     );
   }
@@ -381,32 +427,32 @@ export function ExtensionDetailPage({ kind, id }: Props) {
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
             {entry.name}
             <span className="text-sm font-normal text-muted-foreground">v{entry.version}</span>
-            {entry.forceEnabled && <Badge tone="warning" icon={<Lock className="h-3 w-3" />}>Always on</Badge>}
-            {entry.dev && <Badge tone="info" title="Loaded from the dev plugins directory">Dev</Badge>}
+            {entry.forceEnabled && <Badge tone="warning" icon={<Lock className="h-3 w-3" />}>{t('always_on')}</Badge>}
+            {entry.dev && <Badge tone="info" title={t('dev_title')}>{t('dev')}</Badge>}
           </span>
         )}
         description={(
           <>
-            by {entry.author || 'unknown'}
-            {entry.type && <> &middot; {kind === 'plugin' ? pluginTypeLabel(entry.type) : entry.type}</>}
+            {entry.author ? t('by_author', { author: entry.author }) : t('by_unknown')}
+            {entry.type && <> &middot; {kind === 'plugin' ? pluginTypeLabel(entry.type, t) : entry.type}</>}
             {entry.variants && entry.variants.length > 0 && <> &middot; {entry.variants.join(', ')}</>}
-            {entry.installedAt && <> &middot; installed {new Date(entry.installedAt).toLocaleDateString()}</>}
+            {entry.installedAt && <> &middot; {t('installed_on', { date: new Date(entry.installedAt).toLocaleDateString() })}</>}
           </>
         )}
         actions={(
           <>
             <label className="flex h-9 items-center gap-2.5 rounded-md border border-input bg-background px-3 text-sm">
-              <span className={cn('font-medium', shownEnabled ? 'text-foreground' : 'text-muted-foreground')}>{shownEnabled ? 'On' : 'Off'}</span>
+              <span className={cn('font-medium', shownEnabled ? 'text-foreground' : 'text-muted-foreground')}>{shownEnabled ? tAdminCommon('on') : tAdminCommon('off')}</span>
               <ToggleSwitch
                 checked={shownEnabled}
                 disabled={busy === 'availability' || shownForced}
                 onChange={(v) => { setMessage(null); setAvailabilityDraft((prev) => ({ ...prev, enabled: v })); }}
-                ariaLabel={`${entry.name} enabled`}
+                ariaLabel={t('switch_label', { name: entry.name })}
               />
             </label>
             <Button variant="outline" size="sm" className="gap-2 text-destructive hover:text-destructive" disabled={busy === 'remove'} onClick={() => void remove()}>
               {busy === 'remove' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-              Remove
+              {t('remove')}
             </Button>
           </>
         )}
@@ -417,18 +463,16 @@ export function ExtensionDetailPage({ kind, id }: Props) {
       <ConfirmDialog {...confirmProps} />
 
       <div className="space-y-10">
-        <SettingsSection id="availability" title="Availability" description={`Whether users get this ${words.one} and whether they can turn it off.`}>
+        <SettingsSection id="availability" title={t('availability')} description={t('availability_description', { kind })}>
           {kind === 'plugin' ? (
             <SettingItem
-              label="For users"
-              description={shownEnabled
-                ? PLUGIN_USER_MODES.find((m) => m.value === shownMode)!.description
-                : 'The plugin is off for everyone. Turn it on at the top of this page first.'}
+              label={t('for_users')}
+              description={shownEnabled ? userModeText(shownMode, t).description : t('plugin_off')}
             >
               <Select
                 value={shownMode}
                 disabled={busy === 'availability'}
-                options={PLUGIN_USER_MODES.map(({ value, label }) => ({ value, label }))}
+                options={PLUGIN_USER_MODES.map((value) => ({ value, label: userModeText(value, t).label }))}
                 onChange={(value) => {
                   setMessage(null);
                   setAvailabilityDraft((prev) => ({ ...prev, forceEnabled: value === 'always', defaultOff: value === 'default-off' }));
@@ -437,8 +481,8 @@ export function ExtensionDetailPage({ kind, id }: Props) {
             </SettingItem>
           ) : (
             <SettingItem
-              label="Always on for everyone"
-              description="Users can't deactivate it. Turning this on also enables the theme."
+              label={t('theme_always_on')}
+              description={t('theme_always_on_description')}
             >
               <ToggleSwitch
                 checked={shownForced}
@@ -447,19 +491,19 @@ export function ExtensionDetailPage({ kind, id }: Props) {
               />
             </SettingItem>
           )}
-          <SettingItem label="Source" description={entry.source?.kind === 'marketplace' ? 'Installed from the extension directory; updates show up in the marketplace.' : 'Installed from an uploaded ZIP.'}>
+          <SettingItem label={t('source')} description={entry.source?.kind === 'marketplace' ? t('source_marketplace') : t('source_upload')}>
             {entry.source?.kind === 'marketplace' ? (
               <AdminLink href={adminPath('marketplace', entry.source.slug)} className="inline-flex items-center gap-1.5 text-sm text-foreground hover:underline">
-                <Store className="h-4 w-4 text-muted-foreground" /> Open in marketplace
+                <Store className="h-4 w-4 text-muted-foreground" /> {t('open_in_marketplace')}
               </AdminLink>
             ) : (
-              <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground"><Upload className="h-4 w-4" /> Upload</span>
+              <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground"><Upload className="h-4 w-4" /> {t('upload')}</span>
             )}
           </SettingItem>
         </SettingsSection>
 
         {kind === 'plugin' && (
-          <SettingsSection id="permissions" title="Permissions" description={perms.length === 0 ? 'This plugin asks for no permissions.' : 'What the plugin may do in each user\'s mailbox. High-risk ones first.'}>
+          <SettingsSection id="permissions" title={t('permissions')} description={perms.length === 0 ? t('permissions_none') : t('permissions_description')}>
             {perms.length > 0 && (
               <ul className="divide-y divide-border rounded-lg border border-border">
                 {perms.map((perm) => {
@@ -467,10 +511,10 @@ export function ExtensionDetailPage({ kind, id }: Props) {
                   return (
                     <li key={perm} className="flex items-center gap-2.5 px-3 py-2 text-sm">
                       {risky
-                        ? <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-label="High risk" />
+                        ? <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-label={t('high_risk')} />
                         : <Shield className="h-4 w-4 shrink-0 text-muted-foreground/60" />}
                       <PermissionText perm={perm} />
-                      {risky && <Badge tone="warning">High risk</Badge>}
+                      {risky && <Badge tone="warning">{t('high_risk')}</Badge>}
                     </li>
                   );
                 })}
@@ -479,15 +523,15 @@ export function ExtensionDetailPage({ kind, id }: Props) {
           </SettingsSection>
         )}
 
-        <SettingsSection id="versions" title="Versions" description={previous.length === 0 ? 'No earlier version is kept on this server.' : 'Earlier versions kept on this server can be put back without the directory.'}>
-          <VersionRow label="Installed" changelog={entry.changelog} notesLabel={`What's new in v${entry.version}`}>
+        <SettingsSection id="versions" title={t('versions')} description={previous.length === 0 ? t('versions_none') : t('versions_description')}>
+          <VersionRow label={t('version_installed')} changelog={entry.changelog} notesLabel={t('whats_new_in', { version: entry.version })}>
             <span className="font-mono text-sm text-foreground">v{entry.version}</span>
           </VersionRow>
           {previous.map((version) => (
-            <VersionRow key={version} label={`v${version}`} description="Kept on this server" changelog={entry.previousChangelogs?.[version]} notesLabel="Changelog">
+            <VersionRow key={version} label={`v${version}`} description={t('version_kept')} changelog={entry.previousChangelogs?.[version]} notesLabel={t('changelog')}>
               <Button variant="outline" size="sm" className="gap-1.5" disabled={busy !== null} onClick={() => void rollback(version)}>
                 {busy === `rollback:${version}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-                Roll back
+                {t('roll_back')}
               </Button>
             </VersionRow>
           ))}
@@ -496,41 +540,26 @@ export function ExtensionDetailPage({ kind, id }: Props) {
         {kind === 'plugin' && <PluginAdminSection pluginId={id} />}
 
         {/* The plugin's own settings come last: they are the long part. */}
-        {kind === 'plugin' && hasSchema && schema && (
-          <SettingsSection id="settings" title="Settings" description="What this plugin reads from the server. Saved for every user.">
-            {Object.entries(schema).map(([key, field]) => field.type === 'string' && field.multiline ? (
-              <MultilineConfigItem
-                key={key}
-                field={field}
-                value={formValues[key] ?? ''}
-                onChange={(v) => setFormValues((prev) => ({ ...prev, [key]: v }))}
-              />
-            ) : (
-              <SettingItem
-                key={key}
-                label={field.required ? `${field.label} *` : field.label}
-                description={field.description}
-              >
-                <ConfigFieldControl
-                  field={field}
-                  value={formValues[key] ?? ''}
-                  stored={config[key] !== undefined && config[key] !== null && config[key] !== ''}
-                  revealed={!!revealSecrets[key]}
-                  onReveal={() => setRevealSecrets((prev) => ({ ...prev, [key]: !prev[key] }))}
-                  onChange={(v) => setFormValues((prev) => ({ ...prev, [key]: v }))}
-                />
-              </SettingItem>
-            ))}
-          </SettingsSection>
-        )}
+        {/* Fields without a group under "Settings", each group under its own heading. */}
+        {hasSchema && configGroups.map((g) => (
+          g.heading === null ? (
+            <SettingsSection key="" id="settings" title={tCommon('settings')} description={t('settings_description')}>
+              <div>{g.rows}</div>
+            </SettingsSection>
+          ) : (
+            <SettingsSection key={g.key} id={`settings-${g.key.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`} title={g.heading}>
+              <div>{g.rows}</div>
+            </SettingsSection>
+          )
+        ))}
       </div>
 
       <AdminSaveBar
         dirty={dirty || availabilityDirty}
         saving={saving || busy === 'availability'}
         onSave={() => void save()}
-        onDiscard={() => { setFormValues(savedValues); setAvailabilityDraft({}); }}
-        saveLabel="Save"
+        onDiscard={() => { setFormValues(savedValues); setAvailabilityDraft({}); setShowErrors(false); }}
+        saveLabel={tCommon('save')}
       />
     </div>
   );
@@ -561,107 +590,34 @@ function VersionRow({ label, description, changelog, notesLabel, children }: {
   );
 }
 
-function ConfigFieldControl({ field, value, stored, revealed, onReveal, onChange }: {
-  field: ConfigField;
-  value: string;
-  stored: boolean;
-  revealed: boolean;
-  onReveal: () => void;
-  onChange: (value: string) => void;
-}) {
-  const width = 'w-full sm:w-64';
-  if (field.type === 'boolean') {
-    return (
-      <ToggleSwitch checked={(value || String(field.default ?? 'false')) === 'true'} onChange={(v) => onChange(v ? 'true' : 'false')} />
-    );
-  }
-  if (field.type === 'select' && field.options) {
-    return (
-      <select value={value} onChange={(e) => onChange(e.target.value)} aria-label={field.label} className={cn(inputClass, width, 'cursor-pointer')}>
-        <option value="">Choose</option>
-        {field.options.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-      </select>
-    );
-  }
-  if (field.type === 'secret') {
-    return (
-      <div className={cn('relative', width)}>
-        <input
-          type={revealed ? 'text' : 'password'}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={stored ? 'Saved. Type to replace' : field.placeholder || ''}
-          aria-label={field.label}
-          autoComplete="off"
-          className={cn(inputClass, 'w-full pe-9 font-mono')}
-        />
-        <button
-          type="button"
-          onClick={onReveal}
-          className="absolute end-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
-          aria-label={revealed ? 'Hide' : 'Show'}
-        >
-          {revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-        </button>
-      </div>
-    );
-  }
-  return (
-    <input
-      type={field.type === 'number' ? 'number' : 'text'}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      placeholder={field.placeholder || ''}
-      aria-label={field.label}
-      autoComplete="off"
-      className={cn(inputClass, width)}
-    />
-  );
-}
-
-/**
- * A setting that takes several lines: label and description on top, a
- * full-width text box under them, as wide as the section.
- */
-function MultilineConfigItem({ field, value, onChange }: {
-  field: ConfigField;
-  value: string;
-  onChange: (value: string) => void;
-}) {
-  const id = useId();
-  return (
-    <div data-search-label={field.label} className="py-3 border-b border-border last:border-0">
-      <label htmlFor={id} className="text-sm font-medium text-foreground">
-        {field.required ? `${field.label} *` : field.label}
-      </label>
-      {field.description && <p id={`${id}-desc`} className="text-xs text-muted-foreground mt-1">{field.description}</p>}
-      <textarea
-        id={id}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={field.placeholder || ''}
-        aria-describedby={field.description ? `${id}-desc` : undefined}
-        rows={5}
-        className={cn(inputClass, 'mt-2 block h-auto min-h-24 w-full resize-y py-2 leading-relaxed')}
-      />
-    </div>
-  );
-}
-
 /**
  * The plugin's own `admin-plugin-page` slot, if it offers one. Sandboxed
  * plugins ship a React component under `slots['admin-plugin-page']` and the
  * host gives it an iframe here.
  */
 function PluginAdminSection({ pluginId }: { pluginId: string }) {
+  const t = useTranslations('admin.extension');
   const offers = usePluginSlotOffers('admin-plugin-page');
   const offer = offers.find((o) => o.pluginId === pluginId);
   if (!offer) return null;
   return (
-    <SettingsSection id="plugin-panel" title="Plugin panel" description="Provided by the plugin itself.">
-      <div className="overflow-hidden rounded-lg border border-border">
-        <PluginIframeSlot pluginId={pluginId} slot="admin-plugin-page" />
-      </div>
+    <SettingsSection id="plugin-panel" title={t('plugin_panel')}>
+      <PluginIframeSlot pluginId={pluginId} slot="admin-plugin-page" />
     </SettingsSection>
   );
+}
+
+/**
+ * What the Remove question adds for a plugin users connect accounts of other
+ * services to: a key or app password they made there for it stays valid on
+ * that service unless the plugin says how to revoke it (credentials' revoke,
+ * lib/plugin-secrets/revoke.ts), and then only for the servers that answer.
+ */
+export function connectedAccountsNote(entry: { credentials?: unknown }, t: Translate): string {
+  const specs = Object.values((entry.credentials && typeof entry.credentials === 'object' ? entry.credentials : {}) as Record<string, { scope?: unknown; label?: unknown; revoke?: unknown }>)
+    .filter((c) => c?.scope === 'user');
+  if (specs.length === 0) return '';
+  const services = [...new Set(specs.map((c) => (typeof c.label === 'string' && c.label ? c.label : t('other_service'))))].join(', ');
+  const revoked = specs.every((c) => !!c.revoke);
+  return ` ${revoked ? t('remove_accounts_revoked', { services }) : t('remove_accounts_kept', { services })}`;
 }

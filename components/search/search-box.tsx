@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
+import { cn } from "@/lib/cn";
 import { ToolbarSearch } from "@/components/ui/toolbar";
 import { useContactStore } from "@/stores/contact-store";
 import { useSearchHistoryStore } from "@/stores/search-history-store";
@@ -27,6 +28,70 @@ interface SearchBoxProps {
   placeholder?: string;
   /** A control at the end of the field, after the clear button (the filter toggle). */
   trailing?: React.ReactNode;
+  /** Classes for the box, e.g. a minimum width in a bar it shares. */
+  className?: string;
+  /**
+   * Escape closes the innermost open thing first: the suggestions, then
+   * what this returns true for having closed (the filter panel), and only
+   * then leaves the search.
+   */
+  onEscape?: () => boolean;
+}
+
+const EMPTY_SUGGESTIONS: SearchSuggestion[] = [];
+
+function readSearchSuggestions(draft: string): SearchSuggestion[] {
+  const query = draft.trim();
+  const matches = query ? useContactStore.getState().getAutocomplete(query).filter((r) => !r.group && r.email) : [];
+  const senders = query ? listSenderMatches(useEmailStore.getState().emails, query) : [];
+  return buildSearchSuggestions(draft, useSearchHistoryStore.getState().recentSearches, [...matches, ...senders]);
+}
+
+function SearchBoxDropdown({
+  id,
+  draft,
+  suggestions,
+  selectedIndex,
+  onSelect,
+  onSelectContactTo,
+  onStoreChange,
+}: {
+  id: string;
+  draft: string;
+  suggestions: SearchSuggestion[];
+  selectedIndex: number;
+  onSelect: (suggestion: SearchSuggestion) => void;
+  onSelectContactTo: (contact: { name: string; email: string }) => void;
+  onStoreChange: () => void;
+}) {
+  // Subscriptions live here so closed SearchBox never re-renders when
+  // contacts, directory principals, or recent searches finish loading.
+  const contacts = useContactStore((s) => s.contacts);
+  const recentRecipients = useContactStore((s) => s.recentRecipients);
+  const directoryPrincipals = useContactStore((s) => s.directoryPrincipals);
+  const recentSearches = useSearchHistoryStore((s) => s.recentSearches);
+  const removeRecentSearch = useSearchHistoryStore((s) => s.removeRecentSearch);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    onStoreChange();
+  }, [contacts, recentRecipients, directoryPrincipals, recentSearches, onStoreChange]);
+
+  if (suggestions.length === 0) return null;
+  return (
+    <SearchSuggestions
+      id={id}
+      query={draft}
+      suggestions={suggestions}
+      selectedIndex={selectedIndex}
+      onSelect={onSelect}
+      onSelectContactTo={onSelectContactTo}
+      onRemoveRecent={removeRecentSearch}
+    />
+  );
 }
 
 /**
@@ -36,13 +101,14 @@ interface SearchBoxProps {
  * reuses the composer's contact autocomplete lookup so directory principals,
  * address-book contacts and recent recipients all surface here too.
  */
-export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact, disabled = false, title, autoFocus, placeholder, trailing }: SearchBoxProps) {
+export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact, disabled = false, title, autoFocus, placeholder, trailing, onEscape, className }: SearchBoxProps) {
   const t = useTranslations("sidebar");
   const listId = `search-suggestions-${useId().replace(/:/g, "")}`;
 
-  const containerRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(-1);
+  const [storeTick, setStoreTick] = useState(0);
+  const bumpStoreTick = useCallback(() => setStoreTick((n) => n + 1), []);
   // The text being typed belongs to the box until it is submitted, cleared or
   // the box loses focus. `value` is the search in force; handing it every
   // keystroke re-rendered the whole mail view per character typed.
@@ -53,28 +119,16 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
     setDraft(value);
   }
   const commitDraft = () => {
-    if (draft !== value) onChange(draft);
+    if (draft !== value) {
+      onChange(draft);
+    }
   };
 
-  const getAutocomplete = useContactStore((s) => s.getAutocomplete);
-  // Subscribed only so the memo below recomputes as the lookup's inputs load.
-  const contacts = useContactStore((s) => s.contacts);
-  const recentRecipients = useContactStore((s) => s.recentRecipients);
-  const directoryPrincipals = useContactStore((s) => s.directoryPrincipals);
-  const recentSearches = useSearchHistoryStore((s) => s.recentSearches);
-  const removeRecentSearch = useSearchHistoryStore((s) => s.removeRecentSearch);
-
   const suggestions = useMemo<SearchSuggestion[]>(() => {
-    const query = draft.trim();
-    const matches = query ? getAutocomplete(query).filter((r) => !r.group && r.email) : [];
-    // Then the senders of the mail on screen, read as typed (no subscription:
-    // the list changing doesn't need the box drawn again).
-    const senders = query ? listSenderMatches(useEmailStore.getState().emails, query) : [];
-    return buildSearchSuggestions(draft, recentSearches, [...matches, ...senders]);
-    // The three store slices are inputs of getAutocomplete (read via get()),
-    // not of this closure — list them so the memo recomputes when they load.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft, recentSearches, getAutocomplete, contacts, recentRecipients, directoryPrincipals]);
+    if (!open || disabled) return EMPTY_SUGGESTIONS;
+    void storeTick;
+    return readSearchSuggestions(draft);
+  }, [open, disabled, draft, storeTick]);
 
   const showDropdown = open && !disabled && suggestions.length > 0;
   const activeIndex = showDropdown && selectedIndex < suggestions.length ? selectedIndex : -1;
@@ -100,7 +154,19 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!showDropdown) {
-      if (e.key === "ArrowDown" && suggestions.length > 0 && !disabled) {
+      // Escape leaves the search, as the clear button does. The field's own
+      // Escape emptied only the text and left the results on screen.
+      if (e.key === "Escape" && onEscape?.()) {
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "Escape" && (draft || value)) {
+        e.preventDefault();
+        setDraft("");
+        if (value) onClear();
+        return;
+      }
+      if (e.key === "ArrowDown" && !disabled && readSearchSuggestions(draft).length > 0) {
         e.preventDefault();
         setOpen(true);
         setSelectedIndex(0);
@@ -125,7 +191,7 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
   };
 
   return (
-    <div ref={containerRef} className="relative flex-1">
+    <div className={cn("relative flex-1", className)}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -156,10 +222,14 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
           onBlur={(e) => {
             // Focus moving into the dropdown (e.g. its action buttons) keeps it open.
             const next = e.relatedTarget as Node | null;
-            if (next && containerRef.current?.contains(next)) return;
+            if (next && document.getElementById(listId)?.contains(next)) return;
             // Anything that reads the query from outside (the filter panel's
             // search) sees what was typed once focus moves to it.
             commitDraft();
+            // A search still in force shows its text: an emptied box the
+            // page kept the search for (only Enter, Escape or ✕ leave it)
+            // gets the text back, instead of a placeholder over its results.
+            if (!draft.trim() && value) setDraft(value);
             close();
           }}
           onKeyDown={handleKeyDown}
@@ -182,10 +252,10 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
           title={title}
         />
       </form>
-      {showDropdown && (
-        <SearchSuggestions
+      {open && !disabled && (
+        <SearchBoxDropdown
           id={listId}
-          query={draft}
+          draft={draft}
           suggestions={suggestions}
           selectedIndex={activeIndex}
           onSelect={select}
@@ -193,7 +263,7 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
             close();
             onSelectContact(contact, "to");
           }}
-          onRemoveRecent={removeRecentSearch}
+          onStoreChange={bumpStoreTick}
         />
       )}
     </div>

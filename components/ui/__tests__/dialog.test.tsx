@@ -23,8 +23,7 @@ describe('Dialog', () => {
     expect(dialog.closest('body > div.fixed')).not.toBeNull();
     expect(dialog).toHaveAttribute('aria-modal', 'true');
     expect(dialog).toHaveAccessibleDescription('Pick a name');
-    expect(screen.getByRole('heading', { level: 2, name: 'Rename' })).toHaveClass('text-lg', 'font-semibold');
-    expect(backdropOf(dialog)).toHaveClass('z-[60]', 'bg-black/50');
+    expect(screen.getByRole('heading', { level: 2, name: 'Rename' })).toBeInTheDocument();
   });
 
   it('has a named close button at the top end that closes it', () => {
@@ -101,6 +100,21 @@ describe('Dialog', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps its submit from the form it is rendered in', () => {
+    const outer = vi.fn((e: React.FormEvent) => e.preventDefault());
+    const inner = vi.fn((e: React.FormEvent) => e.preventDefault());
+    render(
+      <form onSubmit={outer}>
+        <Dialog isOpen onClose={() => {}} title="T" onSubmit={inner}>
+          <button type="submit">ok</button>
+        </Dialog>
+      </form>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'ok' }));
+    expect(inner).toHaveBeenCalledTimes(1);
+    expect(outer).not.toHaveBeenCalled();
+  });
+
   it('closes on Escape after the focus left for the page', () => {
     const onClose = vi.fn();
     render(<Dialog isOpen onClose={onClose} title="T"><p>text</p></Dialog>);
@@ -117,7 +131,6 @@ describe('ConfirmDialog on the Dialog shell', () => {
     );
     const dialog = screen.getByRole('alertdialog', { name: 'Delete file?' });
     expect(dialog).toHaveAccessibleDescription('It is gone for good.');
-    expect(dialog).toHaveClass('max-w-md', 'rounded-lg', 'shadow-xl');
     const buttons = screen.getAllByRole('button');
     expect(buttons.map((b) => b.textContent)).toEqual(['cancel', 'Delete']);
   });

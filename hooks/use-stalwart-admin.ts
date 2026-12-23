@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/browser-navigation";
 import { IS_LITE } from "@/lib/lite";
+import { signInAsStalwartAdmin } from "@/lib/admin/stalwart-sign-in";
+import { stalwartAdminAnswered, stalwartAdminAsked } from "@/lib/admin/stalwart-admin-settled";
 import { useAccountStore } from "@/stores/account-store";
 import { useAuthStore } from "@/stores/auth-store";
 
@@ -16,8 +18,11 @@ import { useAuthStore } from "@/stores/auth-store";
  * open account, once at mount, hid the console whenever the admin login was
  * not the open one: after a restart the other logins are restored in the
  * background, after the shell has rendered (#1532).
+ *
+ * `ask` false leaves the logins unasked, for a caller that needs the answer
+ * only some of the time.
  */
-export function useStalwartAdmin(): boolean {
+export function useStalwartAdmin(ask = true): boolean {
   const [isStalwartAdmin, setIsStalwartAdmin] = useState(false);
   // The cookie slots of the connected logins, as a string the effect can key on.
   const connectedSlots = useAccountStore((s) => s.accounts
@@ -36,7 +41,7 @@ export function useStalwartAdmin(): boolean {
 
   useEffect(() => {
     // No admin console in the static Lite build.
-    if (IS_LITE) return;
+    if (IS_LITE || !ask) return;
     const slots = connectedSlots ? connectedSlots.split(',').map(Number) : [];
     // A login that signed out is asked again should it, or another login in
     // its slot, sign in.
@@ -59,26 +64,30 @@ export function useStalwartAdmin(): boolean {
       if (asked.current.has(slot)) continue;
       asked.current.add(slot);
       const headers = { 'X-JMAP-Cookie-Slot': String(slot) };
+      // Whoever reserves the console's entry meanwhile learns when the
+      // answer is in (lib/admin/stalwart-admin-settled.ts).
+      stalwartAdminAsked();
+      let saidAdmin = false;
       apiFetch('/api/admin/auth', { headers })
         .then(res => res.json())
         .then(data => {
           if (!data.stalwartAdmin || admin.current) return;
           // Signed out while the answer was on its way.
           if (!asked.current.has(slot)) return;
+          saidAdmin = true;
           admin.current = { slot, autoLogin: data.stalwartAutoLogin === true };
           setIsStalwartAdmin(true);
+          // Shared with whoever else on the page asks for it (the admin
+          // pages' layout, the other bar), so one session is opened.
           if (!data.authenticated && data.stalwartAutoLogin === true) {
-            apiFetch('/api/admin/auth', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', ...headers },
-              body: JSON.stringify({ stalwartAuth: true }),
-            }).catch(() => {});
+            signInAsStalwartAdmin(slot).catch(() => {});
           }
         })
         // Unanswered: ask this login again the next time the set changes.
-        .catch(() => { asked.current.delete(slot); });
+        .catch(() => { asked.current.delete(slot); })
+        .finally(() => stalwartAdminAnswered(saidAdmin));
     }
-  }, [connectedSlots, revision]);
+  }, [connectedSlots, revision, ask]);
 
   return isStalwartAdmin;
 }

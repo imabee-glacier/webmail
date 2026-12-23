@@ -7,7 +7,6 @@ import type { IJMAPClient } from '@/lib/jmap/client-interface';
 // went nowhere; the import, subscription and new-calendar dialogs were
 // hand-rolled: Escape only worked from some places and no focus handling.
 
-vi.mock('../participant-availability', () => ({ ParticipantAvailability: () => null }));
 
 import { EventModal } from '../event-modal';
 import { ICalImportModal } from '../ical-import-modal';
@@ -23,7 +22,7 @@ const client = { getAccountId: () => 'acct' } as unknown as IJMAPClient;
 describe('calendar dialogs', () => {
   it('opens a new event with the cursor in Title', () => {
     render(<EventModal calendars={calendars} onSave={vi.fn()} onClose={vi.fn()} />);
-    expect(document.activeElement).toBe(screen.getByPlaceholderText('form.title'));
+    expect(document.activeElement).toBe(screen.getByPlaceholderText('form.title_example'));
   });
 
   it('closes the import dialog with Escape, wherever the focus is', () => {
@@ -57,11 +56,6 @@ describe('calendar dialogs', () => {
 });
 
 describe('import dialog from the keyboard', () => {
-  it('lets the keyboard reach the file drop zone', () => {
-    render(<ICalImportModal calendars={calendars} client={client} onClose={vi.fn()} />);
-    expect(screen.getByRole('button', { name: /select_file/ })).toBeInTheDocument();
-  });
-
   // It focused the hidden file input, which can't take the focus, so the
   // focus stayed on the page behind and Tab walked the calendar.
   it('opens with the focus on the drop zone, or on the address field for a link', () => {

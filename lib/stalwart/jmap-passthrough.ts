@@ -1,9 +1,8 @@
 import { apiFetch } from '@/lib/browser-navigation';
 import { getActiveAccountSlotHeaders } from '@/lib/auth/active-account-slot';
 import { IS_LITE } from '@/lib/lite';
-
-export type JmapMethodCall = [string, Record<string, unknown>, string];
-export type JmapMethodResponse = [string, Record<string, unknown>, string];
+import type { ManagementCapability } from '@/lib/stalwart/management-capability';
+import type { JmapInvocation } from '@/lib/stalwart/jmap-api';
 
 export const STALWART_JMAP_USING = ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'];
 
@@ -27,6 +26,8 @@ export interface StalwartJmapOptions {
    * background multi-account restore.
    */
   slot?: number;
+  /** Account capability detected by the caller. Supply its captured cookie slot alongside it. */
+  management?: { accountId: string; capability: ManagementCapability };
 }
 
 /**
@@ -35,13 +36,19 @@ export interface StalwartJmapOptions {
  * stay in an httpOnly cookie.
  */
 export async function stalwartJmap(
-  methodCalls: JmapMethodCall[],
+  methodCalls: JmapInvocation[],
   options: StalwartJmapOptions = {},
-): Promise<JmapMethodResponse[]> {
+): Promise<JmapInvocation[]> {
   if (IS_LITE) {
     // The static build has no server to hold the credentials; behave exactly
     // like a deployment with the passthrough switched off (#904).
     throw buildError('Stalwart management passthrough is not available in the static build', 404);
+  }
+  if (options.management && (
+    typeof options.slot !== 'number' ||
+    methodCalls.some(([, args]) => args.accountId !== options.management!.accountId)
+  )) {
+    throw buildError('Account management requests must use the captured account and cookie slot', 400);
   }
   const slotHeaders = typeof options.slot === 'number'
     ? { 'X-JMAP-Cookie-Slot': String(options.slot) }
@@ -49,7 +56,12 @@ export async function stalwartJmap(
   const response = await apiFetch('/api/account/stalwart/jmap', {
     method: 'POST',
     headers: { ...slotHeaders, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ using: STALWART_JMAP_USING, methodCalls }),
+    body: JSON.stringify({
+      using: options.management
+        ? ['urn:ietf:params:jmap:core', options.management.capability]
+        : STALWART_JMAP_USING,
+      methodCalls,
+    }),
   });
 
   if (!response.ok) {
@@ -62,7 +74,7 @@ export async function stalwartJmap(
   }
 
   const data = await response.json();
-  const responses = (data.methodResponses ?? []) as JmapMethodResponse[];
+  const responses = (data.methodResponses ?? []) as JmapInvocation[];
 
   const first = responses[0];
   if (first && first[0] === 'error') {
@@ -77,7 +89,7 @@ export async function stalwartJmap(
 }
 
 export function requireResult<T = Record<string, unknown>>(
-  responses: JmapMethodResponse[],
+  responses: JmapInvocation[],
   expectedMethod: string,
 ): T {
   const match = responses.find(r => r[0] === expectedMethod);

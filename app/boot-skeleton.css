@@ -30,8 +30,8 @@
   }
 }
 
-/* Compose heads the folder sidebar, in place of the account switcher. */
-@custom-variant boot-sidebar-compose (&:where([data-boot-sidebar-compose="on"] *));
+/* The folder sidebar's account switcher is turned off (sidebarAccountSwitcher). */
+@custom-variant boot-no-sidebar-switcher (&:where([data-boot-sidebar-switcher="off"] *));
 
 /* A message, thread, contact, settings page or admin page is open. */
 @custom-variant boot-open (&:where([data-boot-pane] *));
@@ -60,10 +60,52 @@
 @custom-variant boot-no-calendar (&:where([data-boot-rail]:not([data-boot-rail~="calendar"]) *));
 @custom-variant boot-no-contacts (&:where([data-boot-rail]:not([data-boot-rail~="contacts"]) *));
 @custom-variant boot-no-files (&:where([data-boot-rail]:not([data-boot-rail~="files"]) *));
+@custom-variant boot-rail-tasks (&:where([data-boot-rail~="tasks"] *));
 @custom-variant boot-rail-add-app (&:where([data-boot-rail~="add-app"] *));
 @custom-variant boot-rail-admin (&:where([data-boot-rail~="admin"] *));
 @custom-variant boot-rail-a11y (&:where([data-boot-rail~="a11y"] *));
 @custom-variant boot-rail-quota (&:where([data-boot-rail~="quota"] *));
+@custom-variant boot-has-rail (&:where([data-boot-rail] *));
+/* The rail had a logo above its entries (bulwark-boot-hints logo). */
+@custom-variant boot-rail-logo (&:where([data-boot-rail-logo="on"] *));
+/* The folder column's lines are known from the last session
+   (bulwark-boot-hints sidebar): drawn where they were, on a window wide
+   enough for the unfolded column. */
+@custom-variant boot-side-shape {
+  @media (width >= 64rem) {
+    &:where([data-boot-sidebar="on"] *) {
+      @slot;
+    }
+  }
+}
+
+/* The rail's logo, drawn from the address the last session loaded it from. */
+.sk-rail-logo {
+  background: var(--boot-rail-logo) center / contain no-repeat;
+}
+
+/* One line of the folder column (components/boot-skeleton/mail-skeleton.tsx):
+   hidden until the boot script's own rules place it, with the chevron of a
+   heading, the icon and the name. */
+[data-sk-fr] {
+  display: none;
+  position: absolute;
+  inset-inline: 0.5rem;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 0.5rem;
+  border-radius: 0.5rem;
+}
+[data-sk-fr] > :nth-child(1) {
+  display: var(--sk-fr-chevron, block);
+}
+[data-sk-fr] > :nth-child(2) {
+  display: var(--sk-fr-icon, block);
+}
+[data-sk-fr] > :nth-child(3) {
+  width: var(--sk-fr-bar, 50%);
+  height: var(--sk-fr-bar-h, 0.75rem);
+}
 
 /* A placeholder shape. A slow opacity pulse rather than a moving shimmer:
    opacity runs on the compositor, so the skeleton costs the main thread
@@ -110,6 +152,27 @@
     animation: none;
   }
 }
+
+/* The rail's plugin pages (components/boot-skeleton/shell.tsx): as many
+   entries as the last rail listed, up to twelve (data-boot-rail-plugins). */
+:root[data-boot-rail-plugins="1"] [data-sk-rail-plugin]:nth-child(-n+1),
+:root[data-boot-rail-plugins="2"] [data-sk-rail-plugin]:nth-child(-n+2),
+:root[data-boot-rail-plugins="3"] [data-sk-rail-plugin]:nth-child(-n+3),
+:root[data-boot-rail-plugins="4"] [data-sk-rail-plugin]:nth-child(-n+4),
+:root[data-boot-rail-plugins="5"] [data-sk-rail-plugin]:nth-child(-n+5),
+:root[data-boot-rail-plugins="6"] [data-sk-rail-plugin]:nth-child(-n+6),
+:root[data-boot-rail-plugins="7"] [data-sk-rail-plugin]:nth-child(-n+7),
+:root[data-boot-rail-plugins="8"] [data-sk-rail-plugin]:nth-child(-n+8),
+:root[data-boot-rail-plugins="9"] [data-sk-rail-plugin]:nth-child(-n+9),
+:root[data-boot-rail-plugins="10"] [data-sk-rail-plugin]:nth-child(-n+10),
+:root[data-boot-rail-plugins="11"] [data-sk-rail-plugin]:nth-child(-n+11),
+:root[data-boot-rail-plugins="12"] [data-sk-rail-plugin]:nth-child(-n+12) {
+  display: flex;
+}
+
+/* The phone bar's apps and plugin entries take the free width when there are
+   plugin pages, so Settings is 52px wide at the end, as in the real bar. */
+:root[data-boot-rail-plugins] [data-sk-tab-scroll] { flex-grow: 99; }
 
 /* pro */
 
@@ -177,12 +240,14 @@
 :root:not([data-boot-pro-split-kind]) [data-sk-pro-pane="split"] [data-sk-pro-body="mail"],
 :root[data-boot-pro-main-kind="mail"] [data-sk-pro-pane="main"] [data-sk-pro-body="mail"],
 :root[data-boot-pro-main-kind="calendar"] [data-sk-pro-pane="main"] [data-sk-pro-body="calendar"],
+:root[data-boot-pro-main-kind="tasks"] [data-sk-pro-pane="main"] [data-sk-pro-body="tasks"],
 :root[data-boot-pro-main-kind="contacts"] [data-sk-pro-pane="main"] [data-sk-pro-body="contacts"],
 :root[data-boot-pro-main-kind="files"] [data-sk-pro-pane="main"] [data-sk-pro-body="files"],
 :root[data-boot-pro-main-kind="settings"] [data-sk-pro-pane="main"] [data-sk-pro-body="settings"],
 :root[data-boot-pro-main-kind="other"] [data-sk-pro-pane="main"] [data-sk-pro-body="other"],
 :root[data-boot-pro-split-kind="mail"] [data-sk-pro-pane="split"] [data-sk-pro-body="mail"],
 :root[data-boot-pro-split-kind="calendar"] [data-sk-pro-pane="split"] [data-sk-pro-body="calendar"],
+:root[data-boot-pro-split-kind="tasks"] [data-sk-pro-pane="split"] [data-sk-pro-body="tasks"],
 :root[data-boot-pro-split-kind="contacts"] [data-sk-pro-pane="split"] [data-sk-pro-body="contacts"],
 :root[data-boot-pro-split-kind="files"] [data-sk-pro-pane="split"] [data-sk-pro-body="files"],
 :root[data-boot-pro-split-kind="settings"] [data-sk-pro-pane="split"] [data-sk-pro-body="settings"],
@@ -194,6 +259,7 @@
 :root:not([data-boot-pro-kind]) [data-pro-shell] [data-sk-rail="mail"],
 :root[data-boot-pro-kind="mail"] [data-pro-shell] [data-sk-rail="mail"],
 :root[data-boot-pro-kind="calendar"] [data-pro-shell] [data-sk-rail="calendar"],
+:root[data-boot-pro-kind="tasks"] [data-pro-shell] [data-sk-rail="tasks"],
 :root[data-boot-pro-kind="contacts"] [data-pro-shell] [data-sk-rail="contacts"],
 :root[data-boot-pro-kind="files"] [data-pro-shell] [data-sk-rail="files"],
 :root[data-boot-pro-kind="settings"] [data-pro-shell] [data-sk-rail="settings"] {
@@ -257,8 +323,10 @@
 
 /* contacts, files, apps */
 
-/* List density (data-boot-density, the settings' density): contact rows drop
-   the avatar and the second line in extra compact. */
+/* List density (data-boot-density, the settings' density): rows have no avatar
+   in extra compact and normal without avatars (boot-no-avatar, mail rows
+   too), and contact rows drop the second line in extra compact. */
+@custom-variant boot-no-avatar (&:where([data-boot-density="extra-compact"] *, [data-boot-density="regular-no-avatars"] *));
 @custom-variant boot-density-xc (&:where([data-boot-density="extra-compact"] *));
 
 /* /contacts/new: the new-contact form (data-boot-pane="create"). */
@@ -383,9 +451,9 @@
 
 /* mail */
 
-/* List density (the density setting, data-boot-density): extra-compact rows
-   (boot-density-xc, defined with contacts above) have no avatar, compact and
-   extra-compact ones no preview. */
+/* List density (the density setting, data-boot-density): extra-compact and
+   regular-no-avatars rows (boot-no-avatar, defined with contacts above) have
+   no avatar, compact and extra-compact ones no preview. */
 @custom-variant boot-dense (&:where([data-boot-density="compact"] *, [data-boot-density="extra-compact"] *));
 /* Message previews turned off (showPreview). */
 @custom-variant boot-no-preview (&:where([data-boot-preview="off"] *));

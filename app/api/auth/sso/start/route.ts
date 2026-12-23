@@ -1,22 +1,32 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { logger } from '@/lib/logger';
-import { encryptPayload } from '@/lib/auth/crypto';
 import { generateCodeVerifierServer, generateCodeChallengeServer, generateStateServer } from '@/lib/oauth/pkce-server';
 import { getRequiredConfig, getDiscoveryValidator } from '@/lib/oauth/token-exchange';
 import { discoverOAuth } from '@/lib/oauth/discovery';
-import { getOauthScopes, refreshTokenServerCookieName } from '@/lib/oauth/tokens';
+import { signInIssuerRule } from '@/lib/oauth/sign-in-servers';
+import { getOauthScopes, refreshTokenCookieName, refreshTokenServerCookieName } from '@/lib/oauth/tokens';
+import { refreshTokenServer } from '@/lib/oauth/slot-renewal';
 import { withProviderDataScopes } from '@/lib/oauth/scopes';
 import { MAX_ACCOUNT_SLOTS } from '@/lib/account-utils';
-import { getCookieOptions } from '@/lib/oauth/cookie-config';
 import { hasSessionSecret } from '@/lib/auth/session-secret';
 import { configManager } from '@/lib/admin/config-manager';
+import { loginServerOfHost } from '@/lib/admin/login-server';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
+import { rejectNonJsonBody } from '@/app/api/auth/json-request';
 import { desktopHandoffTarget, isMobileCodeChallenge, mobileHandoffTarget } from '@/lib/auth/mobile-handoff';
 import { desktopHandoffEnabled } from '@/lib/auth/desktop-handoff-server';
+import { holdWebAppSignIn, newWebAppState, reserveWebAppStart } from '@/lib/auth/web-app-handoff';
+import { loginClientAddress } from '@/lib/auth/client-address';
+import { isHandoffCodeChallenge } from '@/lib/auth/handoff-store';
+import { isStoreUnavailable, storeUnavailableResponse } from '@/lib/auth/store-unavailable';
+import { writeSsoPending } from '@/lib/auth/sso-pending';
+import { internalServerError, invalidJsonBody } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
+import { phoneSignInRefused, primarySignInRequired } from '@/lib/auth/extra-account';
 
-const SSO_PENDING_COOKIE = 'sso_pending';
-const SSO_PENDING_MAX_AGE = 300; // 5 minutes
+const WEB_APP_CALLBACK_PATH = /^(\/[A-Za-z0-9._~-]+)*\/[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*\/auth\/callback$/;
+const LOGIN_HINT = /^[!-~\u00a0-\uffff]{1,320}$/;
 
 // Only the mobile app's own callback link may flow through the mobile
 // handoff path (lib/auth/mobile-handoff.ts); without the guard the SSO
@@ -41,11 +51,15 @@ export async function POST(request: NextRequest) {
   // so a cross-site top-level POST would otherwise reach this handler.
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
+  const notJson = rejectNonJsonBody(request);
+  if (notJson) return notJson;
   try {
     if (!hasSessionSecret()) {
       return NextResponse.json({ error: 'SESSION_SECRET is required for SSO' }, { status: 500 });
     }
 
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
     const {
       redirect_uri,
       locale,
@@ -57,7 +71,10 @@ export async function POST(request: NextRequest) {
       slot: rawSlot,
       remember,
       fresh_login: freshLogin,
-    } = await request.json();
+      web_app_code_challenge: rawWebAppCodeChallenge,
+      login_hint: rawLoginHint,
+      select_account: selectAccount,
+    } = json;
 
     // `reauth` drives the step-up flow for device pairing: it forces a fresh
     // IdP login (prompt=login) and the /reauth/sso/complete handler sets the
@@ -96,6 +113,14 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid mobile_code_challenge' }, { status: 400 });
     }
 
+    const webAppChallenge = rawWebAppCodeChallenge != null && rawWebAppCodeChallenge !== '' ? rawWebAppCodeChallenge : null;
+    if (webAppChallenge !== null && (!isHandoffCodeChallenge(webAppChallenge) || mobileRedirectUri || mobileState || isReauth)) {
+      return NextResponse.json({ error: 'Invalid web_app_code_challenge' }, { status: 400 });
+    }
+    if (webAppChallenge !== null && !(await reserveWebAppStart(loginClientAddress(request)))) {
+      return NextResponse.json({ error: 'too_many_requests' }, { status: 429 });
+    }
+
     const cookieStore = await cookies();
 
     // A re-auth must hit the IdP of the account being paired. The client
@@ -105,14 +130,35 @@ export async function POST(request: NextRequest) {
     const reauthSlot =
       typeof rawSlot === 'number' && Number.isInteger(rawSlot) && rawSlot >= 0 && rawSlot < MAX_ACCOUNT_SLOTS ? rawSlot : 0;
     let serverId = typeof bodyServerId === 'string' && bodyServerId ? bodyServerId : null;
+    // A host bound to a server (#2273) signs in there, whatever the request
+    // names. A step-up stays with the account's own server.
+    if (!isReauth) {
+      await configManager.ensureLoaded();
+      serverId = loginServerOfHost(request)?.id ?? serverId;
+    }
     if (!serverId && isReauth) {
-      serverId = cookieStore.get(refreshTokenServerCookieName(reauthSlot))?.value || null;
+      // The server that issued the slot's refresh token, as its sealed stamp
+      // says (lib/oauth/slot-renewal.ts). Cookies that disagree with it name
+      // no server to sign in at.
+      const refreshToken = cookieStore.get(refreshTokenCookieName(reauthSlot))?.value;
+      const bound = refreshToken
+        ? await refreshTokenServer(cookieStore, reauthSlot, refreshToken)
+        : { serverId: cookieStore.get(refreshTokenServerCookieName(reauthSlot))?.value || null };
+      if (!bound) {
+        logger.warn('SSO start: the slot\'s server cookie disagrees with its token');
+        return NextResponse.json({ error: 'not_signed_in' }, { status: 401 });
+      }
+      serverId = bound.serverId;
     }
 
     // Validate redirect_uri origin matches the request origin to prevent open redirects
     const requestOrigin = request.headers.get('origin') || request.nextUrl.origin;
     try {
-      const redirectOrigin = new URL(redirect_uri).origin;
+      const redirectUrl = new URL(redirect_uri);
+      const redirectOrigin = redirectUrl.origin;
+      if (webAppChallenge && (redirect_uri.length > 2048 || redirectUrl.search || redirectUrl.hash || !WEB_APP_CALLBACK_PATH.test(redirectUrl.pathname))) {
+        return NextResponse.json({ error: 'Invalid redirect_uri' }, { status: 400 });
+      }
       if (redirectOrigin !== requestOrigin) {
         logger.warn('SSO start: redirect_uri origin mismatch', { redirectOrigin, requestOrigin });
         return NextResponse.json({ error: 'Invalid redirect_uri' }, { status: 400 });
@@ -121,8 +167,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid redirect_uri' }, { status: 400 });
     }
 
-    const { clientId, discoveryUrl, resource } = getRequiredConfig(serverId);
-    const metadata = await discoverOAuth(discoveryUrl, { validateEndpoint: getDiscoveryValidator(discoveryUrl) });
+    const { clientId, discoveryUrl, resource, serverId: configuredServerId, serverUrl } = getRequiredConfig(serverId);
+    // The phone app never gets a server that is only an extra account, so
+    // its sign-in and the step-up that pairs one aren't sent to the provider
+    // (lib/auth/extra-account.ts).
+    const forPhone = isReauth || (mobileRedirectUri !== null && !!mobileHandoffTarget(mobileRedirectUri));
+    if (forPhone && (await phoneSignInRefused({ serverId: configuredServerId, serverUrl }))) {
+      return primarySignInRequired();
+    }
+    const pendingServerId = webAppChallenge ? configuredServerId : serverId;
+    // Only metadata whose issuer passes the sign-in rule (signInIssuerRule):
+    // /complete checks the callback's `iss` against it.
+    const metadata = await discoverOAuth(discoveryUrl, { validateEndpoint: getDiscoveryValidator(discoveryUrl), issuerRule: signInIssuerRule() });
 
     if (!metadata?.authorization_endpoint) {
       return NextResponse.json({ error: 'OAuth discovery failed' }, { status: 502 });
@@ -131,7 +187,7 @@ export async function POST(request: NextRequest) {
     // Generate PKCE + state server-side
     const codeVerifier = generateCodeVerifierServer();
     const codeChallenge = generateCodeChallengeServer(codeVerifier);
-    const state = generateStateServer();
+    const state = webAppChallenge ? newWebAppState() : generateStateServer();
 
     // Encrypt and store in httpOnly cookie. server_id is captured here so the
     // /complete handler reaches the same OAuth endpoint we used to authorize.
@@ -143,7 +199,10 @@ export async function POST(request: NextRequest) {
       code_verifier: codeVerifier,
       redirect_uri,
       created_at: Date.now(),
-      ...(serverId ? { server_id: serverId } : {}),
+      ...(pendingServerId ? { server_id: pendingServerId } : {}),
+      // Who must answer (RFC 9207): /complete refuses a code from another issuer.
+      ...(typeof metadata.issuer === 'string' && metadata.issuer ? { issuer: metadata.issuer } : {}),
+      ...(metadata.authorization_response_iss_parameter_supported ? { iss_required: true } : {}),
       ...(mobileRedirectUri ? { mobile_redirect_uri: mobileRedirectUri } : {}),
       ...(mobileState ? { mobile_state: mobileState } : {}),
       ...(mobileCodeChallenge ? { mobile_code_challenge: mobileCodeChallenge } : {}),
@@ -154,12 +213,11 @@ export async function POST(request: NextRequest) {
       ...(remember === false ? { remember: false } : {}),
     };
 
-    const encrypted = encryptPayload(pendingData, 'sso-pending');
-    const baseCookieOpts = getCookieOptions();
-    cookieStore.set(SSO_PENDING_COOKIE, encrypted, {
-      ...baseCookieOpts,
-      maxAge: SSO_PENDING_MAX_AGE,
-    });
+    if (webAppChallenge) {
+      await holdWebAppSignIn(state, pendingData, webAppChallenge);
+    } else {
+      writeSsoPending(cookieStore, pendingData);
+    }
 
     // Build authorize URL. OAUTH_AUTHORIZE_URL, when set, overrides only the
     // user-facing authorize endpoint (e.g. a per-brand login host). Discovery,
@@ -170,7 +228,7 @@ export async function POST(request: NextRequest) {
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('client_id', clientId);
     authUrl.searchParams.set('redirect_uri', redirect_uri);
-    const scopes = withProviderDataScopes(getOauthScopes(), metadata.scopes_supported);
+    const scopes = withProviderDataScopes(getOauthScopes(), metadata.scopes_supported, Boolean(resource));
     authUrl.searchParams.set('scope', reauthScopes(scopes, isReauth, metadata.scopes_supported));
     authUrl.searchParams.set('state', state);
     authUrl.searchParams.set('code_challenge', codeChallenge);
@@ -182,6 +240,13 @@ export async function POST(request: NextRequest) {
 
     if (locale) {
       authUrl.searchParams.set('ui_locales', locale);
+    }
+
+    if (typeof rawLoginHint === 'string' && LOGIN_HINT.test(rawLoginHint)) {
+      authUrl.searchParams.set('login_hint', rawLoginHint);
+    }
+    if (selectAccount === true) {
+      authUrl.searchParams.set('prompt', 'select_account');
     }
 
     // Force a fresh credential entry for step-up re-auth. prompt=login asks
@@ -200,7 +265,7 @@ export async function POST(request: NextRequest) {
       state,
     });
   } catch (error) {
-    logger.error('SSO start error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    if (isStoreUnavailable(error)) return storeUnavailableResponse();
+    return internalServerError('SSO start error', error);
   }
 }

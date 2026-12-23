@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '../jmap/client';
-import { jmapErrorType } from '../jmap/jmap-error';
-import { ACCOUNT, LICENSE_REFUSAL, archivedEmail, bigArchive, fakeArchiveServer } from '../recovery/__tests__/fixtures';
+import { jmapErrorType } from '../jmap/core/errors';
+import { ACCOUNT, LICENSE_REFUSAL, archivedEmail as fixtureEmail, bigArchive, fakeArchiveServer } from '../recovery/__tests__/fixtures';
+
+// The client drops items whose archivedUntil has passed by the real clock, so
+// these items stay kept for a month from whenever the test runs.
+const archivedEmail = (id: string, fields: Partial<Record<string, unknown>> = {}) =>
+  fixtureEmail(id, { archivedUntil: new Date(Date.now() + 30 * 86_400_000).toISOString(), ...fields });
 
 type Call = [string, Record<string, unknown>, string];
 type Body = { using: string[]; methodCalls: Call[] };
@@ -11,7 +16,7 @@ function client(core: Record<string, number> = {}, stalwart = true) {
   const accounts = {
     [ACCOUNT]: {
       name: 'org-alice@example.org', isPersonal: true,
-      accountCapabilities: stalwart ? { 'urn:ietf:params:jmap:mail': {}, 'urn:stalwart:jmap': {} } : { 'urn:ietf:params:jmap:mail': {} },
+      accountCapabilities: stalwart ? { 'urn:ietf:params:jmap:mail': {}, 'urn:stalwart:jmap': {}, 'urn:ietf:params:jmap:principals:owner': {} } : { 'urn:ietf:params:jmap:mail': {} },
     },
   };
   Object.assign(c, {

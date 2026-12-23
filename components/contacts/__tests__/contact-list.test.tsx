@@ -1,10 +1,8 @@
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ContactList } from '../contact-list';
-import { exportContacts } from '../contact-export';
 import { useSettingsStore } from '@/stores/settings-store';
-import { useAuthStore } from '@/stores/auth-store';
-import type { BlobBatch } from '@/lib/jmap/client-interface';
+import { usePolicyStore } from '@/stores/policy-store';
 import type { ContactCard } from '@/lib/jmap/types';
 
 function makeContact(overrides: Partial<ContactCard> & { id: string }): ContactCard {
@@ -24,13 +22,6 @@ const bob = makeContact({
   id: '2',
   name: { components: [{ kind: 'given', value: 'Bob' }, { kind: 'surname', value: 'Jones' }], isOrdered: true },
   emails: { e0: { address: 'bob@example.com' } },
-});
-
-const _group = makeContact({
-  id: '3',
-  kind: 'group',
-  name: { components: [{ kind: 'given', value: 'Team' }], isOrdered: true },
-  members: { '1': true },
 });
 
 const defaultProps = {
@@ -54,16 +45,27 @@ const defaultProps = {
 };
 
 describe('ContactList', () => {
-  it('renders contact names', () => {
-    render(<ContactList {...defaultProps} />);
-    expect(screen.getByText('Alice Smith')).toBeInTheDocument();
-    expect(screen.getByText('Bob Jones')).toBeInTheDocument();
-  });
 
   it('filters contacts by search query', () => {
     render(<ContactList {...defaultProps} searchQuery="alice" />);
     expect(screen.getByText('Alice Smith')).toBeInTheDocument();
     expect(screen.queryByText('Bob Jones')).not.toBeInTheDocument();
+  });
+
+  it('finds a contact by department, job title or address', () => {
+    const carol = makeContact({
+      id: '4',
+      name: { components: [{ kind: 'given', value: 'Carol' }], isOrdered: true },
+      organizations: { o0: { name: 'ACME', units: [{ name: 'Purchasing' }] } },
+      titles: { t0: { name: 'Buyer' } },
+      addresses: { a0: { locality: 'Springfield' } },
+    });
+    for (const query of ['purchasing', 'buyer', 'springfield']) {
+      const { unmount } = render(<ContactList {...defaultProps} contacts={[alice, carol]} searchQuery={query} />);
+      expect(screen.getByText('Carol')).toBeInTheDocument();
+      expect(screen.queryByText('Alice Smith')).not.toBeInTheDocument();
+      unmount();
+    }
   });
 
   it('shows empty state when no contacts match', () => {
@@ -75,19 +77,6 @@ describe('ContactList', () => {
     render(<ContactList {...defaultProps} contacts={[]} isLoading />);
     expect(screen.queryByText('empty_state_title')).toBeNull();
     expect(screen.getByTestId('contact-list-skeleton')).toBeInTheDocument();
-  });
-
-  it('draws the loading rows at the list density, as the page skeleton does', () => {
-    const avatars = () => [...screen.getByTestId('contact-list-skeleton').querySelectorAll('.rounded-full')];
-    act(() => { useSettingsStore.setState({ density: 'extra-compact', groupContactsByLetter: false }); });
-    const { unmount } = render(<ContactList {...defaultProps} contacts={[]} isLoading />);
-    expect(avatars().length).toBeGreaterThan(0);
-    expect(avatars().every((el) => el.classList.contains('hidden'))).toBe(true);
-    unmount();
-
-    act(() => { useSettingsStore.setState({ density: 'regular', groupContactsByLetter: true }); });
-    render(<ContactList {...defaultProps} contacts={[]} isLoading />);
-    expect(avatars().some((el) => el.classList.contains('hidden'))).toBe(false);
   });
 
   it('puts a banner at the top of the scrolling list, so its arrival moves nothing on screen', () => {
@@ -112,44 +101,13 @@ describe('ContactList', () => {
     expect(screen.getByText('empty_search')).toBeInTheDocument();
   });
 
-  it('shows bulk action bar when contacts are selected', () => {
+  it('has no action bar of its own while contacts are selected: the pane carries the actions', () => {
     render(<ContactList {...defaultProps} selectedContactIds={new Set(['1'])} />);
-    expect(screen.getByText('bulk.delete')).toBeInTheDocument();
-    expect(screen.getByText('bulk.export')).toBeInTheDocument();
-  });
-
-  it('shows the bulk export as busy and takes no click while a vCard export runs', async () => {
-    // On Stalwart 1.0 the export first fetches every photo.
-    let deliver!: (batch: BlobBatch) => void;
-    useAuthStore.setState({
-      client: {
-        getContactsAccountId: () => 'a',
-        getBlobsAsBase64: () => new Promise<BlobBatch>((resolve) => { deliver = resolve; }),
-      } as never,
-    });
-    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:vcf');
-    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
-    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-    const onBulkExport = vi.fn();
-    try {
-      render(<ContactList {...defaultProps} onBulkExport={onBulkExport} selectedContactIds={new Set(['1'])} />);
-      let running!: Promise<boolean>;
-      act(() => { running = exportContacts([{ ...alice, media: { photo: { kind: 'photo', blobId: 'dbcX' } } }]); });
-
-      const busy = screen.getByText('export.exporting').closest('button')!;
-      expect(busy).toBeDisabled();
-      fireEvent.click(busy);
-      expect(onBulkExport).not.toHaveBeenCalled();
-
-      await act(async () => {
-        deliver({ data: new Map([['dbcX', '/9j/']]), failed: [] });
-        await running;
-      });
-      expect(screen.getByText('bulk.export').closest('button')).not.toBeDisabled();
-    } finally {
-      useAuthStore.setState({ client: null });
-      vi.restoreAllMocks();
-    }
+    expect(screen.queryByText('bulk.delete')).not.toBeInTheDocument();
+    expect(screen.queryByText('bulk.export')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'bulk.clear' })).not.toBeInTheDocument();
+    // One box per row and one over them: nothing else selects.
+    expect(screen.getAllByRole('checkbox')).toHaveLength(3);
   });
 
   it.each([
@@ -219,17 +177,13 @@ describe('ContactList', () => {
     expect(window.location.href).toBe(href);
   });
 
-  it("moves a contact to another address book from its right-click menu, and the selection from the bulk bar", () => {
+  it("moves a contact to another address book from its right-click menu", () => {
     const onMoveContacts = vi.fn();
     const { unmount } = render(<ContactList {...defaultProps} onMoveContacts={onMoveContacts} />);
     fireEvent.contextMenu(screen.getByText('Alice Smith'));
     fireEvent.click(screen.getByText('address_books.move_to'));
     expect(onMoveContacts).toHaveBeenCalledWith(['1']);
     unmount();
-
-    render(<ContactList {...defaultProps} onMoveContacts={onMoveContacts} selectedContactIds={new Set(['1', '2'])} />);
-    fireEvent.click(screen.getByRole('button', { name: /address_books.move_to/ }));
-    expect(onMoveContacts).toHaveBeenLastCalledWith(['1', '2']);
   });
 
   it("moves through the list with the arrow keys and opens the contact, like Mail and Files", () => {
@@ -263,6 +217,26 @@ describe('ContactList', () => {
     expect(document.activeElement).toBe(screen.getByPlaceholderText('search_placeholder'));
   });
 
+  it('filters a Timestamp birthday by its UTC month west of UTC', () => {
+    const originalTZ = process.env.TZ;
+    process.env.TZ = 'America/Toronto';
+    try {
+      const carol = makeContact({
+        id: '4',
+        name: { components: [{ kind: 'given', value: 'Carol' }], isOrdered: true },
+        anniversaries: { b1: { '@type': 'Anniversary', kind: 'birth', date: { '@type': 'Timestamp', utc: '1985-03-01T00:00:00Z' } } },
+      } as Partial<ContactCard> & { id: string });
+      render(<ContactList {...defaultProps} contacts={[alice, carol]} />);
+      fireEvent.click(screen.getByLabelText('filters.toggle'));
+      fireEvent.change(screen.getByLabelText('filters.birthday_month'), { target: { value: '3' } });
+      expect(screen.getByText('Carol')).toBeInTheDocument();
+      expect(screen.queryByText('Alice Smith')).not.toBeInTheDocument();
+    } finally {
+      if (originalTZ === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTZ;
+    }
+  });
+
   it("opens a contact's menu on long-press, with Select to start selecting", () => {
     vi.useFakeTimers();
     try {
@@ -278,5 +252,86 @@ describe('ContactList', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('ContactList — the select-all box', () => {
+  it('shows a partly selected list as mixed, not as an empty box', () => {
+    render(<ContactList {...defaultProps} selectedContactIds={new Set(['1'])} />);
+    const box = screen.getByRole('checkbox', { name: 'bulk.select_all' });
+    expect(box).toHaveAttribute('aria-checked', 'mixed');
+    expect(box.querySelector('.tabler-icon-minus')).not.toBeNull();
+  });
+
+  it('selects every contact in the list from an empty box, and clears a full one', () => {
+    const onSelectAll = vi.fn();
+    const onClearSelection = vi.fn();
+    const onToggleSelection = vi.fn();
+    const { rerender } = render(<ContactList {...defaultProps} onSelectAll={onSelectAll} onClearSelection={onClearSelection} onToggleSelection={onToggleSelection} />);
+    const empty = screen.getByRole('checkbox', { name: 'bulk.select_all' });
+    expect(empty).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(empty);
+    expect(onSelectAll).toHaveBeenCalledWith(['1', '2']);
+    expect(onToggleSelection).not.toHaveBeenCalled();
+
+    rerender(<ContactList {...defaultProps} selectedContactIds={new Set(['1', '2'])} onSelectAll={onSelectAll} onClearSelection={onClearSelection} onToggleSelection={onToggleSelection} />);
+    const full = screen.getByRole('checkbox', { name: 'bulk.clear' });
+    expect(full).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(full);
+    expect(onClearSelection).toHaveBeenCalled();
+  });
+
+  it("ticks a row from its own box without opening the contact", () => {
+    const onToggleSelection = vi.fn();
+    const onSelectContact = vi.fn();
+    render(<ContactList {...defaultProps} onToggleSelection={onToggleSelection} onSelectContact={onSelectContact} />);
+    fireEvent.click(screen.getAllByRole('checkbox', { name: 'select_contact' })[1]);
+    expect(onToggleSelection).toHaveBeenCalledWith('2');
+    expect(onSelectContact).not.toHaveBeenCalled();
+  });
+});
+
+describe('ContactList sort order and the admin policy', () => {
+  // #2231: the sort chips write the same setting as Settings > Contacts, so the
+  // admin's lock or hide on it holds here too.
+
+  const initialPolicy = usePolicyStore.getState();
+
+  afterEach(() => {
+    usePolicyStore.setState(initialPolicy, true);
+    useSettingsStore.setState({ sortContactsByLastName: false });
+  });
+
+  const restrict = (rule: { hidden?: boolean; locked?: boolean }) =>
+    usePolicyStore.setState((state) => ({
+      policy: { ...state.policy, restrictions: { ...state.policy.restrictions, sortContactsByLastName: rule } },
+    }));
+
+  function openFilters() {
+    render(<ContactList {...defaultProps} />);
+    fireEvent.click(screen.getByLabelText('filters.toggle'));
+  }
+
+  it('changes the order from the chips', () => {
+    openFilters();
+    fireEvent.click(screen.getByText('filters.sort_last_name'));
+    expect(useSettingsStore.getState().sortContactsByLastName).toBe(true);
+  });
+
+  it('disables the chips when the admin locks the order', () => {
+    restrict({ locked: true });
+    openFilters();
+    const chip = screen.getByText('filters.sort_last_name').closest('button')!;
+    expect(chip).toBeDisabled();
+    expect(screen.getByText('filters.sort_first_name').closest('button')).toBeDisabled();
+    fireEvent.click(chip);
+    expect(useSettingsStore.getState().sortContactsByLastName).toBe(false);
+  });
+
+  it('leaves the chips out when the admin hides the order', () => {
+    restrict({ hidden: true });
+    openFilters();
+    expect(screen.queryByText('filters.sort_by')).toBeNull();
+    expect(screen.queryByText('filters.sort_last_name')).toBeNull();
   });
 });

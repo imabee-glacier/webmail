@@ -1,77 +1,70 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-// mail-p2-2 / compose-p2-4: the docked reply took 62 % of the reading pane
-// (at least 18 rem), so the message it answered was out of sight, and on a
-// short window the reply itself had two lines to type in. It now grows with
-// its text up to half of a tall pane; on a short pane it takes the pane under
-// the reader's toolbar, with "Show the message" to read and come back.
+// compose-12: a reply in the reading pane shared it with the message, 60 %
+// to 40 %, and both were cut short. The reply now takes the pane below the
+// reader's toolbar and subject; the message folds to one line (who wrote it,
+// its first words, when) that opens it again, and the reply folds to a bar
+// that brings it back, still mounted with its text.
 
-const { ReplyDock, dockLayout } = await import('../reply-dock');
+const { ReplyDock } = await import('../reply-dock');
 
-function renderInPane(height: number, readerTop = 110, bodyTop?: number) {
+const MESSAGE = { sender: 'Bob Chen', text: '+1 on the draft, two comments', receivedAt: '2026-12-10T01:29:00Z' };
+
+function renderInPane(height = 900, readerTop = 160) {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-    if (this.hasAttribute('data-pane')) return { top: 0, height, width: 800, left: 0, right: 800, bottom: height, x: 0, y: 0, toJSON() {} } as DOMRect;
-    if (this.hasAttribute('data-reader-scroll')) return { top: readerTop, height: 0, width: 800, left: 0, right: 800, bottom: readerTop, x: 0, y: readerTop, toJSON() {} } as DOMRect;
-    if (this.hasAttribute('data-reader-body') && bodyTop !== undefined) return { top: bodyTop, height: 400, width: 800, left: 0, right: 800, bottom: bodyTop + 400, x: 0, y: bodyTop, toJSON() {} } as DOMRect;
-    return { top: 0, height: 0, width: 0, left: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON() {} } as DOMRect;
+    const at = (top: number, h = 0) => ({ top, height: h, width: 800, left: 0, right: 800, bottom: top + h, x: 0, y: top, toJSON() {} }) as DOMRect;
+    if (this.hasAttribute('data-pane')) return at(0, height);
+    if (this.hasAttribute('data-reader-scroll')) return at(readerTop);
+    return at(0);
   });
   return render(
     <div data-pane="">
-      <div data-reader-scroll=""><div>{bodyTop !== undefined && <div data-reader-body="" />}</div></div>
-      <ReplyDock><textarea aria-label="reply text" /></ReplyDock>
+      <div data-reader-subject=""><h2>Re: Rollback plan</h2></div>
+      <div data-reader-scroll=""><p>message body</p></div>
+      <ReplyDock message={MESSAGE}><textarea aria-label="reply text" defaultValue="Thanks Bob" /></ReplyDock>
     </div>,
   );
 }
 
+const dockOf = (container: HTMLElement) => container.querySelector('[data-reply-dock]') as HTMLElement;
+
 afterEach(() => vi.restoreAllMocks());
 
 describe('the reply dock', () => {
-  it('takes at most half of a tall pane, sized by its content', () => {
-    const { container } = renderInPane(768);
-    const dock = container.querySelector('[data-reply-dock]') as HTMLElement;
-    expect(dock.getAttribute('data-dock-mode')).toBe('share');
-    expect(dock.style.maxHeight).toBe('384px');
+  it('takes the pane under the toolbar and subject, on a tall pane too', () => {
+    const { container } = renderInPane(900, 160);
+    expect(dockOf(container).style.height).toBe('740px');
+    const { container: short } = renderInPane(560, 120);
+    expect(dockOf(short).style.height).toBe('440px');
+  });
+
+  it('folds the message to a line with its sender, first words and time', () => {
+    const { container } = renderInPane();
+    const line = container.querySelector('[data-dock-message]') as HTMLElement;
+    expect(line).toHaveTextContent('Bob Chen');
+    expect(line).toHaveTextContent('+1 on the draft, two comments');
+    expect(line).toHaveAttribute('aria-expanded', 'false');
+    expect(line.title).toBe('show_message');
+    // Above the reply.
+    expect(line.compareDocumentPosition(screen.getByLabelText('reply text')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('opens the message from the line and comes back to the reply, which keeps its text', () => {
+    const { container } = renderInPane();
+    fireEvent.click(container.querySelector('[data-dock-message]') as HTMLElement);
+    const dock = dockOf(container);
+    // The message has the pane again; the reply is a bar at its foot.
     expect(dock.style.height).toBe('');
-    expect(dock.className).not.toMatch(/basis-/);
-    expect(screen.queryByText('show_message')).toBeNull();
-  });
+    expect(screen.getByLabelText('reply text').closest('.hidden')).not.toBeNull();
+    const back = screen.getByRole('button', { name: 'back_to_reply' });
+    expect(back).toHaveAttribute('aria-expanded', 'true');
+    expect(document.activeElement).toBe(back);
 
-  it('takes a short pane under the reader toolbar, and folds to show the message', () => {
-    const { container } = renderInPane(600, 110);
-    const dock = container.querySelector('[data-reply-dock]') as HTMLElement;
-    expect(dock.getAttribute('data-dock-mode')).toBe('takeover');
-    expect(dock.style.height).toBe('490px');
-    const editor = screen.getByLabelText('reply text');
-    act(() => { fireEvent.click(screen.getByText('show_message')); });
-    expect(dock.style.height).toBe('');
-    // Folded, the reply stays mounted with its text.
-    expect(editor.isConnected).toBe(true);
-    expect(editor.parentElement!.className).toMatch(/\bhidden\b/);
-    act(() => { fireEvent.click(screen.getByText('back_to_reply')); });
-    expect(dock.style.height).toBe('490px');
-  });
-
-  it('chooses by the pane height', () => {
-    expect(dockLayout(699).mode).toBe('takeover');
-    expect(dockLayout(700)).toEqual({ mode: 'share', maxHeight: 350 });
-  });
-
-  // compose-p3-7: the desktop app at 1366×768 and 125 % (a pane of about
-  // 770 px) docked at half the pane, and a message with two attachments
-  // showed its sender and its cards above the reply, none of its text.
-  it('keeps some of the message’s text above the reply, counting the attachment cards', () => {
-    // Toolbar and subject 110 px, sender and two attachment cards to 380 px.
-    const { container } = renderInPane(770, 110, 380);
-    const dock = container.querySelector('[data-reply-dock]') as HTMLElement;
-    expect(dock.getAttribute('data-dock-mode')).toBe('share');
-    // 770 - 380 - 100 px of text.
-    expect(dock.style.maxHeight).toBe('290px');
-  });
-
-  it('takes the pane when the cards leave no room for both', () => {
-    expect(dockLayout(770, 500)).toEqual({ mode: 'takeover' });
-    // A short header leaves half the pane as before.
-    expect(dockLayout(770, 200)).toEqual({ mode: 'share', maxHeight: 385 });
+    fireEvent.click(back);
+    expect(dock.style.height).toBe('740px');
+    expect((screen.getByLabelText('reply text') as HTMLTextAreaElement).value).toBe('Thanks Bob');
+    expect(screen.getByLabelText('reply text').closest('.hidden')).toBeNull();
+    expect(document.activeElement).toBe(container.querySelector('[data-dock-message]'));
   });
 });

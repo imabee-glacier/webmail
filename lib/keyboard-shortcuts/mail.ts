@@ -11,8 +11,8 @@ export const MAIL_SHORTCUTS = {
     { key: "g → i / s / t / d / a", description: "shortcuts.navigation.go_to_folder", layout: "mountain-view" },
   ],
   // The same keys the toolbar tooltips and message menus show
-  // (components/email/message-action-shortcuts.ts). `a` and `#` still work,
-  // unadvertised (mail-p2-13).
+  // (components/email/message-action-shortcuts.ts). `a`, `#` and `d` still work,
+  // unadvertised (mail-p2-13, #2154).
   actions: [
     { key: "r", description: "shortcuts.actions.reply", desktopKey: "Mod + R" },
     { key: "Shift + R", description: "shortcuts.actions.reply_all", desktopKey: "Mod + Shift + R" },
@@ -33,6 +33,9 @@ export const MAIL_SHORTCUTS = {
     { key: "/", description: "shortcuts.global.search", desktopPcKey: "Ctrl + E" },
     { key: "Shift + G", description: "shortcuts.global.refresh", desktopPcKey: "F9 / F5" },
     { key: "", description: "desktopMenus.shortcut_apps", desktopPcKey: "Ctrl + 1 / Ctrl + 2 / Ctrl + 3 / Ctrl + 4" },
+    // File > Open… and Save as… in the desktop app. Mod + S is Save draft in the composer.
+    { key: "", description: "desktopSaveOpen.shortcut_open", desktopKey: "Mod + O" },
+    { key: "", description: "desktopSaveOpen.shortcut_save_as", desktopKey: "Mod + S" },
     { key: "Mod + A", description: "shortcuts.global.select_all" },
     { key: "Shift + ↓ / Shift + ↑", description: "shortcuts.global.extend_selection" },
   ],
@@ -46,6 +49,8 @@ export const MAIL_SHORTCUTS = {
     // "t" opens templates only outside a text field, so it isn't listed: in the composer it types a t.
     { key: "Mod + S", description: "compose_ux.shortcut_save_draft" },
     { key: "Mod + K", description: "compose_ux.shortcut_insert_link" },
+    // components/email/paste-plain-shortcut.ts; ⌥ is optional on a Mac (#1890).
+    { key: "Mod + Shift + V", description: "compose_ux.shortcut_paste_plain" },
     { key: "Mod + Shift + C", description: "compose_ux.shortcut_show_cc" },
     { key: "Mod + Shift + B", description: "compose_ux.shortcut_show_bcc" },
     // Proofreading (components/email/proofreading); shown even without a checker.

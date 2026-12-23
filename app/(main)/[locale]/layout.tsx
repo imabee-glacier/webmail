@@ -13,44 +13,53 @@ import { RateLimitToastProvider } from "@/components/providers/rate-limit-toast-
 import { TourProvider } from "@/components/tour/tour-provider";
 import { ProtocolLaunchHandlerProvider } from "@/components/protocol/protocol-launch-handler-provider";
 import { ProInterfaceRedirect } from "@/components/pro/pro-interface-redirect";
+import { StartAppRedirect } from "@/components/layout/start-app-redirect";
 import { ImpersonationReconciler } from "@/components/impersonation/impersonation-reconciler";
-import { PluginDialogHost } from "@/components/plugins/plugin-dialog-host";
-import { PluginFileViewerHost } from "@/components/plugins/plugin-file-viewer-host";
-import { ExternalRecipientConfirmHost } from "@/components/email/external-recipient-confirm";
-import { PhishingReportHost } from "@/components/email/phishing-report-host";
 import { PluginPageNavigator } from "@/components/plugins/plugin-page-navigator";
 import { PaneCycleHost } from "@/components/layout/pane-cycle";
+import { SidebarAppFramesHost } from "@/components/layout/sidebar-app-frames-host";
 import { FocusRescueHost } from "@/components/layout/focus-rescue";
+import { NavigationProgress } from "@/components/layout/navigation-progress";
 import { CommandPaletteHost } from "@/components/command-palette/command-palette";
-import { AccessibilityQuickPanelHost } from "@/components/accessibility/accessibility-quick-panel";
-import { TotpReauthDialog } from "@/components/totp-reauth-dialog";
+import { AccountShortcutsHost } from "@/components/layout/account-shortcuts";
 import { PluginConnectDialog } from "@/components/plugins/plugin-connect-dialog";
-import { QuickRuleHost } from "@/components/filters/quick-rule-host";
-import { PluginConsentDialog } from "@/components/plugins/plugin-consent-dialog";
 import { PluginAppEvents } from "@/components/providers/plugin-app-events";
 import { PluginOAuthCallbackListener } from "@/components/providers/plugin-oauth-callback-listener";
-import { PWAInstallPrompt } from "@/components/pwa-install-prompt";
-import { AppUpdatePrompt } from "@/components/app-update-prompt";
-import { DeviceWipeHost } from "@/components/offline/device-wipe-host";
 import { DevicePolicyHost } from "@/components/device/device-policy-host";
-import { PushNotificationPrompt } from "@/components/push-notification-prompt";
-import { AccountArchiveRestorePrompt } from "@/components/account-archive-prompt";
 import { SessionTimeoutGuard } from "@/components/session/session-timeout-guard";
-import { AccountTemplateSync } from "@/components/templates/account-template-sync";
-import { FreeBusyAutoShare } from "@/components/calendar/free-busy-auto-share";
 import { MainWindowOnly } from "@/components/popout/main-window-only";
 import { WindowSyncHost } from "@/components/popout/window-sync-host";
+import { AccessibilityQuickPanelHost } from "@/components/accessibility/accessibility-quick-panel";
 import {
+  DeferredAccountArchiveRestorePrompt,
+  DeferredAccountTemplateSync,
+  DeferredAppUpdatePrompt,
+  DeferredCalendarAlertsRunner,
   DeferredDesktopHost,
   DeferredDesktopOsHost,
+  DeferredDeviceWipeHost as DeviceWipeHost,
   DeferredEditedFilesHost,
+  DeferredExternalRecipientConfirmHost,
   DeferredFileDropHost,
   DeferredFilesSyncHost,
   DeferredFilesSyncPrompts,
+  DeferredFreeBusyAutoShare,
+  DeferredMailToasters,
   DeferredMailTransferHost,
   DeferredNotificationActionsHost,
   DeferredOfflineHost,
+  DeferredPWAInstallPrompt,
+  DeferredPhishingReportHost,
+  DeferredPluginConsentDialog,
+  DeferredPluginDialogHost,
+  DeferredPluginFileViewerHost,
+  DeferredPluginNoticeHost,
   DeferredPopoutHost,
+  DeferredPushNotificationPrompt,
+  DeferredQuickRuleHost,
+  DeferredSaveAsTemplateHost,
+  DeferredSettingsSyncOffer,
+  DeferredShareSheetHost,
   DeferredWindowMenuBar,
 } from "@/components/providers/deferred-hosts";
 import { IS_LITE } from "@/lib/lite";
@@ -106,13 +115,14 @@ export default async function LocaleLayout({
               <TourProvider>
                 <ProtocolLaunchHandlerProvider>
                   <ProInterfaceRedirect />
+                  <StartAppRedirect />
                   <MainWindowOnly>
                     <ImpersonationReconciler />
                     <PushBindingsHost />
                     <DeferredDesktopOsHost />
                     {!IS_LITE && <DeferredEditedFilesHost />}
                     {!IS_LITE && <DeferredFilesSyncHost />}
-                    <FreeBusyAutoShare />
+                    <DeferredFreeBusyAutoShare />
                     {!IS_LITE && <DeferredPopoutHost />}
                     {!IS_LITE && <DeferredFilesSyncPrompts />}
                   </MainWindowOnly>
@@ -120,39 +130,52 @@ export default async function LocaleLayout({
                   {!IS_LITE && <DeferredWindowMenuBar />}
                   {!IS_LITE && <DeferredDesktopHost />}
                   <SessionTimeoutGuard />
-                  <AccountTemplateSync />
+                  <NavigationProgress />
+                  <DeferredAccountTemplateSync />
+                  <DeferredCalendarAlertsRunner />
                   {children}
+                  {/* After the page, so the open app's frame lies over its pane. */}
+                  <MainWindowOnly>
+                    <SidebarAppFramesHost />
+                  </MainWindowOnly>
                   <DeferredFileDropHost />
-                  <PluginDialogHost />
-                  {!IS_LITE && <PluginFileViewerHost />}
-                  <ExternalRecipientConfirmHost />
-                  <PhishingReportHost />
+                  <DeferredPluginDialogHost />
+                  <DeferredPluginNoticeHost />
+                  {/* After PluginDialogHost: a file a plugin opens from its dialog has the
+                      dialog's z-index and is painted over it by coming later. */}
+                  {!IS_LITE && <DeferredPluginFileViewerHost />}
+                  <DeferredExternalRecipientConfirmHost />
+                  <DeferredPhishingReportHost />
+                  <DeferredSaveAsTemplateHost />
                   <MainWindowOnly>
                     <CommandPaletteHost />
+                    <AccountShortcutsHost />
                   </MainWindowOnly>
                   <AccessibilityQuickPanelHost />
                   <PaneCycleHost />
                   <FocusRescueHost />
-                  <TotpReauthDialog />
                   <PluginConnectDialog />
-                  <QuickRuleHost />
+                  <DeferredQuickRuleHost />
                   <DeferredMailTransferHost />
-                  <PluginConsentDialog />
+                  <DeferredPluginConsentDialog />
                   <PluginOAuthCallbackListener />
                   <PluginAppEvents />
                   <MainWindowOnly>
                     <PluginPageNavigator />
-                    <PWAInstallPrompt />
-                    <AppUpdatePrompt />
+                    <DeferredPWAInstallPrompt />
+                    <DeferredAppUpdatePrompt />
+                    <DeferredMailToasters />
                   </MainWindowOnly>
                   {/* Offline mode isn't in Lite (no service worker there). */}
                   {!IS_LITE && <DeferredOfflineHost />}
                   {!IS_LITE && <DeferredNotificationActionsHost />}
                   <DevicePolicyHost />
+                  <DeferredShareSheetHost />
                   <MainWindowOnly>
-                    <PushNotificationPrompt />
+                    <DeferredPushNotificationPrompt />
                     {/* Lite is a static bundle: no server keeps an archive there. */}
-                    {!IS_LITE && <AccountArchiveRestorePrompt />}
+                    {!IS_LITE && <DeferredAccountArchiveRestorePrompt />}
+                    <DeferredSettingsSyncOffer />
                   </MainWindowOnly>
                 </ProtocolLaunchHandlerProvider>
               </TourProvider>

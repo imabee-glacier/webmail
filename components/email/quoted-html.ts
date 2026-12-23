@@ -7,9 +7,16 @@ import type { Editor } from "@tiptap/react";
 
 import { addParagraphSpacing, addTrailingParagraphBreaks } from "@/components/email/paragraph-breaks";
 import { buildSignatureBlock } from "@/components/email/signature-markers";
-import { parkRemoteResources, restoreRemoteResources, sanitizeComposerIslandHtml } from "@/lib/email-sanitization";
+import { sanitizeComposerIslandHtml } from "@/lib/email-sanitization";
+import { PARKED_PICTURE_CSS, parkRemoteResources, restoreRemoteResources } from "@/lib/email-external-resources";
 import { useSettingsStore } from "@/stores/settings-store";
 import { remoteContentHeldBackAnywhere } from "@/hooks/use-third-party-mode";
+import { remoteContentProxyBaseNow } from "@/hooks/use-remote-content-proxy";
+import { getStrictestDevices } from "@/lib/device-policy";
+import { usePolicyStore } from "@/stores/policy-store";
+import { useAuthStore } from "@/stores/auth-store";
+import { useAccountSubjects } from "@/lib/org/account-subjects";
+import { NO_SAVE_MEDIA_IMPORTANT_CSS } from "@/lib/device-frame";
 
 // Marker attribute that identifies the quoted-original wrapper in serialized
 // HTML, so parseHTML can recognise it on the way back in.
@@ -49,6 +56,25 @@ const QUOTE_BAR_STYLE =
 // the composer and the app with whatever the sender drew. `contain:paint`
 // with a positioned, clipping box confines painting to the quote's own box.
 const QUOTE_ISLAND_CONTAINMENT_STYLE = "position:relative;overflow:hidden;contain:paint;";
+
+// Editor-only: the quoted original in a dark theme. It keeps the sender's
+// colours, made for a white page (Outlook writes `color: rgb(0, 0, 0)` on every
+// line), and the reader's dark pass does not run here: the quote is what the
+// reply sends, so nothing may be written into it. It is drawn as on a white
+// page and inverted instead, hue kept; pictures are inverted back. Text
+// without a colour of its own gets the white page's dark default first, or
+// the inversion would turn the composer's light text dark.
+const QUOTE_DARK_ATTR = "data-quote-dark";
+const QUOTE_DARK_CSS =
+  `[${QUOTE_DARK_ATTR}]{color:#1a1a1a;color-scheme:light;filter:invert(1) hue-rotate(180deg);}` +
+  `[${QUOTE_DARK_ATTR}] :is(img,video,canvas,svg){filter:invert(1) hue-rotate(180deg);}`;
+
+/** In a dark theme, unless the composer is a light page or the browser picks every colour. */
+function quoteShowsDark(host: HTMLElement): boolean {
+  if (!document.documentElement.classList.contains("dark")) return false;
+  if (host.closest("[data-light-paper]")) return false;
+  return !(typeof window.matchMedia === "function" && window.matchMedia("(forced-colors: active)").matches);
+}
 
 /**
  * QuotedHtml — an atomic block node that carries the *verbatim* HTML of a
@@ -178,6 +204,24 @@ export const QuotedHtml = TiptapNode.create({
       inner.contentEditable = "true";
       inner.style.cssText = "outline:none;";
 
+      // Dark theme: see QUOTE_DARK_CSS. The attribute is on the editable
+      // wrapper, which readBack never serialises. The theme changes on the
+      // root's class, "Always show emails in light mode" on the writing
+      // area's data-light-paper; the writing area is only there once
+      // ProseMirror has put the quote in the page.
+      const darkSheet = document.createElement("style");
+      darkSheet.textContent = QUOTE_DARK_CSS;
+      const applyDark = () => inner.toggleAttribute(QUOTE_DARK_ATTR, quoteShowsDark(dom));
+      const darkObserver = new MutationObserver(applyDark);
+      darkObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+      applyDark();
+      let darkFrame = requestAnimationFrame(function watchWriting() {
+        const writing = dom.closest("[data-composer-writing]");
+        if (writing) darkObserver.observe(writing, { attributes: true, attributeFilter: ["data-light-paper"] });
+        applyDark();
+        if (!dom.isConnected) darkFrame = requestAnimationFrame(watchWriting);
+      });
+
       // The quote renders in the app document, where the viewer's iframe
       // CSP does not reach: unless the quoted message may load remote
       // content, its images and backgrounds are parked so opening a reply
@@ -190,14 +234,43 @@ export const QuotedHtml = TiptapNode.create({
       // signed-in account keeps it parked.
       const blockRemote = remoteContentHeldBackAnywhere()
         || (!node.attrs.remoteAllowed && useSettingsStore.getState().externalContentPolicy !== "allow");
+      // Allowed, they load through this server while the admin's gate is
+      // on, as in the viewer (#1872); parked all the same, so the sent
+      // quote keeps the sender's addresses.
+      const proxyBase = blockRemote ? null : remoteContentProxyBaseNow();
+      const parks = blockRemote || !!proxyBase;
       let renderedHtml = "";
       const render = (html: string) => {
         renderedHtml = html;
-        inner.innerHTML = blockRemote ? parkRemoteResources(html).html : html;
+        inner.innerHTML = parks ? parkRemoteResources(html, proxyBase).html : html;
       };
-      const readBack = () => (blockRemote ? restoreRemoteResources(inner.innerHTML) : inner.innerHTML);
+      const readBack = () => (parks ? restoreRemoteResources(inner.innerHTML) : inner.innerHTML);
       render(node.attrs.html || "");
+      // "No downloads": the quote's pictures go out with the reply, but
+      // can't be saved or dragged out of the composer. The context menu and
+      // dragging are refused page-wide (DevicePolicyHost sees events from
+      // this shadow root); the page's CSS doesn't reach in here, so the
+      // drag and long-press rules go in with the quote. Like remote
+      // content, it follows the strictest account signed in: the draft
+      // doesn't say which account it quotes. Read again whenever the policy
+      // or the signed-in accounts change (a draft restored before the policy
+      // loaded), by this node view itself: no React render is involved.
+      const noSave = document.createElement("style");
+      const applyNoSave = () => {
+        const css = getStrictestDevices().noDownloads ? NO_SAVE_MEDIA_IMPORTANT_CSS : "";
+        if (noSave.textContent !== css) noSave.textContent = css;
+      };
+      applyNoSave();
+      const stopWatchingPolicy = [usePolicyStore, useAuthStore, useAccountSubjects].map((store) => store.subscribe(applyNoSave));
       shadow.appendChild(inner);
+      shadow.appendChild(noSave);
+      shadow.appendChild(darkSheet);
+      // Parked pictures are hidden, as the viewer hides blocked ones.
+      if (parks) {
+        const parkedPictures = document.createElement("style");
+        parkedPictures.textContent = PARKED_PICTURE_CSS;
+        shadow.appendChild(parkedPictures);
+      }
 
       // Track focus via focusin/focusout: inside a shadow root,
       // document.activeElement is retargeted to the host, so we can't rely on
@@ -259,6 +332,9 @@ export const QuotedHtml = TiptapNode.create({
         destroy: () => {
           cancelAnimationFrame(frame);
           inner.removeEventListener("input", syncBack);
+          cancelAnimationFrame(darkFrame);
+          darkObserver.disconnect();
+          for (const stop of stopWatchingPolicy) stop();
         },
       };
     };

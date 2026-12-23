@@ -78,6 +78,8 @@ beforeEach(() => {
     getAccountId: () => 'acc', getUsername: () => 'a@example.org',
     getSieveAccountId: () => null, hasDelayedSend: () => false, getSession: () => null,
     getMailboxes: vi.fn().mockResolvedValue(folders),
+    // The reader reads the body of a message selected without one: the listed row, as this server has it.
+    getEmail: vi.fn(async (id: string) => { const listed = useEmailStore.getState().emails.find((e) => e.id === id); return listed ? { ...listed, bodyValues: {} } : null; }),
     moveToTrash: vi.fn().mockResolvedValue(undefined),
   };
   useAuthStore.setState({
@@ -110,7 +112,7 @@ describe('toasts after acting on the open message', () => {
   it('a move names the folder once', async () => {
     render(<MailApp />);
     fireEvent.click(await screen.findByText('stub move', {}, { timeout: 5000 }));
-    await waitFor(() => expect(toastTitles()).toContainEqual(['mail_list_extra.moved_to', null]));
+    await waitFor(() => expect(toastTitles()).toContainEqual(['mail_list_extra.moved_to', 'Hello']));
   });
 
   it('archiving says Archived', async () => {
@@ -122,6 +124,6 @@ describe('toasts after acting on the open message', () => {
   it('deleting to Trash says Moved to Trash', async () => {
     render(<MailApp />);
     fireEvent.click(await screen.findByText('stub delete', {}, { timeout: 5000 }));
-    await waitFor(() => expect(toastTitles()).toContainEqual(['mail_list_extra.moved_to_trash', null]));
+    await waitFor(() => expect(toastTitles()).toContainEqual(['mail_list_extra.moved_to_trash', 'Hello']));
   });
 });

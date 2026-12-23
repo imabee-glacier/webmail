@@ -2,16 +2,13 @@
 
 import { useMemo } from "react";
 import { useTranslations } from "next-intl";
-import { Plus } from "@/components/icons";
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { PluginActions } from "@/components/plugins/plugin-actions";
 import type { TaskViewFilter } from "@/stores/task-store";
 
 interface TaskToolbarProps {
   filter: TaskViewFilter;
   onFilterChange: (filter: TaskViewFilter) => void;
-  onCreateTask: () => void;
   /** The tasks the list shows, in order: what plugin buttons here act on. */
   taskIds?: string[];
   /** Icon-only plugin buttons (phones). */
@@ -25,7 +22,6 @@ const FILTERS: TaskViewFilter[] = ["all", "pending", "completed", "overdue"];
 export function TaskToolbar({
   filter,
   onFilterChange,
-  onCreateTask,
   taskIds = NO_IDS,
   compact,
 }: TaskToolbarProps) {
@@ -53,12 +49,9 @@ export function TaskToolbar({
 
       <div className="flex-1" />
 
-      <Button size="sm" onClick={onCreateTask}>
-        <Plus className="w-4 h-4 me-1" />
-        {t("tasks.create")}
-      </Button>
-
-      <PluginActions surface="task-list-actions" context={pluginContext} compact={compact} />
+      {/* In the room the filters leave; the bar has no More, so those that
+          don't fit go behind a ⋮ after them. */}
+      <PluginActions surface="task-list-actions" context={pluginContext} compact={compact} fold foldMenu className="justify-end" />
     </div>
   );
 }

@@ -11,10 +11,12 @@ import { runDesktopCommand, setDesktopBaseState } from "@/lib/desktop/commands";
 import { dictionaryDownloadAllowed } from "@/lib/desktop/dictionary-download";
 import { noteComposerLanguage, setDesktopInterfaceLanguage, shellLabels } from "@/lib/desktop/languages";
 import { openLinkFromNativeMenu } from "@/lib/desktop/open-link";
+import { listenForDesktopPrintRequests } from "@/lib/desktop/print";
+import { printCopyInDesktop } from "@/stores/print-store";
 import { readDesktopPrefs, setDesktopPref, useDesktopPrefs } from "@/lib/desktop/preferences";
 import { applySystemAccent } from "@/lib/desktop/system-accent";
 import type { DesktopSystemTheme } from "@/lib/desktop/types";
-import { canDownloadAnywhere, canPrintAnywhere } from "@/lib/device-policy";
+import { canDownloadAnywhere, canExportAnywhere, canPrintAnywhere } from "@/lib/device-policy";
 import { useOfflineStore } from "@/lib/offline/state";
 import { openNewComposerWindow } from "@/lib/popout/open";
 import { onReturnedComposerElsewhere } from "@/lib/popout/return-to-main";
@@ -30,9 +32,10 @@ import { showFirstStartNotice } from "@/lib/first-start-notices";
 import { openMailImport } from "@/stores/mail-transfer-store";
 import { askAndChangeConnection } from "@/lib/desktop/change-connection";
 
-/** The part of the app a path shows, for the menus: Calendar has its own View lines, and no Message menu. */
+/** The part of the app a path shows, for the menus: Calendar has its own View lines, and no Message menu. Tasks count as Calendar. */
 export function desktopSectionOf(pathname: string): "mail" | "calendar" | "contacts" | "files" | "settings" {
   const first = pathname.split("/").filter(Boolean)[0] ?? "";
+  if (first === "tasks") return "calendar";
   if (first === "calendar" || first === "contacts" || first === "files" || first === "settings") return first;
   return "mail";
 }
@@ -176,6 +179,8 @@ export function DesktopHost() {
       "mail.searchText": signedIn && !popout,
       "shortcuts.singleKeys": singleKeys,
       "policy.download": canDownloadAnywhere(),
+      // The shell's backstop for Save as… (os-save-open.ts): no exporting mail on any account.
+      "policy.export": canExportAnywhere(),
       "file.print": canPrint,
       "file.savePdf": canPrint,
       "file.newMessage": signedIn,
@@ -208,6 +213,9 @@ export function DesktopHost() {
     const ui = activeLocale || uiLocale || document.documentElement.lang;
     if (ui) setDesktopInterfaceLanguage(ui, shellLabels(tRef.current as unknown as Parameters<typeof shellLabels>[0]));
   }, [activeLocale, uiLocale, messages]);
+
+  // File > Print and Ctrl+P: the app's own print preview of this page's print copy.
+  useEffect(() => listenForDesktopPrintRequests(() => { void printCopyInDesktop(null); }), []);
 
   // What the user writes in, whichever composer asks for it too.
   useEffect(() => {

@@ -12,9 +12,10 @@ services:
       context: stalwart
       args:
         # The Stalwart image the test server is built on (see run-tests.sh).
-        STALWART_IMAGE: ${STALWART_IMAGE:-stalwartlabs/stalwart:v0.16}
+        STALWART_IMAGE: ${STALWART_IMAGE:-stalwartlabs/stalwart:v1.0}
     container_name: bulwark-it-stalwart
-    # JMAP + Webmail + admin on 8025, SMTP submission on 1025 (internal 587),
+    # JMAP and the admin API on 8025 (the admin web UI only from Stalwart
+    # 1.2.4 on), SMTP submission on 1025 (internal 587),
     # IMAP on 1143 (internal 143). The browser talks JMAP to localhost:8025;
     # the test harness submits mail over SMTP to localhost:1025.
     ports:
@@ -52,15 +53,16 @@ services:
     environment:
       # Browser-facing JMAP URL. The browser (Playwright) reaches Stalwart on
       # the host-published port; the webmail server never fetches this URL
-      # itself for trusted basic-auth logins, so it need not be container-
-      # reachable. Setting JMAP_SERVER_URL also puts the app in "env-managed"
+      # itself too, to verify remembered sessions. The test image forwards its
+      # loopback port to Stalwart. Setting JMAP_SERVER_URL puts the app in "env-managed"
       # mode, which skips the first-run setup wizard.
       JMAP_SERVER_URL: http://localhost:8025
       STALWART_FEATURES: "true"
       APP_NAME: "Bulwark Webmail (Integration)"
       # Enables "Remember me" / settings-sync cookies. Not required for the
       # sync tests but harmless and avoids noisy warnings.
-      SESSION_SECRET: integration-not-a-real-secret
+      SESSION_SECRET: integration-only-not-a-real-secret-at-least-32-characters
+      SETTINGS_SYNC_ENABLED: ${IT_SETTINGS_SYNC_ENABLED:-false}
       LOG_LEVEL: info
     depends_on:
       stalwart:

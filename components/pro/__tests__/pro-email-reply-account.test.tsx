@@ -59,7 +59,6 @@ const MESSAGE = vi.hoisted(() => ({
 }));
 
 vi.mock('@/stores/email-store', () => ({
-  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client, clientAccountId: auth.state.activeAccountId }),
   useEmailStore: selectorStore({
     fetchEmailContent: async () => MESSAGE,
     deleteEmail: async () => {},
@@ -68,9 +67,15 @@ vi.mock('@/stores/email-store', () => ({
     moveToMailbox: async () => {},
     setEmailKeywordsLocal: () => {},
     mailboxes: [],
+    accountMailboxes: {},
+    accountSharedMailboxes: {},
     emails: [],
     selectedEmail: null,
   }),
+}));
+vi.mock('@/stores/email/routing', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client, clientAccountId: auth.state.activeAccountId }),
 }));
 vi.mock('@/stores/identity-store', () => ({ useIdentityStore: selectorStore({ identities: [] }) }));
 vi.mock('@/stores/settings-store', () => ({ useSettingsStore: selectorStore({ emailDownloadTemplate: '' }) }));
@@ -112,16 +117,29 @@ describe('compose actions of a Pro message view', () => {
     expect(composeFrom(action).accountId).toBe('login-b');
   });
 
-  it.each(ACTIONS)('%s of a shared folder of another login names the login, not the owner', async (action) => {
+  it.each(ACTIONS)('%s of a shared folder of another login names the login', async (action) => {
     await open({ clientAccountId: 'login-b', accountId: 'jmap-team' });
 
-    expect(composeFrom(action).accountId).toBe('login-b');
+    const replyTo = composeFrom(action);
+    expect(replyTo.accountId).toBe('login-b');
+    if (action === 'onForward') {
+      expect(replyTo).toMatchObject({ sourceClientAccountId: 'login-b', sourceAccountId: 'jmap-team' });
+    }
   });
 
   it.each(ACTIONS)('%s of the active login names the active login', async (action) => {
     await open({ override: false });
 
     expect(composeFrom(action).accountId).toBe('login-a');
+  });
+
+  it('Reply with attachments of a shared folder says where the files are', async () => {
+    await open({ clientAccountId: 'login-b', accountId: 'jmap-team' });
+    (viewerProps.current!.onReplyWithAttachments as (all: boolean) => void)(true);
+    expect(openComposeTab.mock.calls[0][0]).toMatchObject({
+      mode: 'replyAll',
+      replyTo: { attachOriginals: true, sourceClientAccountId: 'login-b', sourceAccountId: 'jmap-team' },
+    });
   });
 
   it('keeps naming the login the message was read in after the active account changes', async () => {

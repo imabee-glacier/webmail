@@ -3,7 +3,6 @@
 import { useEffect, useMemo } from 'react';
 import { useTranslations } from 'next-intl';
 import { useArchiveActionEnabled } from '@/lib/archive-gate';
-import { scheduleFlushAll } from '@/lib/offline/offline-mode';
 import { loginFingerprint } from '@/lib/pwa-notify/login-fingerprint';
 import { writeLoginQuiet } from '@/lib/push-preferences';
 import { isNotificationActionRequest, runNotificationAction } from '@/lib/pwa-notify/page-actions';
@@ -31,6 +30,10 @@ export function NotificationActionsHost() {
   const markRead = t('action_mark_read');
   const reply = t('action_reply');
   const replyPlaceholder = t('reply_placeholder');
+  const tTeam = useTranslations('team_push');
+  // The worker fills in the name and subject itself.
+  const mentionedYou = tTeam('mentioned_you', { name: '{name}', subject: '{subject}' });
+  const mentionedHidden = tTeam('mentioned_hidden');
 
   // Signing out deletes the worker's store, so signing in writes it again.
   useEffect(() => {
@@ -39,9 +42,9 @@ export function NotificationActionsHost() {
       archiveEnabled,
       archiveMode,
       pluginsMayVeto: mayVeto,
-      labels: { archive, markRead, reply, replyPlaceholder },
+      labels: { archive, markRead, reply, replyPlaceholder, mentionedYou, mentionedHidden },
     });
-  }, [isAuthenticated, archiveEnabled, archiveMode, mayVeto, archive, markRead, reply, replyPlaceholder]);
+  }, [isAuthenticated, archiveEnabled, archiveMode, mayVeto, archive, markRead, reply, replyPlaceholder, mentionedYou, mentionedHidden]);
 
   // Email notifications off or do not disturb on, for the login on screen: the
   // worker shows nothing for that login's mail. The label a push carries is this
@@ -79,7 +82,7 @@ export function NotificationActionsHost() {
     const onMessage = (event: MessageEvent) => {
       const message = event.data as { kind?: string } | null;
       if (message?.kind === 'outbox-flush') {
-        scheduleFlushAll(0);
+        void import('@/lib/offline/offline-mode').then((m) => m.scheduleFlushAll(0));
         return;
       }
       if (message?.kind !== 'notification-action' || !isNotificationActionRequest(message)) return;

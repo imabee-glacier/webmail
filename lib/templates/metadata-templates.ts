@@ -1,6 +1,5 @@
 /**
- * Templates kept in an account's Inbox metadata (Stalwart v1.0.0 and
- * later): one namespace per template, `org.bulwarkmail.template.<id>`,
+ * Templates kept in an account's Inbox metadata: one namespace per template, `org.bulwarkmail.template.<id>`,
  * because Stalwart takes at most 8 KB per namespace and 64 KB of shared
  * metadata per mailbox (local-data/org-features-facts.md §2). Personal
  * templates go in the shared metadata of the user's own Inbox (the private
@@ -18,7 +17,8 @@
  */
 
 import type { EmailTemplate } from '@/lib/template-types';
-import { mergeSyncedTemplates, parseSyncedTemplates, parseTemplateTombstones, TEMPLATE_TOMBSTONE_TTL_MS } from '@/lib/template-utils';
+import { mergeSyncedTemplates, TEMPLATE_TOMBSTONE_TTL_MS } from '@/lib/template-merge';
+import { parseSyncedTemplates, parseTemplateTombstones } from '@/lib/template-utils';
 import { MAX_METADATA_ENTRY_BYTES, isValidMetadataKey, metadataValueBytes } from '@/lib/jmap/bulwark-metadata';
 
 const KEY_PREFIX = 'template.';

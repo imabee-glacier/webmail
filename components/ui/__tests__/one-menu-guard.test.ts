@@ -12,10 +12,13 @@ const ALLOWED: Record<string, string> = {
   'components/layout/window-menu-bar.tsx': "the desktop app's menu bar: the shell's menus, with a menu bar's keys; it draws its rows in the shared menu's look",
   'components/layout/account-switcher.tsx': 'account cards with avatars and storage, not a list of actions',
   'components/layout/mv-top-bar.tsx': "Mountain View's app launcher: a grid of apps, as Gmail has it",
-  'components/email/email-viewer.tsx': "the phone's More sheet, which slides in and has sub-views",
+  'components/email/reader-phone-actions.tsx': "the phone's More sheet, which slides in and has sub-views",
   'components/email/rich-text-editor.tsx': "the editor toolbar's pickers (font, size, colour)",
+  'components/email/rich-text-toolbar.tsx': "the popover those pickers open in",
   'components/email/move-to-dialog.tsx': 'a folder list inside the Move dialog',
   'components/files/import-eml-dialog.tsx': 'a folder list inside the import dialog',
+  'components/contacts/address-book-picker-dialog.tsx': 'an address book list inside the Move contacts popover, as the Move dialog has it',
+  'components/plugins/plugin-floating-menu.tsx': "a plugin frame's kit Menu, drawn by the host with the shared menu's panel, rows and keys, placed against the frame and as a sheet on phones; the items come sanitised from the frame",
 };
 
 const ROOT = path.resolve(__dirname, '../../..');
@@ -68,6 +71,22 @@ describe('one menu component', () => {
         if (attrs.includes('icon=') || attrs.includes('{...')) continue;
         const line = source.slice(0, match.index).split(/\r?\n/).length;
         missing.push(`${relative(full)}:${line}`);
+      }
+    }
+    expect(missing).toEqual([]);
+  }, 60_000);
+
+  // useContextMenu closes the menu on a click outside its menuRef. Without the
+  // ref it can't tell a click outside from a click on an item, so it doesn't
+  // close at all (#1646).
+  it('every menu hands its element to the hook that closes it', () => {
+    const missing: string[] = [];
+    for (const full of all()) {
+      if (relative(full) === 'components/ui/context-menu.tsx') continue;
+      const source = readFileSync(full, 'utf8');
+      for (const match of source.matchAll(/<ContextMenu\b((?:=>|[^>])*)>/g)) {
+        if (/\bref=\{/.test(match[1])) continue;
+        missing.push(`${relative(full)}:${source.slice(0, match.index).split(/\r?\n/).length}`);
       }
     }
     expect(missing).toEqual([]);

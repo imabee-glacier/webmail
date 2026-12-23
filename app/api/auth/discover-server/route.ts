@@ -6,6 +6,8 @@ import { loginClientAddress } from '@/lib/auth/client-address';
 import { isStoreUnavailable } from '@/lib/auth/store-unavailable';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
 import { logger } from '@/lib/logger';
+import { loggableError } from '@/lib/oauth/answer-summary';
+import { readJsonBody } from '@/lib/api/json-body';
 
 /**
  * Finds the mail server of the address typed on the sign-in form, when the
@@ -29,7 +31,7 @@ export async function POST(request: NextRequest) {
   if (!configManager.get<boolean>('allowCustomJmapEndpoint', false)) {
     return NextResponse.json({ error: 'Not found' }, { status: 404 });
   }
-  const body = await request.json().catch(() => null);
+  const body = await readJsonBody(request);
   const email = body?.email;
   if (typeof email !== 'string' || !email || email.length > 320) {
     return NextResponse.json({ error: 'Missing email' }, { status: 400 });
@@ -44,7 +46,7 @@ export async function POST(request: NextRequest) {
   try {
     return answer(await discoverMailServer(email));
   } catch (error) {
-    logger.warn('Mail server discovery failed', { error: error instanceof Error ? error.message : 'Unknown error' });
+    logger.warn('Mail server discovery failed', { error: loggableError(error) });
     return answer(null);
   }
 }

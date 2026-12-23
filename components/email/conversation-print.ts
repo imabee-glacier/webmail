@@ -12,8 +12,19 @@ import { printMessageInWindow, type MessagePrintWindowOptions } from "./message-
 export interface ConversationPrintSource {
   fields: MessagePrintFields;
   externalBlocked: boolean;
+  remoteProxyBase?: string | null;
   watermark: string | null;
   noPrint: boolean;
+  /**
+   * A winmail.dat's or an attached message's body, shown in place of the
+   * message's own, before sanitizing (HTML, or text when it has none), and
+   * the attachments listed with it. Null when the message shows its own body.
+   */
+  decoded?: {
+    html: string | null;
+    text: string | null;
+    attachments: ReadonlyArray<{ name?: string | null; type?: string | null; size?: number | null }>;
+  } | null;
 }
 
 /**
@@ -67,6 +78,7 @@ export function printConversationMessage(emailId: string, labels: MessagePrintWi
   if (!source || source.noPrint) return false;
   printMessageInWindow(source.fields, {
     externalBlocked: source.externalBlocked,
+    remoteProxyBase: source.remoteProxyBase,
     watermark: source.watermark,
     labels,
   });

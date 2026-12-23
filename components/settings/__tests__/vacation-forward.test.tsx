@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type { FilterRule } from '@/lib/jmap/sieve-types';
@@ -58,6 +58,9 @@ const stalwart = (rules: FilterRule[], options: { extensions?: string[]; maxNumb
   });
 };
 
+/** Inside the account's period, where a stored switch that is on loads as on. */
+const duringAbsence = () => vi.setSystemTime(new Date('2026-10-10T08:00:00Z'));
+
 const initial = {
   auth: useAuthStore.getState(),
   vacation: useVacationStore.getState(),
@@ -66,10 +69,14 @@ const initial = {
   managed: useManagedAccountStore.getState(),
 };
 beforeEach(() => {
+  // The card's save timer and the waits below run on a clock the test moves;
+  // shouldAdvanceTime keeps waitFor and the store's promises going in between.
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   toast.error.mockClear();
   toast.success.mockClear();
 });
 afterEach(() => {
+  vi.useRealTimers();
   useAuthStore.setState(initial.auth, true);
   useVacationStore.setState(initial.vacation, true);
   useFilterStore.setState(initial.filter, true);
@@ -92,13 +99,15 @@ const addressInput = () => screen.getByLabelText('forward.to_label') as HTMLInpu
 // The card saves as you go: switches at once, typing once it pauses.
 async function save(server: ReturnType<typeof stalwart>) {
   const before = server.client.setVacationResponse.mock.calls.length;
+  // Past the pause after typing (SAVE_AFTER_TYPING, 800 ms).
+  await act(() => vi.advanceTimersByTimeAsync(800));
   await waitFor(() => expect(server.client.setVacationResponse.mock.calls.length).toBeGreaterThan(before), { timeout: 3000 });
   await waitFor(() => expect(useVacationStore.getState().isSaving).toBe(false));
   await waitFor(() => expect(saved() || toast.error.mock.calls.length > 0).toBe(true));
 }
 const saved = () => /saved/.test(screen.getByRole('status').textContent ?? '');
 /** Long enough for a save that was due to have started. */
-const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 1100)));
+const settle = () => act(() => vi.advanceTimersByTimeAsync(1100));
 
 describe('forwarding in the vacation card', () => {
   it('is offered only where the server can run it next to the auto-reply', async () => {
@@ -255,6 +264,7 @@ describe('forwarding in the vacation card', () => {
   });
 
   it('opens with the forwarding the server has', async () => {
+    duringAbsence();
     const server = stalwart([rule('a')]);
     const forward = { enabled: true, to: 'kollege@example.com', keepCopy: true };
     await server.client.updateSieveScript(
@@ -288,6 +298,7 @@ describe('forwarding in the vacation card', () => {
   });
 
   it('saves only what was changed here, not forwarding another tab changed since', async () => {
+    duringAbsence();
     const server = stalwart([rule('a')]);
     const stored = (enabled: boolean) => generateScript([rule('a')], undefined, {
       extensions: EXTENSIONS,
@@ -351,47 +362,71 @@ describe('forwarding in the vacation card', () => {
 });
 
 describe('the vacation period in the card', () => {
-  const dateField = (index: number) => document.querySelectorAll('input[type="datetime-local"]')[index] as HTMLInputElement;
-  // jsdom never holds a field half filled in: let it say so, as a browser does.
-  const halfFilledIn = (input: HTMLInputElement, half: boolean) =>
-    Object.defineProperty(input, 'validity', { value: { badInput: half }, configurable: true });
+  const part = (which: 'date_of' | 'time_of') =>
+    within(screen.getByRole('group', { name: 'until_label' })).getByLabelText(new RegExp('^' + which)) as HTMLInputElement;
+  const enterUntil = (date: string, time: string) => {
+    fireEvent.change(part('date_of'), { target: { value: date } });
+    fireEvent.blur(part('date_of'));
+    fireEvent.change(part('time_of'), { target: { value: time } });
+    fireEvent.blur(part('time_of'));
+  };
+  const errorOf = (input: HTMLInputElement) => document.getElementById(input.getAttribute('aria-describedby')!)?.textContent;
 
-  it('will not take a date without its time for no date at all', async () => {
+  it('keeps the switches on when an end saved here is already over, as typing a new one can be on its way', async () => {
+    duringAbsence();
     const server = stalwart([rule('a')]);
     await openCard(server);
-    // A browser reports the end as empty once its time is cleared.
-    halfFilledIn(dateField(1), true);
-    fireEvent.change(dateField(1), { target: { value: '' } });
+    const replySwitch = () => screen.getByRole('switch', { name: 'status.label' });
+    fireEvent.click(replySwitch());
+    fireEvent.change(addressInput(), { target: { value: 'kollege@example.com' } });
+    fireEvent.click(forwardSwitch());
+    await save(server);
+
+    // The server no longer answers, but the switches stay as set here and
+    // say why, for the date typed next.
+    enterUntil('2026-10-09', '12:00');
+    await save(server);
+    await settle();
+    const saves = server.client.setVacationResponse.mock.calls.length;
+    for (const toggle of [replySwitch(), forwardSwitch()]) {
+      expect(toggle).toHaveAttribute('aria-checked', 'true');
+      expect(within(toggle.parentElement!).getByText('status.expired')).toBeInTheDocument();
+    }
+
+    enterUntil('2026-10-19', '12:00');
+    await save(server);
+    await settle();
+    expect(server.client.setVacationResponse).toHaveBeenCalledTimes(saves + 1);
+    for (const toggle of [replySwitch(), forwardSwitch()]) {
+      expect(within(toggle.parentElement!).getByText('status.active')).toBeInTheDocument();
+    }
+    expect(parseScript(server.content('filters')).vacationForward).toMatchObject({ enabled: true });
+  });
+
+  it('will not take a time without its date for no date at all', async () => {
+    const server = stalwart([rule('a')]);
+    await openCard(server);
+    fireEvent.change(part('date_of'), { target: { value: '' } });
+    fireEvent.blur(part('date_of'));
+    expect(part('time_of').value).toBe('');
+    fireEvent.change(part('time_of'), { target: { value: '18:00' } });
     expect(screen.getByText('warnings.invalid_date')).toBeInTheDocument();
     // Said under the field it is about.
-    expect(dateField(1).getAttribute('aria-invalid')).toBe('true');
-    expect(document.getElementById(dateField(1).getAttribute('aria-describedby')!)?.textContent).toBe('warnings.invalid_date');
+    expect(part('date_of').getAttribute('aria-invalid')).toBe('true');
+    expect(errorOf(part('date_of'))).toBe('warnings.invalid_date');
     await settle();
     expect(server.client.setVacationResponse).not.toHaveBeenCalled();
 
-    halfFilledIn(dateField(1), false);
-    fireEvent.change(dateField(1), { target: { value: '2026-10-17T18:00' } });
+    fireEvent.change(part('date_of'), { target: { value: '2026-10-17' } });
     expect(screen.queryByText('warnings.invalid_date')).toBeNull();
     await save(server);
-  });
-
-  it('checks the fields again on save, which a field filled in only half may never have told', async () => {
-    const server = stalwart([rule('a')]);
-    await openCard(server);
-    // Typing in it: an empty field left alone turns into a text field with a
-    // placeholder (settings-p2-19).
-    fireEvent.focus(dateField(1));
-    fireEvent.change(dateField(1), { target: { value: '' } });
-    halfFilledIn(dateField(1), true);
-    expect(await screen.findByText('warnings.invalid_date', undefined, { timeout: 3000 })).toBeInTheDocument();
-    expect(server.client.setVacationResponse).not.toHaveBeenCalled();
   });
 
   it('will not save a year with more than four digits', async () => {
     const server = stalwart([rule('a')]);
     await openCard(server);
-    fireEvent.change(dateField(1), { target: { value: '20266-10-16T18:00' } });
-    expect(dateField(1).value).toBe('20266-10-16T18:00');
+    fireEvent.change(part('date_of'), { target: { value: '20266-10-16' } });
+    expect(part('date_of').value).toBe('20266-10-16');
     expect(screen.getByText('warnings.invalid_date')).toBeInTheDocument();
     await settle();
     expect(server.client.setVacationResponse).not.toHaveBeenCalled();
@@ -400,8 +435,10 @@ describe('the vacation period in the card', () => {
   it('says an end before the start under the end date and keeps it from the server', async () => {
     const server = stalwart([rule('a')]);
     await openCard(server);
-    fireEvent.change(dateField(1), { target: { value: '2026-10-01T09:00' } });
-    expect(document.getElementById(dateField(1).getAttribute('aria-describedby')!)?.textContent).toBe('warnings.end_before_start');
+    fireEvent.change(part('date_of'), { target: { value: '2026-10-01' } });
+    fireEvent.blur(part('date_of'));
+    fireEvent.change(part('time_of'), { target: { value: '09:00' } });
+    expect(errorOf(part('date_of'))).toBe('warnings.end_before_start');
     await settle();
     expect(server.client.setVacationResponse).not.toHaveBeenCalled();
   });
@@ -464,6 +501,7 @@ describe('who gets the auto-reply, in the vacation card', () => {
   });
 
   it('opens with the stored choice and goes back to everyone', async () => {
+    duringAbsence();
     withIdentities();
     const server = stalwart([rule('a')]);
     await server.client.updateSieveScript(
@@ -534,6 +572,7 @@ describe('layout of the out-of-office card', () => {
   const follows = (a: Node, b: Node) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
 
   it('puts the switch first, then the optional dates, the message and forwarding, each with its own switch and state', async () => {
+    duringAbsence();
     await openCard(stalwart([rule('a')]));
     const [page, message, forwarding] = ['title', 'message_title', 'forward.title'].map((key) => screen.getByText(key));
     const replySwitch = screen.getByRole('switch', { name: 'status.label' });
@@ -555,5 +594,106 @@ describe('layout of the out-of-office card', () => {
     fireEvent.click(forwardSwitch());
     expect(within(forwardRow).getByText('status.active')).toBeInTheDocument();
     expect(within(replyRow).getByText('status.inactive')).toBeInTheDocument();
+  });
+
+  it('says Scheduled before the period and Active in it, and turns both switches off once it is over', async () => {
+    vi.setSystemTime(new Date('2026-10-05T05:59:30Z'));
+    const server = stalwart([rule('a')]);
+    await openCard(server);
+    const replySwitch = () => screen.getByRole('switch', { name: 'status.label' });
+    fireEvent.click(replySwitch());
+    fireEvent.change(addressInput(), { target: { value: 'kollege@example.com' } });
+    fireEvent.click(forwardSwitch());
+    const rows = () => [replySwitch().parentElement!, forwardSwitch().parentElement!];
+    const both = (key: string) => rows().every((row) => within(row).queryByText(key) !== null);
+    expect(both('status.scheduled')).toBe(true);
+    // The server starts with the period, and the card says so as it does.
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(both('status.active')).toBe(true);
+    await waitFor(() => expect(useVacationStore.getState().isSaving).toBe(false));
+    expect(parseScript(server.content('filters')).vacationForward).toMatchObject({ enabled: true });
+    const saves = server.client.setVacationResponse.mock.calls.length;
+
+    // Past the end nothing is answered or forwarded any more: both switches
+    // go off with it, and that alone is not saved.
+    vi.setSystemTime(new Date('2026-10-16T15:59:30Z'));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(replySwitch()).toHaveAttribute('aria-checked', 'false');
+    expect(forwardSwitch()).toHaveAttribute('aria-checked', 'false');
+    expect(both('status.inactive')).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(server.client.setVacationResponse).toHaveBeenCalledTimes(saves);
+
+    // Opened again, both load as off, though the server still holds them on.
+    cleanup();
+    const loads = server.client.getVacationResponse.mock.calls.length;
+    render(<VacationSettings />);
+    await waitFor(() => expect(server.client.getVacationResponse.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(useVacationStore.getState().isLoading).toBe(false));
+    expect(useVacationStore.getState().isEnabled).toBe(true);
+    expect(replySwitch()).toHaveAttribute('aria-checked', 'false');
+    expect(forwardSwitch()).toHaveAttribute('aria-checked', 'false');
+    expect(both('status.inactive')).toBe(true);
+    expect(addressInput().value).toBe('kollege@example.com');
+
+    // The next change made here saves both off, the address kept for next time.
+    fireEvent.change(screen.getByPlaceholderText('message.subject_placeholder'), { target: { value: 'Wieder da' } });
+    await act(() => vi.advanceTimersByTimeAsync(800));
+    await waitFor(() => expect(server.client.setVacationResponse).toHaveBeenCalledTimes(saves + 1));
+    await waitFor(() => expect(useVacationStore.getState().isSaving).toBe(false));
+    expect(useVacationStore.getState().isEnabled).toBe(false);
+    const written = server.content('filters');
+    expect(written).not.toContain('redirect');
+    expect(parseScript(written).vacationForward).toMatchObject({ enabled: false, to: 'kollege@example.com' });
+
+    // Switched on again with the old dates, it says why nothing runs, and
+    // stays on once saved.
+    fireEvent.click(replySwitch());
+    await waitFor(() => expect(server.client.setVacationResponse).toHaveBeenCalledTimes(saves + 2));
+    await waitFor(() => expect(useVacationStore.getState().isSaving).toBe(false));
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(replySwitch()).toHaveAttribute('aria-checked', 'true');
+    expect(within(replySwitch().parentElement!).getByText('status.expired')).toBeInTheDocument();
+    expect(server.client.setVacationResponse).toHaveBeenCalledTimes(saves + 2);
+  });
+});
+
+describe('changes made while a save is under way', () => {
+  // One save goes at a time. One coming back without forwarding or the
+  // recipients took both back to what the server had, over what was set here
+  // meanwhile: forwarding set up while the reply was saving was gone and
+  // never saved.
+  it('keeps forwarding and recipients set meanwhile, and saves them next', async () => {
+    useIdentityStore.setState({
+      identities: ['max@example.com', 'shop@example.org'].map((email, i) => ({ id: `i${i}`, name: '', email })) as never,
+    });
+    const server = stalwart([rule('a')]);
+    await openCard(server);
+    const send = server.client.setVacationResponse.getMockImplementation()!;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    server.client.setVacationResponse.mockImplementationOnce(async (...args: Parameters<typeof send>) => {
+      await held;
+      return send(...args);
+    });
+
+    fireEvent.change(screen.getByPlaceholderText('message.subject_placeholder'), { target: { value: 'Bis bald' } });
+    await act(() => vi.advanceTimersByTimeAsync(800));
+    await waitFor(() => expect(server.client.setVacationResponse).toHaveBeenCalledTimes(1));
+    const audience = () => screen.getByRole('combobox', { name: 'audience.label' }) as HTMLSelectElement;
+    fireEvent.change(addressInput(), { target: { value: 'kollege@example.com' } });
+    fireEvent.click(forwardSwitch());
+    fireEvent.change(audience(), { target: { value: 'internal' } });
+
+    release();
+    await waitFor(() => expect(server.client.setVacationResponse).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    await waitFor(() => expect(useVacationStore.getState().isSaving).toBe(false));
+
+    expect(forwardSwitch()).toHaveAttribute('aria-checked', 'true');
+    expect(addressInput().value).toBe('kollege@example.com');
+    expect(audience().value).toBe('internal');
+    const written = parseScript(server.content('filters'));
+    expect(written.vacationForward).toMatchObject({ enabled: true, to: 'kollege@example.com' });
+    expect(written.vacationAudience).toEqual({ only: 'internal', domains: ['example.com', 'example.org'] });
   });
 });

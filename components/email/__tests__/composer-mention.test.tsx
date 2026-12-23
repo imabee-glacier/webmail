@@ -124,14 +124,21 @@ vi.mock('@/stores/contact-store', () => {
     // Matches anywhere, as the real one does.
     getAutocomplete: (query: string) => addressBook.entries.filter((e) =>
       `${e.name} ${e.email}`.toLowerCase().includes(query.toLowerCase())),
-    getGroupMembers: () => [],
+    getGroupRecipients: () => [],
     addToTrustedSendersBook: async () => {},
   };
   const hook = (sel?: (s: typeof state) => unknown) =>
     typeof sel === 'function' ? sel(state) : state;
   hook.getState = () => state;
   hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useContactStore: hook };
+  return {
+    useContactStore: hook,
+    // The real helpers; an empty address book never reaches the second.
+    findContactByAddress: (contacts: typeof state.contacts, email: string) =>
+      contacts.find((c: { emails?: Record<string, { address: string }> }) =>
+        Object.values(c.emails ?? {}).some((e) => e.address.toLowerCase() === email.toLowerCase())) ?? null,
+    getContactNameOnly: () => '',
+  };
 });
 
 vi.mock('@/stores/template-store', () => {
@@ -153,6 +160,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -165,7 +173,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
     onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
+    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed', interceptOutcomeTogether: async () => 'allowed' },
     onComposeSend: { takeOver: async () => 'default' },
     onTransformOutgoingEmail: { transform: async (email: unknown) => email },
   },
@@ -178,13 +186,13 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -313,6 +321,26 @@ describe('composer with the @ recipient list', () => {
 
     // The composer's close runs: with no connection here its save fails,
     // which is when it asks.
+    press(editor, 'Escape');
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent('save_failed_close');
+  });
+
+  it('lets Escape put down an armed format painter, not close the composer', async () => {
+    const { editor, onClose } = await renderComposer();
+    // Arm the painter on the body's "Hallo" word (1–6).
+    const painter = screen.getByRole('toolbar', { name: 'formatting' })
+      .querySelector<HTMLButtonElement>('[data-toolbar-item="format-painter"]')!;
+    act(() => { editor.commands.setTextSelection({ from: 1, to: 6 }); });
+    fireEvent.click(painter);
+    expect(editor.view.dom.hasAttribute('data-format-painter')).toBe(true);
+
+    press(editor, 'Escape');
+    // The painter went down; the composer stayed.
+    await waitFor(() => expect(editor.view.dom.hasAttribute('data-format-painter')).toBe(false));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+
+    // The next Escape is the composer's again: its save fails here, so it asks.
     press(editor, 'Escape');
     expect(await screen.findByRole('alertdialog')).toHaveTextContent('save_failed_close');
   });

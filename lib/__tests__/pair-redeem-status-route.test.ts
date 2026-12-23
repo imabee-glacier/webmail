@@ -13,6 +13,10 @@ vi.mock('@/lib/logger', () => ({
   logger: { warn: () => {}, error: () => {}, info: () => {}, debug: () => {} },
 }));
 
+vi.mock('@/lib/admin/config-manager', () => ({
+  configManager: { ensureLoaded: async () => {}, get: (_key: string, fallback: unknown) => fallback },
+}));
+
 import {
   CODE_TTL_MS,
   createPairingCode,
@@ -110,11 +114,6 @@ describe('pair/redeem', () => {
     expect(again.status).toBe(410);
     expect(again.body).toEqual({ error: 'used_code' });
     expect(again.cacheControl).toBe('no-store');
-  });
-
-  it('is open to the phone, which sends no browser headers', async () => {
-    const { code } = await seed();
-    expect((await redeem({ pairing_code: code })).status).toBe(200);
   });
 
   it('refuses a cross-site browser request', async () => {

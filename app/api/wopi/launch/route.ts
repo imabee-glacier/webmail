@@ -1,16 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
-import { logger } from '@/lib/logger';
 import { configManager } from '@/lib/admin/config-manager';
 import { getStalwartCredentials } from '@/lib/stalwart/credentials';
 import { loginClientAddress } from '@/lib/auth/client-address';
+import { limitsEnforcedSince } from '@/lib/auth/session-age';
 import { fetchJmapSession, type JmapSessionDocument } from '@/lib/stalwart/jmap-api';
 import { getWopiActions, buildWopiActionUrl } from '@/lib/wopi/discovery';
-import { getWopiFileNode, probeBlob, shareeSavesNeedRename } from '@/lib/wopi/files';
+import { getWopiFileNode, probeBlob } from '@/lib/wopi/files';
 import { mintWopiToken, wopiDocumentId, type WopiTokenPayload } from '@/lib/wopi/token';
 import { wopiBrowserBinding } from '@/lib/wopi/revocation';
 import { wopiBrowserOrigin, wopiHostBase } from '@/lib/wopi/origin';
+import { internalServerError, notAuthenticated } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
 
 /**
  * POST /api/wopi/launch
@@ -32,11 +34,9 @@ export async function POST(request: NextRequest) {
   if (crossOrigin) return crossOrigin;
   try {
     const creds = await getStalwartCredentials(request);
-    if (!creds) {
-      return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
-    }
+    if (!creds) return notAuthenticated();
 
-    const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+    const body = (await readJsonBody(request)) as Record<string, unknown> | null;
     const str = (key: string): string => (typeof body?.[key] === 'string' ? (body[key] as string) : '');
     const fileId = str('fileId');
     const blobId = str('blobId');
@@ -104,11 +104,9 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'File not found' }, { status: 404 });
       }
       name = node.name;
-      // Editable only with the rights a save needs, or every save fails:
-      // Stalwart 0.16 also wants the Modify right (mayRename) from a sharee.
+      // Editable only with the right a save needs, or every save fails.
       const rights = node.myRights;
-      const needsRename = accountId !== ownAccountId && shareeSavesNeedRename(session, accountId, ownAccountId);
-      canWrite = !rights || (!!rights.mayModifyContent && (!needsRename || !!rights.mayRename));
+      canWrite = !rights || !!rights.mayModifyContent;
       document = { kind: 'file', fileId, uploadAccountId: ownAccountId || accountId };
     }
 
@@ -135,6 +133,10 @@ export async function POST(request: NextRequest) {
       // Signing out of this slot in this browser revokes the token.
       bid: wopiBrowserBinding(await cookies()),
       slot: creds.slot,
+      // The token ends with the session (lib/wopi/request.ts). A sign-in with
+      // no recorded time counts from when the limits were first enforced, as
+      // its context does.
+      signedInAt: creds.signedInAt ?? await limitsEnforcedSince(),
     };
     const wopiSrc = `${hostBase}/api/wopi/files/${wopiDocumentId(tokenPayload)}`;
     const { token, expiresAt } = mintWopiToken(tokenPayload);
@@ -146,9 +148,6 @@ export async function POST(request: NextRequest) {
       readOnly: !editable,
     });
   } catch (error) {
-    logger.error('WOPI launch failed', {
-      error: error instanceof Error ? error.message : 'Unknown',
-    });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('WOPI launch failed', error);
   }
 }

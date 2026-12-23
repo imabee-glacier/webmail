@@ -5,10 +5,11 @@ import { useTranslations } from "next-intl";
 import { ChevronLeft, ChevronRight, ChevronDown } from "@/components/icons";
 import {
   addDays, addMonths, subMonths, addYears, subYears, setMonth, setYear,
-  getISOWeek, getWeek, format,
+  getISOWeek, getWeek,
 } from "date-fns";
-import { cn } from "@/lib/utils";
-import { getEventDayBounds } from "@/lib/calendar-utils";
+import { cn } from "@/lib/cn";
+import { forEachEventDay } from "@/lib/calendar-event-days";
+import { dayKey } from "@/lib/calendar-scroll-window";
 import { displayNow } from "@/lib/timezone";
 import type { CalendarEvent } from "@/lib/jmap/types";
 import { useCalendarLocale } from "@/hooks/use-calendar-locale";
@@ -26,9 +27,8 @@ interface MiniCalendarProps {
   events?: CalendarEvent[];
   firstDayOfWeek?: number;
   showWeekNumbers?: boolean;
+  showPluginMarks?: boolean;
 }
-
-const dayKey = (date: Date) => format(date, "yyyy-MM-dd");
 
 export function MiniCalendar({
   selectedDate,
@@ -36,8 +36,8 @@ export function MiniCalendar({
   onSelectDate,
   onChangeMonth,
   events = [],
-  firstDayOfWeek = 1,
   showWeekNumbers = false,
+  showPluginMarks = true,
 }: MiniCalendarProps) {
   const t = useTranslations("calendar");
   const {
@@ -69,16 +69,7 @@ export function MiniCalendar({
 
   const eventDates = useMemo(() => {
     const set = new Set<string>();
-    events.forEach(e => {
-      try {
-        const { startDay, endDay } = getEventDayBounds(e);
-        const cursor = new Date(startDay);
-        while (cursor <= endDay) {
-          set.add(dayKey(cursor));
-          cursor.setDate(cursor.getDate() + 1);
-        }
-      } catch { /* skip */ }
-    });
+    forEachEventDay(events, (_, __, key) => set.add(key));
     return set;
   }, [events]);
 
@@ -194,6 +185,7 @@ export function MiniCalendar({
           <ChevronLeft />
         </IconButton>
         <button
+          type="button"
           onClick={handleHeaderClick}
           disabled={pickerView === "years"}
           title={pickerView !== "years" ? t("mini_calendar_change") : undefined}
@@ -297,7 +289,7 @@ export function MiniCalendar({
                           {hasEvent && !selected && !today && (
                             <span aria-hidden="true" className="absolute top-[calc(50%+0.55em)] left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-primary" />
                           )}
-                          <PluginDayLabel surface="mini-calendar-marks" date={key} />
+                          {showPluginMarks && <PluginDayLabel surface="mini-calendar-marks" date={key} />}
                         </span>
                       </button>
                     </td>

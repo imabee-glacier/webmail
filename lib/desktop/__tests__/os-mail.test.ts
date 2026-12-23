@@ -50,6 +50,7 @@ function fakeClient(mail: Record<string, Email>, changes: { created: string[]; n
   const queue = [...changes];
   return {
     getAccountId: () => 'acc',
+    hasClientFeature: (feature: string) => feature === 'emailChanges',
     getAllMailboxes: vi.fn(async () => MAILBOXES),
     getEmails: vi.fn(async () => ({ emails: [], hasMore: false, total: 0, state: 'seeded' })),
     getEmailChanges: vi.fn(async (since: string) => {
@@ -69,6 +70,7 @@ const labels = {
   delete: 'delete',
   reply: 'reply',
   replyPlaceholder: 'placeholder',
+  copyCode: (code: string) => `copy ${code}`,
 };
 
 function setBridge(bridge: Partial<BulwarkDesktopBridge> | undefined) {
@@ -121,6 +123,11 @@ describe('which new messages notify', () => {
     expect(notifyingMailbox(filed, 'acc', 'acc', MAILBOXES)?.id).toBe('news');
     expect(notifyingMailbox(email('b', { mailboxIds: { bad: true } }), 'acc', 'acc', MAILBOXES)).toBeNull();
     expect(notifyingMailbox(email('c', { mailboxIds: { out: true } }), 'acc', 'acc', MAILBOXES)).toBeNull();
+  });
+
+  it('never a team note, even unread in a folder that notifies', async () => {
+    const { notifyingMailbox } = await import('../new-mail');
+    expect(notifyingMailbox(email('a', { keywords: { '$bulwark-note': true } }), 'acc', 'acc', MAILBOXES)).toBeNull();
   });
 
   it('a muted folder or account stays silent', async () => {
@@ -241,6 +248,31 @@ describe('what the notification says', () => {
       emailId: 'a',
       threadId: 't-a',
     });
+  });
+
+  it('a sign-in mail gets a button that copies its code, first; with codes off in Settings, none', async () => {
+    const { buildMailNotification } = await import('../mail-notifications');
+    const { useSettingsStore } = await import('@/stores/settings-store');
+    const signIn = one('a', { subject: 'Your verification code is 177945' });
+    const notification = await buildMailNotification([signIn], labels);
+    expect(notification.actions?.[0]).toEqual({ id: 'copy:177945', label: 'copy 177945' });
+    expect(notification.actions?.map((a) => a.id)).toEqual(['copy:177945', 'archive', 'mark-read', 'delete']);
+
+    useSettingsStore.setState({ showVerificationCodes: false });
+    try {
+      expect((await buildMailNotification([signIn], labels)).actions?.map((a) => a.id)).toEqual(['archive', 'mark-read', 'delete']);
+    } finally {
+      useSettingsStore.setState({ showVerificationCodes: true });
+    }
+  });
+
+  it('no copy button on mail without a code, or while locked', async () => {
+    const { buildMailNotification } = await import('../mail-notifications');
+    const { setAppLockCheck } = await import('../app-lock-state');
+    expect((await buildMailNotification([one('a', { subject: 'Invoice 177945' })], labels)).actions?.map((a) => a.id)).toEqual(['archive', 'mark-read', 'delete']);
+    setAppLockCheck(() => true);
+    const locked = await buildMailNotification([one('a', { subject: 'Your verification code is 177945' })], labels);
+    expect(JSON.stringify(locked)).not.toContain('177945');
   });
 
   it('no Archive button where the organisation has it off', async () => {

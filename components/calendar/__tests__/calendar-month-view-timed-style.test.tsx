@@ -2,7 +2,8 @@ import { render, screen, cleanup } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { CalendarMonthView } from '../calendar-month-view';
 import type { CalendarEvent, Calendar, CalendarParticipant } from '@/lib/jmap/types';
-import { useSettingsStore, adminPolicyPatch } from '@/stores/settings-store';
+import { useSettingsStore } from '@/stores/settings-store';
+import { adminPolicyPatch } from '@/stores/settings-policy';
 
 // #1449: the month view can draw timed events as coloured text or as a dot
 // and text, so they don't look like all-day events. All-day and multi-day
@@ -105,7 +106,8 @@ describe('month view timed event style (#1449)', () => {
     }
     for (const title of ['Event cancelled', 'Event declined']) {
       expect(card(title).hasAttribute('data-timed-style'), title).toBe(false);
-      expect(card(title).style.boxShadow, title).toContain('inset 0 0 0 1px');
+      expect(card(title).style.boxShadow, title).toContain('inset');
+      expect(card(title).style.boxShadow, title).toMatch(/\b0(?:px)? 0(?:px)? 0(?:px)? 1px\b/);
       expect(screen.getByText(title)).toHaveClass('line-through');
     }
   });

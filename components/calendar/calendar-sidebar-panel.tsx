@@ -1,14 +1,19 @@
 "use client";
 
+import { useCollectionDefaults, writableCollection } from '@/stores/collection-defaults';
 import { useMemo, useRef, useState } from "react";
 import { useLongPress } from "@/hooks/use-long-press";
+import { splitOwnedAndShared, type OwnedAndShared } from "@/lib/owned-and-shared";
+import { stringSetFormat, usePersistedState } from "@/hooks/use-persisted-state";
 import { IconButton } from "@/components/ui/icon-button";
 import { useTranslations } from "next-intl";
-import { Check, ChevronDown, ChevronRight, Globe, ListTodo, MoreVertical, Pencil, RefreshCw, Share2, Star, Trash2, Cake, User, Users, Plus, Eraser, Palette, RotateCcw, Shuffle } from "@/components/icons";
-import { cn, formatDateTime } from "@/lib/utils";
+import { Check, ChevronDown, ChevronRight, EyeOff, MoreVertical, Pencil, RefreshCw, Star, Trash2, Cake, User, Plus, Palette, RotateCcw, Shuffle, ListCheck, Rss, CalendarPlus, TrashX, Share, CursorText } from "@/components/icons";
+import { cn } from "@/lib/cn";
+import { formatDateTime } from "@/lib/date-format";
 import type { Calendar } from "@/lib/jmap/types";
 import { CalendarColorPicker } from "@/components/settings/calendar-management-settings";
 import { useCalendarStore } from "@/stores/calendar-store";
+import type { CalendarViewMode } from "@/stores/calendar/types";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useTaskStore } from "@/stores/task-store";
 import { useAccountStore } from "@/stores/account-store";
@@ -27,35 +32,6 @@ import { readableTextOn } from "@/lib/color-transform";
 import { shareRecipientNames, useShareRecipientLabels } from "@/hooks/use-share-recipient-labels";
 import { useCvdColor } from "@/hooks/use-cvd-color";
 import { useCollectionNames } from "@/hooks/use-collection-names";
-
-/**
- * Split a per-account calendar list into "owned" (the user's own) and
- * "shared" sub-buckets, then group shared by the owning principal so each
- * delegator gets its own sub-section.
- */
-type AccountCalendarSplit = {
-  owned: Calendar[];
-  sharedGroups: { label: string; calendars: Calendar[] }[];
-};
-
-function splitAccountCalendars(list: Calendar[]): AccountCalendarSplit {
-  const owned: Calendar[] = [];
-  const sharedBuckets = new Map<string, { label: string; calendars: Calendar[] }>();
-  for (const cal of list) {
-    if (cal.isShared) {
-      const key = cal.accountId || cal.accountName || cal.id;
-      const bucket = sharedBuckets.get(key);
-      if (bucket) {
-        bucket.calendars.push(cal);
-      } else {
-        sharedBuckets.set(key, { label: cal.accountName || key, calendars: [cal] });
-      }
-    } else {
-      owned.push(cal);
-    }
-  }
-  return { owned, sharedGroups: Array.from(sharedBuckets.values()) };
-}
 
 interface CalendarSidebarPanelProps {
   calendars: Calendar[];
@@ -77,6 +53,10 @@ interface CalendarSidebarPanelProps {
    * by their `localAccountId` and the active account is shown first.
    */
   multiAccountMode?: boolean;
+  /** The view on screen; the calendar's stored view unless given (the Tasks app shows its list whatever that is). */
+  viewMode?: CalendarViewMode;
+  /** The "Tasks" entry that opens the task list (off when Tasks is an app of its own). */
+  showTasksEntry?: boolean;
 }
 
 export function CalendarSidebarPanel({
@@ -94,6 +74,8 @@ export function CalendarSidebarPanel({
   onEditSubscription,
   client,
   multiAccountMode,
+  viewMode: viewModeProp,
+  showTasksEntry = true,
 }: CalendarSidebarPanelProps) {
   const shownName = useCollectionNames();
   const t = useTranslations("calendar");
@@ -113,19 +95,27 @@ export function CalendarSidebarPanel({
   const removeICalSubscription = useCalendarStore((s) => s.removeICalSubscription);
   const setDefaultCalendar = useCalendarStore((s) => s.setDefaultCalendar);
   const updateCalendar = useCalendarStore((s) => s.updateCalendar);
-  const viewMode = useCalendarStore((s) => s.viewMode);
+  const setCalendarSubscribed = useCalendarStore((s) => s.setCalendarSubscribed);
+  const hideUnsubscribedCalendars = useSettingsStore((s) => s.hideUnsubscribedCalendars);
+  const storedViewMode = useCalendarStore((s) => s.viewMode);
+  const viewMode = viewModeProp ?? storedViewMode;
   const hiddenTaskListIds = useCalendarStore((s) => s.hiddenTaskListIds);
   const toggleTaskListVisibility = useCalendarStore((s) => s.toggleTaskListVisibility);
   const [renaming, setRenaming] = useState<Calendar | null>(null);
   const timeFormat = useSettingsStore((s) => s.timeFormat);
   const sharedCalendarColors = useSettingsStore((s) => s.sharedCalendarColors);
   const enableCalendarTasks = useSettingsStore((s) => s.enableCalendarTasks);
+  const showTasksOnCalendar = useSettingsStore((s) => s.showTasksOnCalendar);
   const tasks = useTaskStore((s) => s.tasks);
   const setViewMode = useCalendarStore((s) => s.setViewMode);
 
   const pendingTaskCount = useMemo(() => tasks.filter(t => t.progress !== 'completed' && t.progress !== 'cancelled').length, [tasks]);
   // The same rule as the task list's Overdue filter (pim-p2-12).
-  const overdueTaskCount = useMemo(() => tasks.filter(isTaskOverdue).length, [tasks]);
+  const taskTimeZone = useSettingsStore((s) => s.timeZone);
+  const overdueTaskCount = useMemo(
+    () => tasks.filter(task => isTaskOverdue(task, taskTimeZone)).length,
+    [tasks, taskTimeZone],
+  );
 
   const { contextMenu, openContextMenu, openContextMenuFrom, closeContextMenu, menuRef } = useContextMenu<Calendar>();
 
@@ -139,17 +129,11 @@ export function CalendarSidebarPanel({
 
   // Persisted across mounts so toggle state survives tab switches in the
   // Pro shell (same key family as the mail sidebar's account collapse).
-  const [collapsedAccountGroups, setCollapsedAccountGroups] = useState<Set<string>>(() => {
-    try {
-      const raw = localStorage.getItem('calendar-sidebar-collapsed-accounts');
-      return raw ? new Set(JSON.parse(raw)) : new Set();
-    } catch { return new Set(); }
-  });
+  const [collapsedAccountGroups, setCollapsedAccountGroups] = usePersistedState('calendar-sidebar-collapsed-accounts', () => new Set<string>(), stringSetFormat);
   const toggleAccountGroup = (key: string) => {
     setCollapsedAccountGroups((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key); else next.add(key);
-      try { localStorage.setItem('calendar-sidebar-collapsed-accounts', JSON.stringify(Array.from(next))); } catch { /* */ }
       return next;
     });
   };
@@ -161,6 +145,7 @@ export function CalendarSidebarPanel({
   // view but hidden from the event calendar list here.
   const eventCalendars = useMemo(() => calendars.filter(c => !c.isTasksOnly), [calendars]);
 
+  const calendarDefaults = useCollectionDefaults('calendar', eventCalendars);
   const personalCalendars = useMemo(() => eventCalendars.filter(c => !c.isShared && !c.isCompany), [eventCalendars]);
   // Company calendars the admin set: under "Organisation", read-only.
   const companyCalendars = useMemo(() => eventCalendars.filter(c => c.isCompany), [eventCalendars]);
@@ -207,7 +192,7 @@ export function CalendarSidebarPanel({
       list.push(cal);
       byAccount.set(key, list);
     }
-    const ordered: { key: string; label: string; name: string; split: AccountCalendarSplit }[] = [];
+    const ordered: { key: string; label: string; name: string; split: OwnedAndShared<Calendar> }[] = [];
     // Active account first.
     if (activeLocalAccountId && byAccount.has(activeLocalAccountId)) {
       const acct = localAccounts.find(a => a.id === activeLocalAccountId);
@@ -216,7 +201,7 @@ export function CalendarSidebarPanel({
         // By address (pim-p2-3): two accounts of one person share a name.
         label: accountAddress(acct) || activeLocalAccountId,
         name: acct?.displayName || acct?.label || '',
-        split: splitAccountCalendars(byAccount.get(activeLocalAccountId)!),
+        split: splitOwnedAndShared(byAccount.get(activeLocalAccountId)!),
       });
       byAccount.delete(activeLocalAccountId);
     }
@@ -227,7 +212,7 @@ export function CalendarSidebarPanel({
         key: acct.id,
         label: accountAddress(acct),
         name: acct.displayName || acct.label || '',
-        split: splitAccountCalendars(byAccount.get(acct.id)!),
+        split: splitOwnedAndShared(byAccount.get(acct.id)!),
       });
       byAccount.delete(acct.id);
     }
@@ -236,7 +221,7 @@ export function CalendarSidebarPanel({
       const fallbackLabel = key === '__other__'
         ? t('my_calendars')
         : list[0]?.accountName || key;
-      ordered.push({ key, label: fallbackLabel, name: '', split: splitAccountCalendars(list) });
+      ordered.push({ key, label: fallbackLabel, name: '', split: splitOwnedAndShared(list) });
     }
     return ordered;
   }, [multiAccountMode, eventCalendars, localAccounts, activeLocalAccountId, t]);
@@ -290,10 +275,20 @@ export function CalendarSidebarPanel({
   };
 
   // The tasks view lists task lists, each with its own tick (pim-1): a
-  // task-only list never shows in the grid, so the grid's selection can't
-  // say which tasks to list.
+  // task-only list is never among the grid's selected calendars, so that
+  // selection can't say which tasks to list. The calendar views list the
+  // task-only lists below the calendars with the same tick, which also
+  // steers their tasks on the grid; a calendar holding tasks keeps its
+  // calendar tick there. The agenda draws no tasks, so it lists none.
   const inTasksView = enableCalendarTasks && viewMode === 'tasks';
-  const taskLists = useMemo(() => (inTasksView ? taskListsOf(calendars, tasks) : []), [inTasksView, calendars, tasks]);
+  const tasksOnGrid = enableCalendarTasks && showTasksOnCalendar && viewMode !== 'agenda';
+  const taskLists = useMemo(
+    () => {
+      if (inTasksView) return taskListsOf(calendars, tasks);
+      return tasksOnGrid ? calendars.filter(c => c.isTasksOnly) : [];
+    },
+    [inTasksView, tasksOnGrid, calendars, tasks],
+  );
   const accountLabel = (localAccountId: string) => {
     const acct = localAccounts.find(a => a.id === localAccountId);
     return accountAddress(acct) || localAccountId;
@@ -317,6 +312,23 @@ export function CalendarSidebarPanel({
       toast.error(tMgmt('error_default'));
     }
   };
+
+  const renderTaskListsSection = () => (
+    <div data-testid="task-lists-section">
+      {renderSectionHeader('__task_lists__', tUx('task_lists'))}
+      {!collapsedAccountGroups.has('__task_lists__') && taskListGroups.map((group) => (
+        <div key={group.key} className={cn(group.label && "mt-1")}>
+          {group.label && (
+            <div className="ps-5 pe-3 py-0.5 text-[0.6875rem] font-medium text-muted-foreground flex items-center gap-1">
+              <User className="w-3 h-3" aria-hidden="true" />
+              <span className="truncate">{accountLabel(group.label)}</span>
+            </div>
+          )}
+          {group.lists.map((cal) => renderCalendarItem(cal, true))}
+        </div>
+      ))}
+    </div>
+  );
 
   if (calendars.length === 0 && !onSubscribe) return null;
 
@@ -367,7 +379,7 @@ export function CalendarSidebarPanel({
           </span>
           {isSubscriptionCalendar(cal.id) && (
             <>
-              <Globe className="w-3 h-3 text-muted-foreground flex-shrink-0" />
+              <Rss className="w-3 h-3 text-muted-foreground flex-shrink-0" />
               {refreshingSubId === getSubscriptionForCalendar(cal.id)?.id && (
                 <RefreshCw className="w-3 h-3 text-muted-foreground flex-shrink-0 animate-spin [animation-direction:reverse]" />
               )}
@@ -380,7 +392,7 @@ export function CalendarSidebarPanel({
             const label = sharedWithLabel(cal);
             return (
               <span className="flex-shrink-0 flex items-center" title={label} data-testid="calendar-shared-indicator">
-                <Users className="w-3 h-3 text-muted-foreground" aria-hidden="true" />
+                <Share className="w-3 h-3 text-muted-foreground" aria-hidden="true" />
                 <span className="sr-only">{label}</span>
               </span>
             );
@@ -444,35 +456,38 @@ export function CalendarSidebarPanel({
     const canCreate = onCreateEvent && !isBirthday && !cal.isTasksOnly && cal.myRights?.mayWriteOwn !== false;
     // The owner names a calendar: a sharee renaming it would rename it for everyone (pim-20).
     const canRename = !!client && !isBirthday && !cal.isShared;
-    const canShare = onShareCalendar && cal.myRights?.mayShare && !cal.isShared;
-    const canSetDefault = !!client && !isBirthday && !cal.isShared && !cal.isDefault;
+    // A calendar shared with the user can be shared on when they hold the share right, like mail folders (#1939).
+    const canShare = onShareCalendar && cal.myRights?.mayShare === true;
+    const canSetDefault = !!client && !isBirthday && writableCollection(cal) && !calendarDefaults.isDefault(cal);
     const canChangeColor = !!onColorChange;
     const hasColorOverride = !!cal.isShared && !!sharedCalendarColors[sharedCalendarColorKey(cal)];
     const canResetColor = !!onResetColor && hasColorOverride;
+    // Unsubscribing takes a shared calendar out of the sidebar while unsubscribed ones are hidden (#1731).
+    const canUnsubscribe = !!client && hideUnsubscribedCalendars && !!cal.isShared;
     const canClear = onClearCalendar && !isBirthday && cal.myRights?.mayDelete !== false;
     const canDelete = onDeleteCalendar && !isBirthday && !cal.isDefault && !cal.isShared;
-    const showSeparator = (canCreate || canRename || canShare || canSetDefault || canChangeColor || canResetColor) && (canClear || canDelete);
+    const showSeparator = (canCreate || canRename || canShare || canSetDefault || canChangeColor || canResetColor || canUnsubscribe) && (canClear || canDelete);
     const color = cal.color || "#3b82f6";
 
     return (
       <ContextMenu ref={menuRef} isOpen={contextMenu.isOpen} position={contextMenu.position} onClose={closeContextMenu}>
         {canCreate && (
           <ContextMenuItem
-            icon={Plus}
+            icon={CalendarPlus}
             label={tMgmt('new_event_in_calendar')}
             onClick={() => { closeContextMenu(); onCreateEvent(cal); }}
           />
         )}
         {canRename && (
           <ContextMenuItem
-            icon={Pencil}
+            icon={CursorText}
             label={tUx('rename_calendar')}
             onClick={() => { closeContextMenu(); setRenaming(cal); }}
           />
         )}
         {canShare && (
           <ContextMenuItem
-            icon={Share2}
+            icon={Share}
             label={tMgmt('share')}
             onClick={() => { closeContextMenu(); onShareCalendar(cal); }}
           />
@@ -502,10 +517,21 @@ export function CalendarSidebarPanel({
             onClick={() => { closeContextMenu(); onResetColor!(cal); }}
           />
         )}
+        {canUnsubscribe && (
+          <ContextMenuItem
+            icon={EyeOff}
+            label={tMgmt('unsubscribe')}
+            testId="calendar-unsubscribe"
+            onClick={() => {
+              closeContextMenu();
+              setCalendarSubscribed(client!, cal.id, false).catch(() => toast.error(tMgmt('error_subscription')));
+            }}
+          />
+        )}
         {showSeparator && <ContextMenuSeparator />}
         {canClear && (
           <ContextMenuItem
-            icon={Eraser}
+            icon={TrashX}
             label={tUx('clear_all_events')}
             destructive
             testId="calendar-clear-all"
@@ -569,37 +595,26 @@ export function CalendarSidebarPanel({
 
   return (
     <div className="mt-4">
-      {enableCalendarTasks && (
+      {enableCalendarTasks && showTasksEntry && (
         <button
           onClick={() => setViewMode('tasks')}
           className="flex items-center gap-2 w-full px-3 mb-2 min-h-8 pointer-coarse:min-h-11 text-sm text-foreground hover:bg-muted transition-colors"
           style={{ paddingBlock: 'var(--density-sidebar-py, 4px)' }}
         >
-          <ListTodo className="w-4 h-4 text-muted-foreground" />
+          <ListCheck className="w-4 h-4 text-muted-foreground" />
           <span>{t('tasks.label')}</span>
-          {pendingTaskCount > 0 && (
-            <span className="ms-auto text-xs text-muted-foreground">{pendingTaskCount}</span>
-          )}
+          {/* The open count sits in the count column like every other row;
+              the overdue part is a word next to the label, not a second number. */}
           {overdueTaskCount > 0 && (
-            <span className="text-xs text-destructive font-medium">{overdueTaskCount} {t('tasks.filter_overdue').toLowerCase()}</span>
+            <span className="truncate text-xs text-destructive">{overdueTaskCount} {t('tasks.filter_overdue').toLowerCase()}</span>
+          )}
+          {pendingTaskCount > 0 && (
+            <span className="ms-auto ps-2 text-xs tabular-nums text-muted-foreground">{pendingTaskCount}</span>
           )}
         </button>
       )}
       {inTasksView ? (
-        <div data-testid="task-lists-section">
-          {renderSectionHeader('__task_lists__', tUx('task_lists'))}
-          {!collapsedAccountGroups.has('__task_lists__') && taskListGroups.map((group) => (
-            <div key={group.key} className={cn(group.label && "mt-1")}>
-              {group.label && (
-                <div className="ps-5 pe-3 py-0.5 text-[0.6875rem] font-medium text-muted-foreground flex items-center gap-1">
-                  <User className="w-3 h-3" aria-hidden="true" />
-                  <span className="truncate">{accountLabel(group.label)}</span>
-                </div>
-              )}
-              {group.lists.map((cal) => renderCalendarItem(cal, true))}
-            </div>
-          ))}
-        </div>
+        renderTaskListsSection()
       ) : multiAccountMode && localAccountGroups.length > 0 ? (
         <>
           {localAccountGroups.map((group, idx) => {
@@ -610,6 +625,7 @@ export function CalendarSidebarPanel({
               <div key={group.key} className={cn(idx === 0 ? "" : "mt-3")}>
                 <button
                   onClick={() => toggleAccountGroup(group.key)}
+                  aria-expanded={expanded}
                   className="group w-full flex items-center gap-1.5 px-3 py-1 hover:bg-muted/40 transition-colors"
                 >
                   {expanded ? (
@@ -654,12 +670,11 @@ export function CalendarSidebarPanel({
                     )}
                     {sharedGroups.map((sg) => (
                       <div key={`${group.key}-shared-${sg.label}`} className="mt-2">
-                        <div className="ps-5 pe-3 py-0.5 text-[0.6875rem] font-medium text-muted-foreground flex items-center gap-1">
-                          <Share2 className="w-3 h-3" />
+                        <div className="ps-5 pe-3 py-0.5 text-[0.6875rem] font-medium text-muted-foreground truncate">
                           {sg.label}
                         </div>
                         <div>
-                          {sg.calendars.map((cal) => renderCalendarItem(cal))}
+                          {sg.items.map((cal) => renderCalendarItem(cal))}
                         </div>
                       </div>
                     ))}
@@ -689,8 +704,7 @@ export function CalendarSidebarPanel({
               {renderSectionHeader('__others__', t('other_calendars'))}
               {!collapsedAccountGroups.has('__others__') && sharedAccountGroups.map((group) => (
                 <div key={group.accountName} className="mt-2">
-                  <div className="ps-5 pe-3 py-0.5 text-[0.6875rem] font-medium text-muted-foreground flex items-center gap-1">
-                    <Share2 className="w-3 h-3" />
+                  <div className="ps-5 pe-3 py-0.5 text-[0.6875rem] font-medium text-muted-foreground truncate">
                     {group.accountName}
                   </div>
                   <div>
@@ -702,6 +716,7 @@ export function CalendarSidebarPanel({
           )}
         </>
       )}
+      {!inTasksView && taskLists.length > 0 && <div className="mt-3">{renderTaskListsSection()}</div>}
 
       {renderCalendarMenu()}
       <ConfirmDialog {...confirmDialogProps} />

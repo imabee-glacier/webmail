@@ -3,13 +3,18 @@
 // Each enabled plugin declares zero-or-more keyboard shortcuts via its
 // `shortcuts` export. On init the host registers each binding here. A single
 // window keydown listener matches keys against the active bindings and
-// dispatches via `instance.invokeHook('shortcut:<id>', [])`.
+// dispatches via `instance.invokeHook('shortcut:<id>', [context])`, the
+// context being what the shortcut is about (app-context.ts) as far as the
+// plugin may see it.
 //
 // The listener ignores events when an editable element has focus, matching
 // the convention in `use-keyboard-shortcuts.ts`.
 
-import { isEditableEventTarget } from '@/lib/keyboard';
+import { isEditableEventTarget, shortcutKey } from '@/lib/keyboard';
 import type { SandboxInstance } from './host-bridge';
+import type { InstalledPlugin } from '../plugin-types';
+import { shortcutContextFor } from './app-context';
+import { noteUserAction } from './user-actions';
 
 interface Binding {
   pluginId: string;
@@ -91,9 +96,10 @@ function eventMatches(ev: KeyboardEvent, combo: NormalisedCombo): boolean {
   if (combo.alt !== ev.altKey) return false;
   if (!combo.ctrl && combo.meta !== ev.metaKey) return false;
   if (ev.key.toLowerCase() === combo.key) return true;
-  // With Alt held, macOS types another character (Alt+A is "å"): match the
-  // physical key for letters and digits.
-  if (/^[a-z]$/.test(combo.key)) return ev.code === `Key${combo.key.toUpperCase()}`;
+  // A letter is the one the key types (Colemak, AZERTY). Where that is no
+  // ASCII character (Alt+A is "å" on macOS, a Cyrillic layout) the key's US
+  // place stands in. Digits keep their place: Shift or AZERTY types a symbol.
+  if (/^[a-z]$/.test(combo.key)) return shortcutKey(ev) === combo.key;
   if (/^[0-9]$/.test(combo.key)) return ev.code === `Digit${combo.key}`;
   return false;
 }
@@ -128,6 +134,7 @@ function ensureListener(): void {
 export function registerShortcuts(
   instance: SandboxInstance,
   shortcuts: Array<{ id: string; keys: string; label: string; category?: string }>,
+  plugin?: InstalledPlugin,
 ): () => void {
   ensureListener();
   const keys: string[] = [];
@@ -154,8 +161,9 @@ export function registerShortcuts(
       label: sc.label,
       category: sc.category,
       invoke: async () => {
+        noteUserAction(instance.pluginId);
         try {
-          await instance.invokeHook(`shortcut:${sc.id}`, []);
+          await instance.invokeHook(`shortcut:${sc.id}`, plugin ? [shortcutContextFor(plugin)] : []);
         } catch {
           /* hook tracker already logs */
         }

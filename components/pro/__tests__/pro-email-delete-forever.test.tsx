@@ -75,10 +75,6 @@ const MESSAGE = vi.hoisted(() => ({
 }));
 const store = vi.hoisted(() => ({ selectedMailbox: 'trash' }));
 vi.mock('@/stores/email-store', () => ({
-  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client }),
-  restoreBatchesFor: (emails: Array<{ id: string }>, client: unknown) => [{ client, points: emails.map((e) => ({ id: e.id })) }],
-  // The real rule's Trash part: deleting there destroys the mail.
-  bulkDeleteIsPermanent: (mailbox?: { role?: string }) => mailbox?.role === 'trash',
   useEmailStore: selectorStore({
     fetchEmailContent: async () => MESSAGE,
     deleteEmail: async (...args: unknown[]) => {
@@ -136,7 +132,7 @@ describe('Delete forever in a message window from Trash', () => {
     await waitFor(() => expect(calls.order).toEqual(['deleted', 'offer:delete', 'closed']));
     expect(asked.questions).toHaveLength(1);
     expect(asked.questions[0]).toMatchObject({
-      title: 'mail_p3_actions.delete_forever_title',
+      title: 'remove_questions.delete_forever_title',
       confirmText: 'reader_actions.delete_forever',
       variant: 'destructive',
     });
@@ -172,6 +168,19 @@ describe('Delete forever in a message window from Trash', () => {
     await waitFor(() => expect(toasts.errors).toEqual(['notifications.error_deleting']));
     expect(calls.offer).toHaveLength(0);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // In Trash and in the Inbox too: the store takes it out of Trash and it
+  // stays in the Inbox, so the window asks no "forever" question, keeps Undo,
+  // and tells offerMoveUndo it left Trash rather than moving to Trash (#2174).
+  it('in Trash and another folder, asks no permanent question, keeps Undo, and reports leaving Trash (#2174)', async () => {
+    MESSAGE.mailboxIds = { trash: true, inbox: true };
+    await open();
+    await deleteNow();
+    await waitFor(() => expect(calls.order).toEqual(['deleted', 'offer:delete', 'closed']));
+    expect(asked.questions).toHaveLength(0);
+    expect((calls.offer[0][2] as unknown[]).length).toBe(1);
+    expect(calls.offer[0][5]).toEqual({ leftFolder: 'sidebar.mailboxes.trash' });
   });
 
   it('outside Trash Delete still moves to Trash without the permanent question', async () => {

@@ -17,14 +17,15 @@ vi.mock('@/lib/logger', () => ({
   logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
+const config = vi.hoisted(() => ({}) as Record<string, unknown>);
 vi.mock('@/lib/admin/config-manager', () => ({
-  configManager: { ensureLoaded: vi.fn().mockResolvedValue(undefined) },
+  configManager: { ensureLoaded: vi.fn().mockResolvedValue(undefined), get: (key: string, fallback: unknown) => config[key] ?? fallback },
 }));
 
-const getMetadata = vi.fn();
+const discoverSignIn = vi.fn();
 const getRequiredConfig = vi.fn();
 vi.mock('@/lib/oauth/token-exchange', () => ({
-  getMetadata: (...args: unknown[]) => getMetadata(...args),
+  discoverSignIn: (...args: unknown[]) => discoverSignIn(...args),
   getRequiredConfig: (...args: unknown[]) => getRequiredConfig(...args),
 }));
 
@@ -36,6 +37,7 @@ const VALID_METADATA: OAuthMetadata = {
 
 function mockRequest(serverId?: string): unknown {
   return {
+    headers: { get: (name: string) => (name === 'host' ? 'mail.org2.example' : null) },
     nextUrl: {
       searchParams: { get: (k: string) => (k === 'server_id' ? serverId ?? null : null) },
     },
@@ -59,14 +61,34 @@ describe('oauth metadata route', () => {
   });
 
   it('returns discovered metadata for the resolved server', async () => {
-    getMetadata.mockResolvedValue(VALID_METADATA);
+    discoverSignIn.mockResolvedValue({ metadata: VALID_METADATA });
 
     const { status, body, headers } = await callRoute('server-1');
 
     expect(status).toBe(200);
     expect(body).toEqual(VALID_METADATA);
     expect(headers['Cache-Control']).toContain('max-age=600');
-    expect(getMetadata).toHaveBeenCalledWith('server-1');
+    // Discovery as for a sign-in, with its issuer rule.
+    expect(discoverSignIn).toHaveBeenCalledWith('server-1');
+  });
+
+  it('answers for the server the host is bound to when none is named (#2273)', async () => {
+    config.jmapServers = [{ id: 'org2', label: 'Org 2', url: 'https://jmap.org2.example' }];
+    config.domainBranding = [{ host: 'mail.org2.example', loginServerId: 'org2' }];
+    discoverSignIn.mockResolvedValue({ metadata: VALID_METADATA });
+    await callRoute();
+    delete config.jmapServers;
+    delete config.domainBranding;
+    expect(discoverSignIn).toHaveBeenCalledWith('org2');
+  });
+
+  it('says when the provider names another issuer than a sign-in may take', async () => {
+    discoverSignIn.mockResolvedValue({ metadata: null, refusal: 'issuer_mismatch' });
+
+    const { status, body } = await callRoute('server-1');
+
+    expect(status).toBe(502);
+    expect(body).toEqual({ error: 'issuer_mismatch' });
   });
 
   it('returns 404 when OAuth is not configured', async () => {
@@ -78,11 +100,11 @@ describe('oauth metadata route', () => {
 
     expect(status).toBe(404);
     expect(body).toEqual({ error: 'OAuth not configured' });
-    expect(getMetadata).not.toHaveBeenCalled();
+    expect(discoverSignIn).not.toHaveBeenCalled();
   });
 
   it('returns 502 when discovery yields no usable endpoints', async () => {
-    getMetadata.mockResolvedValue(null);
+    discoverSignIn.mockResolvedValue({ metadata: null, refusal: 'unavailable' });
 
     const { status, body } = await callRoute();
 
@@ -91,7 +113,7 @@ describe('oauth metadata route', () => {
   });
 
   it('returns 502 when discovery throws', async () => {
-    getMetadata.mockRejectedValue(new Error('network down'));
+    discoverSignIn.mockRejectedValue(new Error('network down'));
 
     const { status, body } = await callRoute();
 

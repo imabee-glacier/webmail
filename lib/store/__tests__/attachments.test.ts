@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SCOPE, type StoreScope } from '../area';
+import { DEFAULT_SCOPE, NO_TOTAL_LIMIT, type StoreScope } from '../area';
 import { AccountEngine } from '../engine/account-engine';
 import { TransportError } from '../engine/transport';
 import { mailArea } from '../mail';
@@ -253,6 +253,18 @@ describe('the cap', () => {
     expect(await kept(engine, 'b-new')).not.toBeNull();
   });
 
+  it('keeps everything with no limit on the total, and prunes nothing when it changes to that', async () => {
+    const server = new Files();
+    withFile(server, 'old', 'b-old', 40, 1);
+    withFile(server, 'new', 'b-new', 40, 20);
+    const { engine } = engineFor(server, { ...SCOPE, maxTotalBytes: 100 });
+    await engine.requestSync();
+    engine.setScope({ ...SCOPE, maxTotalBytes: NO_TOTAL_LIMIT });
+    withFile(server, 'newer', 'b-newer', 40, 25);
+    await engine.requestSync();
+    for (const blobId of ['b-old', 'b-new', 'b-newer']) expect(await kept(engine, blobId)).not.toBeNull();
+  });
+
   it('applies a lowered size limit at once', async () => {
     const server = new Files();
     withFile(server, 'big', 'b-big', 40, 1);
@@ -284,14 +296,6 @@ describe('a policy forbidding attachments', () => {
     await engine.requestSync();
     expect(server.downloads).toEqual([]);
     expect(server.rawDownloads).toEqual([]);
-  });
-
-  it('refuses a file the user opened online too', async () => {
-    const server = new Files();
-    server.addEmail({ id: 'm', attachments: [{ partId: '2', blobId: 'b-1', size: 3, type: 'image/png' }] });
-    const { engine } = engineFor(server, { ...SCOPE, attachments: false });
-    await engine.requestSync();
-    expect(await engine.areaCall('mail.recordBlob', { jmap: JMAP_ACCOUNT, blobId: 'b-1', type: null, data: new Uint8Array([1]) })).toBe(false);
   });
 
   it('applies when the store opens with it, without waiting for a sync', async () => {

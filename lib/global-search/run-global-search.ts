@@ -7,6 +7,7 @@ import {
   type SearchOutcome,
   type SearchProvider,
 } from '@/lib/global-search/types';
+import { errorMessage } from '@/lib/error-message';
 
 export interface RunGlobalSearchOptions {
   parsed: ParsedQuery;
@@ -36,7 +37,7 @@ export function hasRemoteQuery(parsed: ParsedQuery, kind: SearchKind): boolean {
   if (kind !== 'mail') return false;
   const { mail } = parsed;
   return Boolean(mail.from || mail.to || mail.subject || mail.body
-    || mail.hasAttachment !== null || mail.isUnread !== null || mail.isStarred !== null
+    || mail.hasAttachment !== null || mail.isUnread !== null || mail.isStarred !== null || mail.untagged
     || mail.dateAfter || mail.dateBefore || parsed.mailboxRole);
 }
 
@@ -119,7 +120,7 @@ export async function runGlobalSearch(options: RunGlobalSearchOptions): Promise<
       outcome.status[kind].errors.push({
         localAccountId: account.localAccountId,
         accountLabel: account.label,
-        message: timedOut ? 'timeout' : error instanceof Error ? error.message : String(error),
+        message: timedOut ? 'timeout' : errorMessage(error),
       });
     } finally {
       clearTimeout(timer);

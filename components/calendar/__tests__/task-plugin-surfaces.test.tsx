@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, act, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, act, cleanup, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { TaskModal } from '../task-modal';
 import { TaskToolbar } from '../task-toolbar';
@@ -70,24 +70,35 @@ describe('task-list-actions', () => {
   const toolbar = {
     filter: 'all' as const,
     onFilterChange: vi.fn(),
-    onCreateTask: vi.fn(),
   };
 
-  it('puts plugin buttons after the create button and sends the listed task ids', async () => {
+  // The sidebar's "+", the bar's create button or the phone's floating "+"
+  // makes a task; a third one here sat right above "Add a task…".
+  it('has no create button of its own', () => {
+    render(<TaskToolbar {...toolbar} taskIds={[]} />);
+    expect(screen.queryByText('tasks.create')).toBeNull();
+  });
+
+  it('puts plugin buttons after the filters and sends the listed task ids', async () => {
     act(() => setPluginActions('pm', 'Planner', 'task-list-actions', [{ id: 'plan', label: 'Plan my day' }]));
     render(<TaskToolbar {...toolbar} taskIds={['t2', 't1']} />);
 
     const button = screen.getByRole('button', { name: 'Plan my day' });
-    expect(screen.getByText('tasks.create').compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText('tasks.filter_overdue').compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     await act(async () => { fireEvent.click(button); });
     expect(dispatch).toHaveBeenCalledWith('pm', 'task-list-actions', 'plan', { taskIds: ['t2', 't1'] });
   });
 
-  it('draws icon-only buttons when compact', () => {
-    act(() => setPluginActions('pm', 'Planner', 'task-list-actions', [{ id: 'plan', label: 'Plan my day' }]));
+  it('draws icon-only buttons when compact, and the words of one without an icon', async () => {
+    act(() => setPluginActions('pm', 'Planner', 'task-list-actions', [{ id: 'plan', label: 'Plan my day', icon: 'calendar' }, { id: 'sort', label: 'Sort' }]));
     render(<TaskToolbar {...toolbar} taskIds={[]} compact />);
-    expect(screen.getByRole('button', { name: 'Plan my day' })).not.toHaveTextContent('Plan my day');
+    // Named icons load lazily (components/icons/use-named-icon); until the
+    // glyph is there the button shows its words.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Plan my day' })).not.toHaveTextContent('Plan my day'));
+    expect(screen.getByRole('button', { name: 'Plan my day' }).querySelector('svg')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Sort' })).toHaveTextContent('Sort');
+    expect(document.querySelector('.tabler-icon-puzzle')).toBeNull();
   });
 
   it('renders nothing without a plugin', () => {

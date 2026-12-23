@@ -1,7 +1,9 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { ContactCard } from '@/lib/jmap/types';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import type { BulwarkDesktopBridge } from '@/lib/desktop/types';
+import type { DirectoryStatus } from '@/stores/contact-store';
 
 // The whole Contacts app in local mode (no JMAP client): the stores hold the
 // contacts, and the shell around it is stubbed out.
@@ -20,7 +22,7 @@ vi.mock('@/components/layout/mv-top-bar', () => ({ MvTopBar: () => null }));
 vi.mock('@/components/plugins/app-top-banner-slot', () => ({ AppTopBannerSlot: () => null }));
 vi.mock('@/hooks/use-sidebar-apps', () => ({
   useSidebarApps: () => ({
-    showAppsModal: false, inlineApp: null, loadedApps: [], handleManageApps: vi.fn(),
+    showAppsModal: false, inlineApp: null, handleManageApps: vi.fn(),
     handleInlineApp: vi.fn(), closeInlineApp: vi.fn(), closeAppsModal: vi.fn(),
   }),
 }));
@@ -42,7 +44,11 @@ function getRegisteredGroups(): CommandGroup[] {
 import { useAuthStore } from '@/stores/auth-store';
 import { useContactStore } from '@/stores/contact-store';
 import { useToastStore } from '@/stores/toast-store';
+import { useNotificationCenterStore } from '@/stores/notification-center-store';
 import { interceptLeave } from '@/lib/leave-guard';
+import { useSettingsStore } from '@/stores/settings-store';
+import { requestAppCommand } from '@/lib/app-commands';
+import { resetDesktopCommands, runDesktopCommand } from '@/lib/desktop/commands';
 
 export const alice: ContactCard = {
   id: 'c-alice',
@@ -86,6 +92,8 @@ function drawer() {
 describe('ContactsApp', () => {
   beforeEach(() => localStorage.clear());
   afterEach(() => {
+    // Unmount first: signed out, the page would draw its whole loading skeleton.
+    cleanup();
     act(() => {
       useAuthStore.setState({ isAuthenticated: false, client: null });
       useContactStore.setState({ contacts: [], selectedContactId: null, selectedContactIds: new Set() });
@@ -95,22 +103,10 @@ describe('ContactsApp', () => {
   it("takes the closed drawer out of reach, so it can't cover the nav rail or catch Tab", () => {
     renderContacts();
     expect(drawer()).toHaveAttribute('inert');
-    expect(drawer().className).toContain('invisible');
 
     fireEvent.click(screen.getAllByRole('button', { name: 'open_categories' })[0]);
     expect(drawer()).not.toHaveAttribute('inert');
     expect(within(drawer()).getByText('tabs.all')).toBeInTheDocument();
-  });
-
-  // The same drawer as Mail's folders (usability test 2026-11-04): it opened
-  // beside the app rail, ignored Escape and left the focus on the page.
-  it("opens the drawer from the window's edge, over the app rail and under the top bar", () => {
-    renderContacts();
-    const classes = drawer().className.split(/\s+/);
-    expect(classes).toEqual(expect.arrayContaining(['fixed', 'start-0', 'top-[var(--drawer-top)]', 'bottom-0']));
-    expect(classes).not.toContain('absolute');
-    // Where the window's controls are over the page, app/globals.css places it by this.
-    expect(drawer()).toHaveAttribute('data-window-drawer');
   });
 
   it('takes the focus into the drawer, keeps Tab there and gives it back to the menu button on Escape', () => {
@@ -137,7 +133,6 @@ describe('ContactsApp', () => {
     menu.focus();
     fireEvent.click(menu);
     const scrim = screen.getByTestId('drawer-scrim');
-    expect(scrim.className.split(/\s+/)).toEqual(expect.arrayContaining(['fixed', 'inset-0']));
     // A press on the scrim drops the focus to the page.
     (document.activeElement as HTMLElement).blur();
     fireEvent.click(scrim);
@@ -161,18 +156,18 @@ describe('ContactsApp', () => {
     renderContacts();
     fireEvent.click(screen.getByText('Alice Smith'));
     fireEvent.click(screen.getByRole('button', { name: /detail.edit|edit/ }));
-    fireEvent.change(screen.getByPlaceholderText('middle_name'), { target: { value: 'Marie' } });
+    fireEvent.change(screen.getByPlaceholderText('surname'), { target: { value: 'Marie' } });
 
     fireEvent.click(screen.getByText('Bob Jones'));
     const dialog = await screen.findByRole('alertdialog');
     expect(within(dialog).getByText('form.discard_title')).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole('button', { name: 'form.keep_editing' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(screen.getByPlaceholderText('middle_name')).toHaveValue('Marie');
+    expect(screen.getByPlaceholderText('surname')).toHaveValue('Marie');
 
     fireEvent.click(screen.getByText('Bob Jones'));
     fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'form.discard' }));
-    await waitFor(() => expect(screen.queryByPlaceholderText('middle_name')).toBeNull());
+    await waitFor(() => expect(screen.queryByPlaceholderText('surname')).toBeNull());
     expect(useContactStore.getState().selectedContactId).toBe('c-bob');
   });
 
@@ -195,7 +190,7 @@ describe('ContactsApp', () => {
     renderContacts();
     fireEvent.click(screen.getByText('Alice Smith'));
     fireEvent.click(screen.getByRole('button', { name: /detail.edit|edit/ }));
-    fireEvent.change(screen.getByPlaceholderText('middle_name'), { target: { value: 'Marie' } });
+    fireEvent.change(screen.getByPlaceholderText('surname'), { target: { value: 'Marie' } });
 
     // A rail link wired as the real one is: interceptLeave first.
     const navigated = vi.fn();
@@ -228,6 +223,23 @@ describe('ContactsApp', () => {
     fireEvent.contextMenu(screen.getByText('Alice Smith'));
     fireEvent.click(screen.getByText('contacts_add_to_group'));
     expect(screen.getByText('groups.members_label (1)')).toBeInTheDocument();
+  });
+
+  it('says a group was created, not a contact', async () => {
+    renderContacts();
+    const createGroup = vi.fn(async () => {});
+    const realCreate = useContactStore.getState().createGroup;
+    act(() => { useContactStore.setState({ createGroup } as never); });
+    try {
+      fireEvent.contextMenu(screen.getByText('Alice Smith'));
+      fireEvent.click(screen.getByText('contacts_add_to_group'));
+      fireEvent.change(screen.getByLabelText('groups.name_label'), { target: { value: 'Team' } });
+      fireEvent.click(screen.getByRole('button', { name: 'form.save' }));
+      await waitFor(() => expect(createGroup).toHaveBeenCalled());
+      await waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe('groups.created'));
+    } finally {
+      act(() => { useContactStore.setState({ createGroup: realCreate }); });
+    }
   });
 
   it('offers a new group, with the selection in it, next to the existing groups', () => {
@@ -280,13 +292,39 @@ describe('ContactsApp', () => {
     await waitFor(() => expect(useContactStore.getState().contacts.find((c) => c.id === 'c-alice')?.keywords?.Friends).toBe(true));
   });
 
+  it('says a category rename failed when some contacts kept the old name', async () => {
+    const tagged = { ...alice, keywords: { Friends: true } };
+    renderContacts([tagged, { ...bob, keywords: { Friends: true } }]);
+    const realRename = useContactStore.getState().renameKeyword;
+    const renameKeyword = vi.fn(async () => ({ renamed: ['c-alice'], notRenamed: ['c-bob'] }));
+    act(() => { useContactStore.setState({ renameKeyword }); });
+    onTestFinished(() => {
+      act(() => {
+        useContactStore.setState({ renameKeyword: realRename });
+        useToastStore.setState({ toasts: [] });
+        // The error toast is kept in the notification center: the next phone header would count it.
+        useNotificationCenterStore.getState().clear();
+      });
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: 'open_categories' })[0]);
+    fireEvent.click(within(drawer()).getByRole('button', { name: 'row_actions' }));
+    fireEvent.click(screen.getByText('rename_category'));
+    const field = screen.getByDisplayValue('Friends');
+    fireEvent.change(field, { target: { value: 'Pals' } });
+    fireEvent.submit(field.closest('form')!);
+
+    await waitFor(() => expect(renameKeyword).toHaveBeenCalledWith(null, 'Friends', 'Pals'));
+    await waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe('category_rename_failed'));
+    expect(useToastStore.getState().toasts.some((toast) => toast.title === 'category_renamed')).toBe(false);
+  });
+
   it('has a create button on the phone, as Mail and Files do', () => {
     const matchMedia = window.matchMedia;
     window.matchMedia = ((query: string) => ({ ...matchMedia(query), matches: query.includes('width <') })) as typeof window.matchMedia;
     try {
       renderContacts();
       fireEvent.click(screen.getByRole('button', { name: 'create_new' }));
-      expect(screen.getByPlaceholderText('middle_name')).toBeInTheDocument();
+      expect(screen.getByPlaceholderText('surname')).toBeInTheDocument();
     } finally {
       window.matchMedia = matchMedia;
     }
@@ -302,13 +340,47 @@ describe('ContactsApp', () => {
     await waitFor(() => expect(screen.getByRole('heading', { name: 'Zed' })).toBeInTheDocument());
   });
 
+  it('copies a contact into the new-contact form and saves the copy in the same groups (#2066)', async () => {
+    const office: ContactCard = { ...alice, uid: 'urn:uuid:alice', organizations: { o0: { name: 'Example Ltd' } } };
+    const team: ContactCard = { id: 'g-team', kind: 'group', addressBookIds: {}, name: { full: 'Team' }, members: { 'urn:uuid:alice': true } };
+    renderContacts([office, bob, team]);
+    fireEvent.contextMenu(screen.getByText('Alice Smith'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'context_menu.copy_to_new' }));
+    // Nothing is saved until the form is.
+    expect(screen.getByRole('heading', { name: 'create_title' })).toBeInTheDocument();
+    expect(useContactStore.getState().contacts).toHaveLength(3);
+
+    fireEvent.change(screen.getByPlaceholderText('given_name'), { target: { value: 'Carol' } });
+    fireEvent.click(screen.getByRole('button', { name: 'save' }));
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Carol Smith' })).toBeInTheDocument());
+
+    const contacts = useContactStore.getState().contacts;
+    const copy = contacts.at(-1)!;
+    expect(copy.id).not.toBe('c-alice');
+    expect(Object.values(copy.organizations ?? {}).map((o) => o.name)).toEqual(['Example Ltd']);
+    expect(Object.values(copy.emails ?? {}).map((e) => e.address)).toEqual(['alice@example.com']);
+    expect(contacts.find((c) => c.id === 'g-team')?.members).toEqual({ 'urn:uuid:alice': true, [copy.id]: true });
+    expect(contacts.find((c) => c.id === 'c-alice')).toEqual(office);
+  });
+
+  it('opens an empty form for New contact after a copy was left', () => {
+    renderContacts();
+    fireEvent.contextMenu(screen.getByText('Alice Smith'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'context_menu.copy_to_new' }));
+    expect(screen.getByPlaceholderText('given_name')).toHaveValue('Alice');
+    fireEvent.click(screen.getByText('Bob Jones'));
+    const contacts = getRegisteredGroups().find((g) => g.label === 'contacts');
+    act(() => { contacts!.commands.find((c) => c.id === 'new-contact')!.run(); });
+    expect(screen.getByPlaceholderText('given_name')).toHaveValue('');
+  });
+
   it('adds New contact, Import and New group to the command palette while open', () => {
     renderContacts();
     const groups = getRegisteredGroups();
     const contacts = groups.find((g) => g.label === 'contacts');
     expect(contacts?.commands.map((c) => c.label)).toEqual(expect.arrayContaining(['create_new', 'import.title', 'groups.create']));
     act(() => { contacts!.commands.find((c) => c.id === 'new-contact')!.run(); });
-    expect(screen.getByPlaceholderText('middle_name')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('surname')).toBeInTheDocument();
   });
 
   it('puts New group and Import in the phone header menu', () => {
@@ -425,6 +497,45 @@ describe('ContactsApp', () => {
     });
   });
 
+  it('leaves cards only in the Trusted Senders book out of All, Uncategorized and Possible duplicates (#2108)', () => {
+    const books = [
+      { id: 'ab-main', name: 'Contacts', isDefault: true },
+      { id: 'ab-trusted', name: 'Trusted Senders' },
+    ];
+    const inMain = { ...alice, addressBookIds: { 'ab-main': true } };
+    const trustedAlice: ContactCard = {
+      id: 'c-trusted-alice', addressBookIds: { 'ab-trusted': true },
+      name: { full: 'Alice Smith' }, emails: { e0: { address: 'alice@example.com' } },
+    };
+    const trustedOnly: ContactCard = {
+      id: 'c-trusted-news', addressBookIds: { 'ab-trusted': true },
+      name: { full: 'Newsletter Sender' }, emails: { e0: { address: 'news@example.org' } },
+    };
+    // A card in the Trusted Senders book and another one is still a contact.
+    const inBoth: ContactCard = { ...bob, addressBookIds: { 'ab-main': true, 'ab-trusted': true }, keywords: { vip: true } };
+    renderContacts([inMain, trustedAlice, trustedOnly, inBoth]);
+    act(() => { useContactStore.setState({ addressBooks: books as never }); });
+
+    expect(screen.queryByText('Newsletter Sender')).toBeNull();
+    expect(screen.getAllByText('Alice Smith')).toHaveLength(1);
+    expect(screen.getByText('Bob Jones')).toBeInTheDocument();
+    expect(screen.queryByText('possible_duplicates')).toBeNull();
+
+    fireEvent.click(screen.getAllByText('no_category')[0]);
+    expect(screen.queryByText('Newsletter Sender')).toBeNull();
+    expect(screen.getAllByText('Alice Smith')).toHaveLength(1);
+    expect(screen.queryByText('Bob Jones')).toBeNull();
+  });
+
+  it("opens a group from the Groups on a contact's page (#1881)", () => {
+    const team: ContactCard = { id: 'g-team', addressBookIds: {}, kind: 'group', name: { full: 'Team' }, members: { 'c-alice': true, 'c-bob': true } };
+    renderContacts([alice, bob, team]);
+    fireEvent.click(screen.getByText('Alice Smith'));
+    const groups = screen.getByText('detail.groups').closest('section') as HTMLElement;
+    fireEvent.click(within(groups).getByRole('button', { name: 'Team' }));
+    expect(screen.getByText('groups.members_label')).toBeInTheDocument();
+  });
+
   it("marks no member in the list on a group's page, even with a contact open before", () => {
     const team: ContactCard = { id: 'g-team', addressBookIds: {}, kind: 'group', name: { full: 'Team' }, members: { 'c-alice': true, 'c-bob': true } };
     renderContacts([alice, bob, team]);
@@ -435,5 +546,182 @@ describe('ContactsApp', () => {
     expect(screen.getByText('groups.members_label')).toBeInTheDocument();
     expect(document.querySelector('[data-contact-id="c-alice"]')).toHaveAttribute('aria-selected', 'false');
     expect(document.querySelectorAll('[data-contact-id][aria-selected="true"]')).toHaveLength(0);
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  act(() => {
+    useAuthStore.setState({ isAuthenticated: false, client: null });
+    useContactStore.setState({ contacts: [], selectedContactId: null, selectedContactIds: new Set() });
+  });
+});
+
+// Which pane a link opens, and how the panes follow each other.
+describe('the Contacts page', () => {
+  const group = {
+    id: 'g-team', addressBookIds: {}, kind: 'group', name: { full: 'Team' },
+    members: { 'urn:uuid:alice': true },
+  };
+
+  function open(linkSegments?: string[]) {
+    act(() => {
+      useAuthStore.setState({ isAuthenticated: true, client: FAKE_CLIENT, isLoading: false });
+      useContactStore.setState({
+        contacts: [{ ...alice, uid: 'urn:uuid:alice' }, bob, group as never],
+        addressBooks: [], selectedContactId: null, selectedContactIds: new Set(),
+        searchQuery: '', supportsSync: false, contactsLoaded: true,
+      });
+    });
+    return render(<ContactsApp linkSegments={linkSegments} />);
+  }
+
+  const givenName = () => screen.queryByDisplayValue('Alice');
+
+  it('opens the contact a link names', () => {
+    open(['c-alice']);
+    expect(useContactStore.getState().selectedContactId).toBe('c-alice');
+    expect(screen.getAllByText('Alice Smith').length).toBeGreaterThan(0);
+    expect(givenName()).toBeNull();
+  });
+
+  it('opens the contact form for an edit link', () => {
+    open(['c-alice', 'edit']);
+    expect(givenName()).not.toBeNull();
+  });
+
+  it('opens an empty contact form for a new-contact link', () => {
+    open(['new']);
+    expect(useContactStore.getState().selectedContactId).toBeNull();
+    expect(screen.getAllByRole('textbox').length).toBeGreaterThan(0);
+    expect(givenName()).toBeNull();
+  });
+
+  it('shows the list with no pane open without a link', () => {
+    open();
+    expect(screen.getAllByText('Alice Smith').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Bob Jones').length).toBeGreaterThan(0);
+    expect(givenName()).toBeNull();
+  });
+
+  it('opens a contact picked in the list, then its form from Edit', () => {
+    open();
+    fireEvent.click(screen.getAllByText('Bob Jones')[0]);
+    expect(useContactStore.getState().selectedContactId).toBe('c-bob');
+    fireEvent.click(screen.getAllByRole('button', { name: /form\.edit_title|^edit$/ })[0]);
+    expect(screen.queryByDisplayValue('Bob')).not.toBeNull();
+  });
+});
+
+// pim-15: the desktop app's Edit > Search contacts and File > Import > Contacts….
+describe('Contacts in the desktop menus', () => {
+  function fakeBridge() {
+    const setState = vi.fn();
+    window.bulwarkDesktop = { version: 1, platform: 'win32', menu: { setState, onCommand: () => () => {} } } as unknown as BulwarkDesktopBridge;
+    return { setState };
+  }
+
+  afterEach(() => {
+    window.bulwarkDesktop = undefined;
+    resetDesktopCommands();
+  });
+
+  it('Edit > Search contacts is on offer and puts the cursor in the contacts search', async () => {
+    const shell = fakeBridge();
+    renderContacts([alice]);
+    await waitFor(() => expect(shell.setState).toHaveBeenCalled());
+    expect(shell.setState.mock.lastCall![0]).toMatchObject({ 'edit.search': true });
+    let ran = false;
+    act(() => { ran = runDesktopCommand('edit.search'); });
+    expect(ran).toBe(true);
+    expect(document.activeElement).toBe(screen.getAllByRole('searchbox', { name: 'search_placeholder' })[0]);
+  });
+
+  it('File > Import > Contacts… opens the contacts import', () => {
+    renderContacts([alice]);
+    expect(screen.queryByRole('dialog', { name: 'import.title' })).toBeNull();
+    let taken = false;
+    act(() => { taken = requestAppCommand('import-contacts'); });
+    expect(taken).toBe(true);
+    expect(screen.getByRole('dialog', { name: 'import.title' })).toBeInTheDocument();
+  });
+});
+
+// The Directory entry in the Contacts sidebar (#1457): it follows the user's
+// setting, and goes away when the server refuses to list its directory.
+describe('Directory entry in Contacts', () => {
+  const CLIENT = { supportsPrincipals: () => true } as unknown as IJMAPClient;
+
+  function renderDirectory(directoryStatus: DirectoryStatus) {
+    act(() => {
+      useAuthStore.setState({ isAuthenticated: true, client: CLIENT, isLoading: false });
+      useContactStore.setState({
+        contacts: [],
+        addressBooks: [],
+        selectedContactId: null,
+        selectedContactIds: new Set(),
+        searchQuery: '',
+        supportsSync: false,
+        contactsLoaded: true,
+        directoryPrincipals: [],
+        directoryLoaded: true,
+        directoryStatus,
+      });
+    });
+    return render(<ContactsApp />);
+  }
+
+  const entry = () => screen.queryByTestId('contacts-directory-entry');
+
+  afterEach(() => {
+    useSettingsStore.setState({ showContactsDirectory: true });
+  });
+
+  it('shows when the server lists its directory', () => {
+    renderDirectory('ready');
+    expect(entry()).not.toBeNull();
+  });
+
+  it('is hidden when the server refuses to list the directory', () => {
+    renderDirectory('forbidden');
+    expect(entry()).toBeNull();
+  });
+
+  it('is hidden when the user turned it off', () => {
+    useSettingsStore.setState({ showContactsDirectory: false });
+    renderDirectory('ready');
+    expect(entry()).toBeNull();
+  });
+
+  it('leaves the directory view when the entry goes away', () => {
+    renderDirectory('ready');
+    fireEvent.click(entry()!);
+    expect(screen.getByRole('checkbox', { name: 'select_page' })).toBeInTheDocument();
+    act(() => { useContactStore.setState({ directoryStatus: 'forbidden' }); });
+    expect(entry()).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: 'select_page' })).toBeNull();
+  });
+
+  it('shows ticked entries in the side pane with Send email, and Escape clears them', () => {
+    renderDirectory('ready');
+    act(() => {
+      useContactStore.setState({
+        directoryPrincipals: [
+          { id: 'p1', name: 'Ada Admin', email: 'ada@example.com', type: 'individual' },
+          { id: 'p2', name: 'Ben Board', email: 'ben@example.com', type: 'individual' },
+        ],
+      });
+    });
+    fireEvent.click(entry()!);
+    const boxes = screen.getAllByRole('checkbox', { name: 'select_entry' });
+    fireEvent.click(boxes[0]);
+    fireEvent.click(boxes[1]);
+    const pane = screen.getByTestId('contact-selection-pane');
+    expect(pane.textContent).toContain('Ada Admin, Ben Board');
+    expect(screen.getByTestId('directory-selection-send')).toBeInTheDocument();
+    // Read-only entries: nothing in the pane changes them.
+    expect(pane.querySelectorAll('[data-selection-row]')).toHaveLength(0);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(screen.queryByTestId('contact-selection-pane')).toBeNull();
   });
 });

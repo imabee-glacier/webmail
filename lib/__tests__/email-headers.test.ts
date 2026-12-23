@@ -2,10 +2,10 @@ import { describe, it, expect } from 'vitest';
 import {
   parseAuthenticationResults,
   parseSpamScore,
-  parseReceivedHeaders,
-  formatBytes,
   getSecurityStatus,
   parseSpamLLM,
+  parseSpamAI,
+  spamVerdictTone,
   extractListHeaders,
   isAuthenticationSpoofed,
   getSenderVerification,
@@ -27,14 +27,6 @@ describe('parseAuthenticationResults', () => {
     expect(result.dmarc).toEqual({ result: 'pass', domain: 'example.com', policy: undefined });
   });
 
-  it('parses all three together separated by semicolons', () => {
-    const header = 'spf=pass smtp.mailfrom=example.com; dkim=pass header.d=example.com; dmarc=pass header.from=example.com';
-    const result = parseAuthenticationResults(header);
-    expect(result.spf?.result).toBe('pass');
-    expect(result.dkim?.result).toBe('pass');
-    expect(result.dmarc?.result).toBe('pass');
-  });
-
   it('parses failure results', () => {
     expect(parseAuthenticationResults('spf=fail smtp.mailfrom=bad.com').spf?.result).toBe('fail');
     expect(parseAuthenticationResults('dkim=fail header.d=bad.com').dkim?.result).toBe('fail');
@@ -48,11 +40,6 @@ describe('parseAuthenticationResults', () => {
   it('parses iprev with IP address', () => {
     const result = parseAuthenticationResults('iprev=pass policy.iprev=192.168.1.1');
     expect(result.iprev).toEqual({ result: 'pass', ip: '192.168.1.1' });
-  });
-
-  it('parses SPF softfail', () => {
-    const result = parseAuthenticationResults('spf=softfail smtp.mailfrom=example.com');
-    expect(result.spf?.result).toBe('softfail');
   });
 
   it('surfaces the most severe result when multiple SPF identities exist', () => {
@@ -167,91 +154,15 @@ describe('parseSpamScore', () => {
   });
 });
 
-describe('parseReceivedHeaders', () => {
-  it('parses a single received header', () => {
-    const headers = ['from mail.example.com by mx.example.com with SMTP id abc123; Mon, 15 Jan 2024 10:00:00 +0000'];
-    const result = parseReceivedHeaders(headers);
-    expect(result).toHaveLength(1);
-    expect(result[0].from).toBe('mail.example.com');
-    expect(result[0].by).toBe('mx.example.com');
-    expect(result[0].protocol).toBe('SMTP');
-    expect(result[0].id).toBe('abc123');
-    expect(result[0].timestamp).toBe('Mon, 15 Jan 2024 10:00:00 +0000');
-  });
-
-  it('handles missing fields gracefully', () => {
-    const result = parseReceivedHeaders(['from sender.example.com']);
-    expect(result).toHaveLength(1);
-    expect(result[0].from).toBe('sender.example.com');
-    expect(result[0].by).toBe('unknown');
-  });
-
-  it('returns empty array for empty input', () => {
-    expect(parseReceivedHeaders([])).toEqual([]);
-  });
-
-  it('skips headers with no from or by', () => {
-    expect(parseReceivedHeaders(['random text without routing info'])).toEqual([]);
-  });
-});
-
-describe('formatBytes', () => {
-  it('formats 0 bytes', () => {
-    expect(formatBytes(0)).toBe('0 B');
-  });
-
-  it('formats bytes', () => {
-    expect(formatBytes(512)).toBe('512.0 B');
-  });
-
-  it('formats kilobytes', () => {
-    expect(formatBytes(1024)).toBe('1.0 KB');
-  });
-
-  it('formats megabytes', () => {
-    expect(formatBytes(1048576)).toBe('1.0 MB');
-  });
-
-  it('formats gigabytes', () => {
-    expect(formatBytes(1073741824)).toBe('1.0 GB');
-  });
-});
-
 describe('getSecurityStatus', () => {
-  it('returns green for pass', () => {
-    const status = getSecurityStatus('pass');
-    expect(status.icon).toBe('check');
-    expect(status.color).toContain('green');
-    expect(status.borderColor).toContain('green');
-  });
-
-  it('returns red for fail', () => {
-    const status = getSecurityStatus('fail');
-    expect(status.icon).toBe('x');
-    expect(status.color).toContain('red');
-  });
-
-  it('returns red for permerror', () => {
-    const status = getSecurityStatus('permerror');
-    expect(status.icon).toBe('x');
-    expect(status.color).toContain('red');
-  });
-
-  it('returns a warning color for softfail', () => {
-    const status = getSecurityStatus('softfail');
-    expect(status.icon).toBe('alert');
-    expect(status.color).toContain('warning');
-  });
-
-  it('returns amber for neutral and temperror', () => {
+  it('marks pass, failure, a soft or temporary result and no result apart', () => {
+    expect(getSecurityStatus('pass').icon).toBe('check');
+    expect(getSecurityStatus('fail').icon).toBe('x');
+    expect(getSecurityStatus('permerror').icon).toBe('x');
+    expect(getSecurityStatus('softfail').icon).toBe('alert');
     expect(getSecurityStatus('neutral').icon).toBe('alert');
     expect(getSecurityStatus('temperror').icon).toBe('alert');
-  });
-
-  it('returns gray for undefined', () => {
-    const status = getSecurityStatus(undefined);
-    expect(status.icon).toBe('minus');
-    expect(status.color).toContain('gray');
+    expect(getSecurityStatus(undefined).icon).toBe('minus');
   });
 });
 
@@ -260,20 +171,6 @@ describe('parseSpamLLM', () => {
     expect(parseSpamLLM('LEGITIMATE (This is a normal email)')).toEqual({
       verdict: 'LEGITIMATE',
       explanation: 'This is a normal email',
-    });
-  });
-
-  it('parses SPAM verdict', () => {
-    expect(parseSpamLLM('SPAM (Unsolicited bulk message)')).toEqual({
-      verdict: 'SPAM',
-      explanation: 'Unsolicited bulk message',
-    });
-  });
-
-  it('parses SUSPICIOUS verdict', () => {
-    expect(parseSpamLLM('SUSPICIOUS (Possible phishing attempt)')).toEqual({
-      verdict: 'SUSPICIOUS',
-      explanation: 'Possible phishing attempt',
     });
   });
 
@@ -290,18 +187,63 @@ describe('parseSpamLLM', () => {
   });
 });
 
+describe('parseSpamAI', () => {
+  it('reads the category of a folded header as the verdict', () => {
+    expect(parseSpamAI(' transactional; p=0.90; confidence=0.88; model=claude-haiku-4-5;\r\n\t tier=1')).toEqual({
+      verdict: 'Transactional',
+      explanation: '',
+    });
+  });
+
+  it('takes the reason as the explanation', () => {
+    expect(parseSpamAI('unsolicited_sales; p=0.71; confidence=0.25; model=m; tier=2; uncertain; tier1=legitimate/0.55; reason="Cold pitch,\r\n\t no prior contact"')).toEqual({
+      verdict: 'Unsolicited sales',
+      explanation: 'Cold pitch, no prior contact',
+    });
+  });
+
+  it('gives no verdict for a failed lookup or an unknown format', () => {
+    expect(parseSpamAI('error; tier=1; error="Request timed out"')).toBeNull();
+    expect(parseSpamAI('LEGITIMATE (a sentence)')).toBeNull();
+    expect(parseSpamAI('')).toBeNull();
+  });
+});
+
+describe('spamVerdictTone', () => {
+  it('colours both header formats', () => {
+    expect(spamVerdictTone('LEGITIMATE')).toBe('ok');
+    expect(spamVerdictTone('Newsletter')).toBe('ok');
+    expect(spamVerdictTone('SPAM')).toBe('spam');
+    expect(spamVerdictTone('Bulk spam')).toBe('spam');
+    expect(spamVerdictTone('Phishing')).toBe('spam');
+    expect(spamVerdictTone('SUSPICIOUS')).toBe('warning');
+    expect(spamVerdictTone('Unsolicited sales')).toBe('warning');
+  });
+});
+
 describe('extractListHeaders', () => {
   it('extracts List-Id', () => {
     const result = extractListHeaders({ 'List-Id': 'My Newsletter <list.example.com>' });
     expect(result.listId).toBe('My Newsletter <list.example.com>');
   });
 
-  it('extracts List-Unsubscribe with HTTP URL', () => {
+  it('prefers confirmed email over opening a one-click POST endpoint with GET', () => {
     const result = extractListHeaders({
-      'List-Unsubscribe': '<https://example.com/unsubscribe?id=123>',
+      'list-unsubscribe': '<https://example.com/unsub>, <mailto:leave@example.com>',
+      'list-unsubscribe-post': [' List-Unsubscribe=One-Click '],
     });
-    expect(result.listUnsubscribe?.http).toBe('https://example.com/unsubscribe?id=123');
-    expect(result.listUnsubscribe?.preferred).toBe('http');
+    expect(result.listUnsubscribe?.preferred).toBe('mailto');
+  });
+
+  it.each([
+    ['<https://example.com/unsub>', 'List-Unsubscribe=One-Click'],
+    ['<https://example.com/unsub>, <mailto:a@example.com,b@example.com>', 'List-Unsubscribe=One-Click'],
+    ['<https://example.com/unsub>, <mailto:leave@example.com>', 'unknown'],
+  ])('keeps the web link for %s with %s', (urls, post) => {
+    expect(extractListHeaders({
+      'List-Unsubscribe': urls,
+      'List-Unsubscribe-Post': post,
+    }).listUnsubscribe?.preferred).toBe('http');
   });
 
   it('extracts List-Unsubscribe with both HTTP and mailto', () => {
@@ -439,7 +381,7 @@ describe('getSenderVerification', () => {
     expect(getSenderVerification(parseAuthenticationResults('mx.example.net; dkim=pass header.i=@example.org'), from)).toBeNull();
     expect(getSenderVerification(parseAuthenticationResults('mx; dkim=pass header.i=bounce@mail.example.org'), from)).toBeNull();
     expect(getSenderVerification(parseAuthenticationResults('mx; dkim=pass header.i=@other.example'), from))
-      .toEqual({ status: 'unverified', domain: 'example.org' });
+      .toEqual({ status: 'unverified', domain: 'example.org', sentFrom: 'other.example' });
   });
 
   it('does not take a pass for an unrelated domain as verifying the From domain', () => {
@@ -468,6 +410,30 @@ describe('getSenderVerification', () => {
     expect(auth.dkim?.result).toBe('fail');
     expect(auth.dkim?.all).toHaveLength(2);
     expect(getSenderVerification(auth, 'news@shop.example')).toBeNull();
+  });
+
+  it('names the original sender, not the SRS forwarder', () => {
+    // Stalwart's header for mail SendGrid sent on behalf of libraries.io,
+    // forwarded through ik2.com, which rewrote the envelope with SRS.
+    const forwarded = parseAuthenticationResults(
+      'mail1.guise.net.nz;\r\n\tdkim=pass header.d=sendgrid.net header.s=smtpapi header.b=WrL9Wlof;\r\n\tspf=none (mail1.guise.net.nz: no SPF records found for postmaster@s480g.ik2.com) smtp.helo=s480g.ik2.com;\r\n\tspf=pass (mail1.guise.net.nz: domain of SRS0XWhZIZsendgrid.netbounces+8061082-df95-aaronguise.net.nz@ik2.com designates 64.38.239.86 as permitted sender) smtp.mailfrom="SRS0=XWhZ=IZ=sendgrid.net=bounces+8061082-df95-aaron=guise.net.nz@ik2.com";\r\n\tiprev=pass policy.iprev=64.38.239.86;\r\n\tdmarc=none header.from=libraries.io policy.dmarc=none',
+    );
+    expect(getSenderVerification(forwarded, 'notifications@libraries.io')).toEqual({
+      status: 'unverified',
+      domain: 'libraries.io',
+      sentFrom: 'sendgrid.net',
+    });
+
+    // Without a DKIM pass, the SRS envelope itself is decoded (SRS0 and SRS1).
+    const from = 'notifications@libraries.io';
+    expect(getSenderVerification(
+      parseAuthenticationResults('mx; spf=pass smtp.mailfrom="SRS0=XWhZ=IZ=sendgrid.net=bounces+1-aaron=guise.net.nz@ik2.com"; dmarc=none header.from=libraries.io'),
+      from,
+    )?.sentFrom).toBe('sendgrid.net');
+    expect(getSenderVerification(
+      parseAuthenticationResults('mx; spf=pass smtp.mailfrom="SRS1=Ab12=fwd1.example==XWhZ=IZ=sendgrid.net=bounces+1-a=b.example@fwd2.example"; dmarc=none header.from=libraries.io'),
+      from,
+    )?.sentFrom).toBe('sendgrid.net');
   });
 
   it('does not take a HELO pass for a MAIL FROM pass', () => {

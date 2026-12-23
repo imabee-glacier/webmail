@@ -77,21 +77,24 @@ export const HOOK_CATALOG = {
   // ─── Mail: reading ─────────────────────────────────────────
   onEmailOpen: H('mail-read', 'observer', 'email:read', 'EmailReadView', 'when a message is opened'),
   onEmailClose: H('mail-read', 'observer', 'email:read', '{ emailId }', 'when the open message is closed or replaced'),
+  onEmailDetailRows: H('mail-read', 'transform', 'email:read', 'DetailRowGroup[], { email: EmailReadView }', 'when a message\'s details open (the panel behind "Show details", in the reader and in a conversation\'s message menu), each plugin asked on its own with an empty list; the groups of label and value rows it returns are drawn like the panel\'s own rows (surface "email-details-rows"; drawn only for a plugin that also has ui:email-details)'),
+  onReaderNotices: H('mail-read', 'transform', 'email:read', 'ReaderNotice[], { email: EmailReadView, deviceType }', 'for each message the reader shows (the open message, every unfolded message of a conversation), each plugin asked on its own with an empty list and the device the reader is laid out for (deviceType "mobile" | "tablet" | "desktop", asked again when it changes); the notices it returns are drawn by the host like its own reader notices (surface "reader-notices"; drawn only for a plugin that also has ui:email-banner); the message shows at once and the notices when the answer comes, a message opened again shows the last answer at once'),
   onRenderEmailBody: H('mail-read', 'transform', 'email:render-takeover', 'RenderableBody, MessageContext', 'before the body of an opened message is rendered'),
   onEmailContentRender: H('mail-read', 'observer', 'email:read', '{ emailId, hasHtml, hasExternalContent }', 'after the body of an opened message is on screen'),
   onThreadExpand: H('mail-read', 'observer', 'email:read', '{ threadId, emailIds, expanded }', 'when a conversation is expanded or collapsed'),
   onBeforeReply: H('mail-read', 'intercept', 'email:read', 'ReplyContext', 'when Reply is chosen, before the composer opens'),
   onBeforeReplyAll: H('mail-read', 'intercept', 'email:read', 'ReplyContext', 'when Reply all is chosen, before the composer opens'),
   onBeforeForward: H('mail-read', 'intercept', 'email:read', 'ReplyContext', 'when Forward is chosen, before the composer opens'),
-  onBeforeExternalLink: H('mail-read', 'intercept', 'ui:observe', 'ExternalLinkContext', 'when a link is opened (mail, reader view, events, contacts, notifications, the unsubscribe link, links other plugins open); return false to stop it or { href } to change it'),
+  onBeforeExternalLink: H('mail-read', 'intercept', 'links:check', 'ExternalLinkContext', 'when a link is opened (mail, reader view, events, contacts, notifications, the unsubscribe link, links other plugins open); return false to stop it or { href } to change it'),
   onAvatarResolve: H('mail-read', 'transform', 'email:read', 'string | null (avatar URL), { email, name }', 'when a sender avatar is needed'),
+  onSenderResolve: H('mail-read', 'transform', 'email:render-takeover', '{ name, email } | null (the sender to show), { email: EmailSummary }', 'when the sender of a message is shown in the message list or the reader; the answer is shown in place of From, for display only (replies, contacts and the sender check keep From)'),
 
   // ─── Mail: composing ───────────────────────────────────────
   onBeforeCompose: H('mail-compose', 'intercept', 'email:send', 'ComposeOptions', 'before the composer opens; return false to stop it or a ComposeOptions to prefill it'),
   onComposerOpen: H('mail-compose', 'observer', 'email:read', 'ComposerContext', 'after the composer opened'),
   onComposerClose: H('mail-compose', 'observer', 'email:read', '{ draftId, sent: boolean }', 'after the composer closed'),
   onDraftChange: H('mail-compose', 'observer', 'email:read', 'DraftView', 'while the user writes (debounced)'),
-  onBeforeDraftAutoSave: H('mail-compose', 'transform', 'email:send', 'AlmostSavedDraft', 'before a draft is saved; return a changed draft, or false to skip a save while typing (saves on close and before send always run)'),
+  onBeforeDraftAutoSave: H('mail-compose', 'transform', 'email:send', 'AlmostSavedDraft & { composerId }', 'before a draft is saved (`composerId`: the composer it comes from, read-only); return a changed draft, or false to skip a save while typing (saves on close and before send always run)'),
   onDraftAutoSave: H('mail-compose', 'observer', 'email:read', '{ draftId, subject }', 'after a draft was saved'),
   onBeforeEditDraft: H('mail-compose', 'transform', 'email:send', 'Email', 'before a saved draft is opened in the composer'),
   onBuildQuoteHeader: H('mail-compose', 'transform', 'email:send', 'QuoteHeader, QuoteHeaderContext', 'when a reply or forward is set up'),
@@ -105,9 +108,9 @@ export const HOOK_CATALOG = {
   onComposeFromLink: { ...H('mail-compose', 'observer', 'compose:read', 'ComposeLinkContext', 'when the composer opened from a mailto: or Bulwark link carrying parameters for this plugin (x-<plugin id>-<name>=<value>); only this plugin hears it, with the prefix gone (Bulwark 1.21 and later)'), alsoPermission: 'compose:write' },
 
   // ─── Mail: sending ─────────────────────────────────────────
-  onBeforeEmailSend: H('mail-send', 'intercept', 'email:send', 'OutgoingEmail', 'when Send is pressed; a handler that fails or times out stops the send'),
+  onBeforeEmailSend: H('mail-send', 'intercept', 'email:send', 'OutgoingEmail', 'when Send is pressed; a handler that fails or times out stops the send; where the message offers it (canReplaceSubject, the composer, plugins with compose:write) a handler may return { subject } to send it with that subject'),
   onTransformOutgoingEmail: H('mail-send', 'transform', 'email:send', 'OutgoingEmail', 'right before the message is submitted'),
-  onComposeSend: H('mail-send', 'takeover', 'email:send', 'ComposeSendRequest', 'at the start of sending; may send the message itself'),
+  onComposeSend: H('mail-send', 'takeover', 'email:send', 'ComposeSendRequest, with the composerId of the composer it comes from', 'at the start of sending; may send the message itself'),
   onAfterEmailSend: H('mail-send', 'observer', 'email:read', '{ emailId, accountId, submissionId, to, cc, bcc, subject, scheduledFor, composerId }', 'after the server accepted the message'),
 
   // ─── Mail: organizing ──────────────────────────────────────
@@ -144,7 +147,7 @@ export const HOOK_CATALOG = {
   // ─── Mail: search ──────────────────────────────────────────
   onSearch: H('mail-search', 'transform', 'email:read', '{ query, filters: SearchFilters }', 'before a search runs; may change the query and filters'),
   onSearchResults: H('mail-search', 'transform', 'email:read', 'string[], { query, filters, emailIds }', 'after search results arrived; return ids of further messages to add to them (at most 100)'),
-  onProvideSearchResults: H('mail-search', 'transform', 'email:read', 'ExternalSearchResult[], { query, filters }', 'to add results from elsewhere to a search; drawn above its message list; an entry naming a message (email) opens it on a click, any other click comes back as onAction with surface "search-results" and the entry\'s key'),
+  onProvideSearchResults: H('mail-search', 'transform', 'email:read', 'ExternalSearchResult[], { query, filters }', 'to add results from elsewhere to a search; drawn above its message list (title and snippet, or one line of score, title, from and date when the user chooses); an entry naming a message (email) opens it on a click, any other click comes back as onAction with surface "search-results" and the entry\'s key'),
 
   // ─── Mail: attachments ─────────────────────────────────────
   onBeforeAttachmentUpload: H('mail-attachments', 'intercept', 'email:read', 'AttachmentInfo', 'before a file is attached in the composer'),
@@ -230,6 +233,7 @@ export const HOOK_CATALOG = {
   onFileFavoriteToggle: H('files', 'observer', 'files:read', '{ file, favorite }', 'when a file is starred or unstarred'),
   onFileSelectionChange: H('files', 'observer', 'files:read', '{ files: FileResourceView[] }', 'when the selected files change'),
   onFileUndo: H('files', 'observer', 'files:read', '{ action }', 'after the last file action was undone'),
+  onProvideFileSearchResults: H('files', 'transform', 'files:read', 'ExternalFileSearchResult[], { query, folder: { id, path } }', 'to add results from elsewhere to what is typed in the Files search bar (the open folder\'s names are filtered as before); drawn above the folder\'s list (title, location and snippet); an entry naming a file node (file) the drive on screen reads opens it on a click, any other click comes back as onAction with surface "file-search-results" and the entry\'s key'),
 
   // ─── Settings ──────────────────────────────────────────────
   onBeforeSettingChange: H('settings', 'intercept', 'settings:write', '{ key, value, previous }', 'before a preference is changed'),
@@ -249,6 +253,7 @@ export const HOOK_CATALOG = {
   onIdentityDelete: H('identities', 'observer', 'identity:read', '{ identityId }', 'after an identity was deleted'),
   onIdentitySelect: H('identities', 'observer', 'identity:read', 'IdentityView', 'when another From identity is chosen in the composer'),
   onSignatureRender: H('identities', 'transform', 'identity:read', '{ html, text }, { identityId }', 'when a signature is inserted into the composer'),
+  onSelectReplyIdentity: H('identities', 'transform', 'email:send', 'ReplyIdentityContext', 'when a reply, reply-all, forward or quick reply picks its From identity; return the id of one of the listed identities to send from it, or nothing to keep Bulwark\'s pick. A From the user picked by hand wins'),
 
   // ─── Filters ───────────────────────────────────────────────
   onFiltersLoaded: H('filters', 'observer', 'filters:read', 'FilterRuleView[]', 'after filter rules were loaded'),
@@ -277,6 +282,7 @@ export const HOOK_CATALOG = {
   onTokenRefresh: H('auth', 'observer', 'auth:observe', '{ accountId }', 'after the access token was renewed'),
   onAccountAdd: H('auth', 'observer', 'auth:observe', '{ accountId }', 'after another account was added'),
   onAccountRemove: H('auth', 'observer', 'auth:observe', '{ accountId }', 'after an account was removed'),
+  onMailAccountsChange: H('auth', 'observer', 'account:read', 'PluginMailAccountView[] (as user.getMailAccounts returns)', 'when the mail accounts of the signed-in login change: another login is signed in, or the server confirms which accounts are team (group) mailboxes, which can come a while after sign-in'),
   onAccountSwitch: H('auth', 'observer', 'app:lifecycle', '{ accountId, previousAccountId }', 'after another account was made active'),
   onBeforeLogout: H('auth', 'observer', 'app:lifecycle', '{ accountId }', 'just before signing out'),
   onAfterLogout: H('auth', 'observer', 'app:lifecycle', '{ accountId }', 'after signing out'),
@@ -301,8 +307,9 @@ export const HOOK_CATALOG = {
   onLocaleChange: H('theme', 'observer', 'ui:observe', '{ locale }', 'after the app language changed'),
 
   // ─── Notifications ─────────────────────────────────────────
-  onToastShow: H('notifications', 'observer', 'ui:observe', '{ id, type, title, message }', 'when the app shows a toast'),
-  onToastDismiss: H('notifications', 'observer', 'ui:observe', '{ id }', 'when a toast is dismissed'),
+  // A toast's text carries what it is about (a reminder's event title, another plugin's message).
+  onToastShow: H('notifications', 'observer', 'ui:notifications', '{ id, type, title, message }', 'when the app shows a toast'),
+  onToastDismiss: H('notifications', 'observer', 'ui:notifications', '{ id }', 'when a toast is dismissed'),
   onNotificationClick: H('notifications', 'observer', 'ui:notifications', '{ tag }', 'when a notification the plugin showed, or one from the app, is clicked'),
 
   // ─── App lifecycle ─────────────────────────────────────────
@@ -313,6 +320,8 @@ export const HOOK_CATALOG = {
   onOnline: H('app', 'observer', 'app:lifecycle', '{}', 'when the network comes back'),
   onOffline: H('app', 'observer', 'app:lifecycle', '{}', 'when the network goes away'),
   onBeforeUnload: H('app', 'observer', 'app:lifecycle', '{}', 'when the page is about to close'),
+  onUninstall: H('app', 'observer', 'app:lifecycle', '{ reason: "user" | "admin" }', 'once, to this plugin only, before the user uninstalls it ("user") or after the administrator removed it while the app is open ("admin"), with its permissions, storage and frames still in place; it has 5 s, then its frames go and the host removes what it keeps for the plugin. The place to remove what the plugin put into the account or on other servers (Sieve sections, keywords, calendar events, tokens it created), and its own IndexedDB databases. Not called when the app was closed while the administrator removed it'),
+  onDisconnect: H('app', 'observer', 'http:proxy', '{ credentialId }', 'to this plugin only, when the user disconnects one of its connected accounts in Settings, before the host deletes the credential: the proxy still reaches the service with it, so the plugin can revoke the token or app password it made there; it has 5 s, then the credential is deleted anyway. Not called when the plugin disconnects an account itself (api.proxy.disconnect) or is uninstalled (onUninstall)'),
   onAppError: H('app', 'observer', 'app:lifecycle', '{ message }', 'when an unhandled error occurs in the app'),
   onInterval: H('app', 'observer', 'app:lifecycle', '{ now }', 'once a minute while the app is open'),
 

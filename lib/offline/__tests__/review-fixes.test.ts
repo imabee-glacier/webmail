@@ -19,7 +19,6 @@ import {
   confirmLoss,
   enforcePolicy,
   offlineSessionFor,
-  offlineSupported,
   pluginsNotRunning,
   refreshQueueState,
   setOfflineNotifier,
@@ -28,16 +27,17 @@ import {
   unsentCount,
   wipeEverything,
 } from '../offline-mode';
+import { offlineSupported } from '../availability';
 import { flushQueue, forgetOrphanCheck, LOOKUP_WAIT_MS, ORPHAN_FILE_AGE_MS, settleStaleSends, SENDING_STALE_MS } from '../flush';
 import { installMayPass } from '@/lib/store/adapters/wasm';
 import { isServerOutage, SendNotStartedError } from '@/lib/jmap/offline-hooks';
-import { claimForSending, holdFile, LOCAL_BLOB_PREFIX, queueSend, readQueue, updateOutboxEntry } from '../queue';
+import { claimForSending, holdFile, queueSend, readQueue, updateOutboxEntry } from '../queue';
+import { LOCAL_BLOB_PREFIX } from '@/lib/store/outbox/items';
 import { forgetLegacyMove, strandedLegacyMessages } from '../migrate-legacy';
 import { consumeLost } from '../lost';
 import { getOutboxHooks } from '../outbox-hooks';
 import { shellFiles } from '../shell';
-import { DEFAULT_SCOPE } from '@/lib/store/area';
-import { isOfflineNow, OFFLINE_ACCOUNTS_KEY, OFFLINE_EVICTED_KEY, OFFLINE_SCOPE_KEY, offlineScopeFor, setServerDown, useOfflineStore, writeEnabled } from '../state';
+import { isOfflineNow, OFFLINE_ACCOUNTS_KEY, OFFLINE_EVICTED_KEY, setServerDown, useOfflineStore, writeEnabled } from '../state';
 
 function fakeClient(server = 'https://mail.example.org', overrides: Record<string, unknown> = {}) {
   return {
@@ -45,7 +45,7 @@ function fakeClient(server = 'https://mail.example.org', overrides: Record<strin
     getUsername: () => 'alice@example.org',
     getAccountId: () => 'j1',
     isOfflineOnly: () => false,
-    getSessionSnapshot: () => ({ apiUrl: `${server}/jmap` }),
+    getClientKind: () => 'server' as const, getSessionSnapshot: () => ({ apiUrl: `${server}/jmap` }),
     getAuthHeader: () => 'Basic x',
     keywordSortInverted: () => null,
     sendEmail: vi.fn(async () => ({ scheduled: false, emailId: 'sent-1', emailSubmissionId: 'sub-1' })),
@@ -648,15 +648,6 @@ describe('looking up a send that may have gone', () => {
     } finally {
       clock.mockRestore();
     }
-  });
-});
-
-describe('what the store is told to keep', () => {
-  it('follows what the account chose, on top of the defaults', () => {
-    expect(offlineScopeFor('acc')).toEqual(DEFAULT_SCOPE);
-    localStorage.setItem(OFFLINE_SCOPE_KEY, JSON.stringify({ acc: { attachments: false, days: 7 } }));
-    expect(offlineScopeFor('acc')).toEqual({ ...DEFAULT_SCOPE, attachments: false, days: 7 });
-    expect(offlineScopeFor('other')).toEqual(DEFAULT_SCOPE);
   });
 });
 

@@ -5,8 +5,9 @@ import { useTranslations } from 'next-intl';
 import { LanguageSwitcher } from '@/components/ui/language-switcher';
 import { useLocaleStore } from '@/stores/locale-store';
 import { useSettingsStore } from '@/stores/settings-store';
-import type { DateFormat, DateLocale, TimeFormat, FirstDayOfWeek } from '@/stores/settings-store';
-import { formatDate } from '@/lib/utils';
+import { usePolicyStore } from '@/stores/policy-store';
+import type { DateFormat, DateLocale, TimeFormat, FirstDayOfWeek } from '@/stores/settings-state';
+import { formatDate } from '@/lib/date-format';
 import { getEffectiveLocale } from '@/i18n/detect-locale';
 import { getEffectiveTimeZone } from '@/lib/timezone';
 import { useIsDesktopApp } from '@/hooks/use-is-desktop-app';
@@ -20,6 +21,7 @@ export function LanguageSettings() {
   const desktop = useIsDesktopApp();
 
   const { dateFormat, dateLocale, timeFormat, firstDayOfWeek, timeZone, updateSetting } = useSettingsStore();
+  const { isSettingLocked, isSettingHidden } = usePolicyStore();
 
   // Subscribe to locale changes so the preview re-renders on language switch
   // (formatDate reads it via getState() and would otherwise stay stale).
@@ -91,7 +93,8 @@ export function LanguageSettings() {
         <LanguageSwitcher />
       </SettingItem>
 
-      <SettingItem label={t('date_format.label')} description={t('date_format.description')}>
+      {!isSettingHidden('dateFormat') && (
+      <SettingItem label={t('date_format.label')} description={t('date_format.description')} locked={isSettingLocked('dateFormat')}>
         <div className="flex flex-col items-end gap-2">
           <Select
             value={dateFormat}
@@ -102,7 +105,7 @@ export function LanguageSettings() {
               { value: 'full', label: withExample(t('date_format.full'), preview.dateFormat.full) },
             ]}
           />
-          <div className="text-xs text-muted-foreground text-end space-y-0.5 font-mono">
+          <div className="text-xs text-muted-foreground text-end space-y-0.5 tabular-nums">
             <div>
               <span className="opacity-70">{t('date_format.preview_today')} </span>
               <span className="text-foreground/90">{preview.today}</span>
@@ -118,8 +121,10 @@ export function LanguageSettings() {
           </div>
         </div>
       </SettingItem>
+      )}
 
-      <SettingItem advanced label={t('date_locale.label')} description={t('date_locale.description')}>
+      {!isSettingHidden('dateLocale') && (
+      <SettingItem advanced label={t('date_locale.label')} description={t('date_locale.description')} locked={isSettingLocked('dateLocale')}>
         <Select
           value={dateLocale}
           onChange={(value) => updateSetting('dateLocale', value as DateLocale)}
@@ -131,8 +136,10 @@ export function LanguageSettings() {
           ]}
         />
       </SettingItem>
+      )}
 
-      <SettingItem label={t('time_format.label')} description={t('time_format.description')}>
+      {!isSettingHidden('timeFormat') && (
+      <SettingItem label={t('time_format.label')} description={t('time_format.description')} locked={isSettingLocked('timeFormat')}>
         <RadioGroup
           value={timeFormat}
           onChange={(value) => updateSetting('timeFormat', value as TimeFormat)}
@@ -142,23 +149,28 @@ export function LanguageSettings() {
           ]}
         />
       </SettingItem>
+      )}
 
+      {!isSettingHidden('timeZone') && (
       <SettingItem
         label={t('time_zone.label')}
         description={desktop ? tGeneral('time_zone_desktop_description') : t('time_zone.description')}
+        locked={isSettingLocked('timeZone')}
       >
         <div className="flex flex-col items-end gap-2">
           <TimeZonePicker value={timeZone} onChange={(value) => updateSetting('timeZone', value)} />
           {timeZonePreview && (
-            <div className="text-xs text-muted-foreground text-end font-mono">
+            <div className="text-xs text-muted-foreground text-end tabular-nums">
               <span className="opacity-70">{t('time_zone.preview_now')} </span>
               <span className="text-foreground/90">{timeZonePreview}</span>
             </div>
           )}
         </div>
       </SettingItem>
+      )}
 
-      <SettingItem label={t('first_day.label')} description={t('first_day.description')}>
+      {!isSettingHidden('firstDayOfWeek') && (
+      <SettingItem label={t('first_day.label')} description={t('first_day.description')} locked={isSettingLocked('firstDayOfWeek')}>
         <Select
           value={firstDayOfWeek.toString()}
           onChange={(value) => updateSetting('firstDayOfWeek', parseInt(value) as FirstDayOfWeek)}
@@ -169,6 +181,7 @@ export function LanguageSettings() {
           ]}
         />
       </SettingItem>
+      )}
     </SettingsSection>
   );
 }

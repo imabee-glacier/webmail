@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { logger } from '@/lib/logger';
+import { loggableError } from '@/lib/oauth/answer-summary';
 import { MAX_ACCOUNT_SLOTS } from '@/lib/account-utils';
 import { loginClientAddress } from '@/lib/auth/client-address';
 import { desktopHandoffEnabled } from '@/lib/auth/desktop-handoff-server';
@@ -8,6 +9,7 @@ import { revokeParkedTokens } from '@/lib/auth/desktop-handoff-revoke';
 import { configManager } from '@/lib/admin/config-manager';
 import { isHandoffCode, isHandoffCodeVerifier, redeemHandoff, reserveHandoffRedeem } from '@/lib/auth/handoff-store';
 import { writeSignInStamp } from '@/lib/auth/session-age';
+import { hasSessionSecret } from '@/lib/auth/session-secret';
 import { isStoreUnavailable, storeUnavailableResponse } from '@/lib/auth/store-unavailable';
 import type { BudgetRefund } from '@/lib/auth/verify-budget';
 import { IS_DESKTOP_BUILD } from '@/lib/desktop/flag';
@@ -15,7 +17,13 @@ import { jmapServerAllowed } from '@/lib/desktop/policy-schema';
 import { getCookieOptions, getSignInCookieOptions } from '@/lib/oauth/cookie-config';
 import { storeIdToken } from '@/lib/oauth/end-session';
 import { refreshTokenCookieName, refreshTokenServerCookieName } from '@/lib/oauth/tokens';
+import { writeCustomUpstream } from '@/lib/oauth/custom-upstream';
+import { DEFAULT_CLIENT_ID } from '@/lib/oauth/token-exchange';
+import { stalwartDefaultClientId } from '@/lib/auth/stalwart-password-login';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
+import { rejectNonJsonBody } from '@/app/api/auth/json-request';
+import { readJsonBody } from '@/lib/api/json-body';
+import { checkExtraAccountSignIn } from '@/lib/auth/extra-account';
 
 // The desktop app's side of "Sign in with your browser", on an instance. The app's own
 // page posts the code its loopback listener received, with the PKCE verifier behind the
@@ -37,6 +45,8 @@ export async function POST(request: NextRequest) {
   if (IS_DESKTOP_BUILD) return answer('Not found', 404);
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
+  const notJson = rejectNonJsonBody(request);
+  if (notJson) return notJson;
   await configManager.ensureLoaded();
   if (!desktopHandoffEnabled()) return answer('disabled', 403);
   let refund: BudgetRefund | null = null;
@@ -44,7 +54,7 @@ export async function POST(request: NextRequest) {
     refund = await reserveHandoffRedeem(loginClientAddress(request));
     if (!refund) return answer('too_many_requests', 429);
 
-    const body = await request.json().catch(() => null);
+    const body = await readJsonBody(request);
     const code = body?.code;
     const verifier = body?.code_verifier;
     if (!isHandoffCode(code)) return answer('invalid_request', 400);
@@ -69,6 +79,17 @@ export async function POST(request: NextRequest) {
       return answer('blocked_by_policy', 403, { code: 'blocked_by_policy' });
     }
 
+    // Tokens sign the app in with the cookies below: a server that is only an
+    // extra account needs a sign-in to another server in the app (#1687). A
+    // password goes down the app's own sign-in, which checks the same.
+    if (parked.flow === 'desktop-tokens') {
+      const extraAccount = await checkExtraAccountSignIn(parked.server_url, '');
+      if (!extraAccount.ok) {
+        await revokeParkedTokens(parked);
+        return extraAccount.response;
+      }
+    }
+
     await refund();
     logger.info('Desktop hand-off redeemed', { flow: parked.flow });
 
@@ -81,10 +102,33 @@ export async function POST(request: NextRequest) {
     }
 
     const cookieStore = await cookies();
-    if (parked.refresh_token) {
+    // A typed server's token is only kept where it can be sealed to that
+    // server: without a session secret its renewal would go to the configured one.
+    const refreshToken = parked.custom && !hasSessionSecret() ? undefined : parked.refresh_token;
+    if (refreshToken) {
       const options = getSignInCookieOptions(remember);
-      cookieStore.set(refreshTokenCookieName(slot), parked.refresh_token, options);
-      writeSignInStamp(cookieStore, slot, { signedInAt: parked.signed_in_at, refreshToken: parked.refresh_token }, options);
+      cookieStore.set(refreshTokenCookieName(slot), refreshToken, options);
+      // A server the user typed is in no configured list: the refresh is told
+      // where the token belongs and which client it was issued to, as the
+      // park route signed in (lib/oauth/custom-upstream.ts).
+      const upstream = parked.custom
+        ? {
+            serverUrl: parked.server_url.replace(/\/+$/, ''),
+            clientId: await stalwartDefaultClientId(
+              parked.server_url,
+              configManager.get<string>('oauthClientId', '') || process.env.OAUTH_CLIENT_ID || DEFAULT_CLIENT_ID,
+              false,
+            ),
+          }
+        : null;
+      if (upstream) writeCustomUpstream(cookieStore, slot, upstream, remember);
+      // The token is renewed and revoked only at the server that issued it.
+      writeSignInStamp(cookieStore, slot, {
+        signedInAt: parked.signed_in_at,
+        refreshToken,
+        serverId: parked.server_id,
+        ...(upstream ? { customServer: upstream.serverUrl } : {}),
+      }, options);
     }
     const serverCookie = refreshTokenServerCookieName(slot);
     if (parked.server_id) cookieStore.set(serverCookie, parked.server_id, getCookieOptions());
@@ -108,7 +152,7 @@ export async function POST(request: NextRequest) {
       if (refund) await refund();
       return storeUnavailableResponse(NO_STORE);
     }
-    logger.error('Desktop hand-off redeem error', { error: error instanceof Error ? error.message : 'Unknown error' });
+    logger.error('Desktop hand-off redeem error', { error: loggableError(error) });
     return answer('Internal server error', 500);
   }
 }

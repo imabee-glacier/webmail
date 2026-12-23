@@ -2,11 +2,12 @@
 
 import { useId, useState, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
-import { Check, Mail, MailOpen, Paperclip, RotateCcw, Star } from "@/components/icons";
+import { Check, Mail, MailOpen, Paperclip, RotateCcw, Star, Tag } from "@/components/icons";
 import { Input } from "@/components/ui/input";
+import { DateField } from "@/components/ui/date-field";
 import { Button } from "@/components/ui/button";
 import { activeFilterCount, type SearchFilters } from "@/lib/jmap/search-utils";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 /** How a change runs the search: straight away, or after typing pauses. */
 export type FilterChangeMode = "now" | "debounced";
@@ -19,6 +20,8 @@ interface SearchFilterPanelProps {
   onDone: () => void;
   /** The folder picker, shared with Mountain View's form. */
   folderSelect?: ReactNode;
+  /** Buttons at the start of the Search row (Save search). */
+  footerStart?: ReactNode;
 }
 
 const DATE_PRESETS = [
@@ -64,7 +67,7 @@ function sizePresetOf(filters: SearchFilters): string {
  * one behind them. Changes run the search as they are made, so the list
  * behind already shows the result when Search closes the panel.
  */
-export function SearchFilterPanel({ filters, onChange, onClearAll, onDone, folderSelect }: SearchFilterPanelProps) {
+export function SearchFilterPanel({ filters, onChange, onClearAll, onDone, folderSelect, footerStart }: SearchFilterPanelProps) {
   const t = useTranslations("advanced_search");
   const id = useId();
   // "Custom" with nothing typed yet has no value to tell it from "Any".
@@ -128,6 +131,12 @@ export function SearchFilterPanel({ filters, onChange, onClearAll, onDone, folde
           on={filters.hasAttachment !== null}
           onClick={() => onChange({ hasAttachment: filters.hasAttachment === null ? true : null }, "now")}
         />
+        <Chip
+          icon={<Tag className="w-3.5 h-3.5" />}
+          label={t("no_tags")}
+          on={filters.untagged}
+          onClick={() => onChange({ untagged: !filters.untagged }, "now")}
+        />
       </div>
 
       <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2">
@@ -158,21 +167,21 @@ export function SearchFilterPanel({ filters, onChange, onClearAll, onDone, folde
         ))}
         {datePreset === "custom" && (
           <div className="col-start-2 grid grid-cols-2 gap-2">
-            <Input
-              type="date"
+            <DateField
               aria-label={t("date_after")}
               title={t("date_after")}
               value={filters.dateAfter}
-              onChange={(e) => onChange({ dateAfter: e.target.value }, "now")}
-              className="h-8 text-sm"
+              onChange={(dateAfter) => onChange({ dateAfter }, "now")}
+              className="h-8 min-w-0"
+              inputClassName="px-2 py-1"
             />
-            <Input
-              type="date"
+            <DateField
               aria-label={t("date_before")}
               title={t("date_before")}
               value={filters.dateBefore}
-              onChange={(e) => onChange({ dateBefore: e.target.value }, "now")}
-              className="h-8 text-sm"
+              onChange={(dateBefore) => onChange({ dateBefore }, "now")}
+              className="h-8 min-w-0"
+              inputClassName="px-2 py-1"
             />
           </div>
         )}
@@ -229,7 +238,8 @@ export function SearchFilterPanel({ filters, onChange, onClearAll, onDone, folde
         {folderSelect && row("folder", t("search_in"), folderSelect)}
       </div>
 
-      <div className="flex items-center justify-end gap-2">
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {footerStart && <div className="me-auto flex flex-wrap items-center gap-2">{footerStart}</div>}
         {count > 0 && (
           <Button
             type="button"

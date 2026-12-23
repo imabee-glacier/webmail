@@ -26,8 +26,7 @@ vi.mock('@/lib/jmap/client', () => {
     disconnect() {}
     getAccountId() { return this.username.startsWith('a') ? 'jmapA' : 'jmapB'; }
   }
-  class RateLimitError extends Error {}
-  return { JMAPClient, RateLimitError };
+  return { JMAPClient };
 });
 vi.mock('@/lib/stalwart/principal', () => ({ fetchPrincipalDisplayName: async () => null, isStalwartJmapPassthroughEnabled: async () => true }));
 
@@ -42,7 +41,6 @@ const acct = (username: string, host: string, slot: number) => ({
 });
 const A = acct('a@x.test', 'mail.x.test', 0);
 const B = acct('b@x.test', 'mail.x.test', 1);
-const passthrough: Array<{ slot: string | null; body: unknown }> = [];
 
 beforeAll(() => {
   vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: RequestInit) => {
@@ -53,8 +51,6 @@ beforeAll(() => {
       return new Response(JSON.stringify({ serverUrl: a.serverUrl, username: a.username, password: 'pw' }), { status: 200 });
     }
     if (url.includes('/api/account/stalwart/jmap')) {
-      const h = new Headers(init?.headers);
-      passthrough.push({ slot: h.get('X-JMAP-Cookie-Slot'), body: JSON.parse(String(init?.body)) });
       return new Response(JSON.stringify({ methodResponses: [['x:AppPassword/set', { destroyed: ['a'] }, '0'], ['x:AccountPassword/get', { list: [{}] }, '0'], ['x:AppPassword/query', { ids: [] }, '1'], ['x:ApiKey/query', { ids: [] }, '2']] }), { status: 200 });
     }
     if (url.includes('/api/config')) return new Response(JSON.stringify(createConfig()), { status: 200 });

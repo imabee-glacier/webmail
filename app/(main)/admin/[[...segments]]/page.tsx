@@ -3,7 +3,7 @@
 import { useEffect } from 'react';
 import { useAdminLocation, navigateAdmin } from '@/hooks/use-admin-navigation';
 import { adminPath, isAdminPageId } from '@/lib/admin/admin-nav';
-import { DashboardPage } from '../_pages/dashboard';
+import { AdminContentSkeleton } from '@/components/boot-skeleton/admin-skeleton';
 import { SettingsPage } from '../_pages/settings';
 import { BrandingPage } from '../_pages/branding';
 import { AuthPage } from '../_pages/auth';
@@ -15,6 +15,7 @@ import { OrgSecurityPage } from '../_pages/org-security';
 import { OrgSharingPage } from '../_pages/org-sharing';
 import { OrgLabelsPage } from '../_pages/org-labels';
 import { OrgProofreadingPage } from '../_pages/org-proofreading';
+import { OrgTeamMailboxesPage } from '../_pages/org-team-mailboxes';
 import { OrgCalendarsPage } from '../_pages/org-calendars';
 import { OrgNoticesPage } from '../_pages/org-notices';
 import { OrgDevicesPage } from '../_pages/org-devices';
@@ -24,6 +25,7 @@ import { MarketplacePage } from '../_pages/marketplace';
 import { MarketplaceDetailPage } from '../_pages/marketplace-detail';
 import { ExtensionDetailPage } from '../_pages/extension-detail';
 import { VersionPage } from '../_pages/version';
+import { LicensePage } from '../_pages/license';
 import { TelemetryPage } from '../_pages/telemetry';
 import { MonitoringPage } from '../_pages/monitoring';
 import { LogsPage } from '../_pages/logs';
@@ -46,8 +48,10 @@ export default function AdminPage() {
     navigateAdmin(`${adminPath(tab)}${url.search}${url.hash}`, { replace: true });
   }, []);
 
-  switch (page ?? 'dashboard') {
-    case 'dashboard': return <DashboardPage />;
+  switch (page) {
+    // The shell moves /admin on to the page that needs the admin, or the
+    // first one, once it knows which (components/admin/admin-status.ts).
+    case null: return <AdminContentSkeleton page={null} />;
     case 'settings': return <SettingsPage />;
     case 'branding': return <BrandingPage />;
     case 'auth': return <AuthPage />;
@@ -59,6 +63,7 @@ export default function AdminPage() {
     case 'org-sharing': return <OrgSharingPage />;
     case 'org-labels': return <OrgLabelsPage />;
     case 'org-proofreading': return <OrgProofreadingPage />;
+    case 'org-team-mailboxes': return <OrgTeamMailboxesPage />;
     case 'org-calendars': return <OrgCalendarsPage />;
     case 'org-notices': return <OrgNoticesPage />;
     case 'org-devices': return <OrgDevicesPage />;
@@ -66,6 +71,7 @@ export default function AdminPage() {
     case 'themes': return detail ? <ExtensionDetailPage key={detail} kind="theme" id={detail} /> : <ThemesPage />;
     case 'marketplace': return detail ? <MarketplaceDetailPage key={detail} slug={detail} /> : <MarketplacePage />;
     case 'version': return <VersionPage />;
+    case 'license': return <LicensePage />;
     case 'telemetry': return <TelemetryPage />;
     case 'monitoring': return <MonitoringPage />;
     case 'logs': return <LogsPage />;

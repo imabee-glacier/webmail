@@ -58,41 +58,15 @@ describe('findUnfilledPlaceholders', () => {
     ]);
   });
 
+  // One case per script, bracket style and word position.
   it.each([
     ['ar', '[أدخل الاسم]'],
-    ['ca', '[El teu nom]'],
-    ['cs', '[Vaše jméno]'],
-    ['da', '[Dit navn]'],
     ['de', '[Unterschrift eintragen]'],
-    ['es', '[Tu nombre]'],
-    ['es', '[Inserte la fecha]'],
-    ['et', '[Teie nimi]'],
-    ['fa', '[نام شما]'],
     ['fr', '[Votre nom]'],
-    ['fr', '[Insérer la date]'],
-    ['he', '[השם שלך]'],
-    ['hu', '[Az Ön neve]'],
-    ['it', '[Il tuo nome]'],
-    ['it', '[Inserisci la data]'],
-    ['ja', '[あなたの名前]'],
     ['ja', '［会社名を入力］'],
-    ['ko', '[귀하의 이름]'],
     ['ko', '[날짜 입력]'],
-    ['lv', '[Jūsu vārds]'],
-    ['mn', '[Таны нэр]'],
-    ['nb', '[Ditt navn]'],
-    ['nl', '[Uw naam]'],
     ['nl', '[Datum invullen]'],
-    ['pl', '[Twoje imię]'],
-    ['pt', '[Seu nome]'],
-    ['ro', '[Numele tău]'],
     ['ru', '[Ваше имя]'],
-    ['ru', '[Укажите дату]'],
-    ['sk', '[Vaše meno]'],
-    ['tr', '[Adınız]'],
-    ['tr', '[Tarih ekleyin]'],
-    ['uk', '[Ваше ім’я]'],
-    ['zh', '[您的姓名]'],
     ['zh', '【插入日期】'],
     ['zh-TW', '[填寫公司名稱]'],
   ])('finds a %s fill-in with that UI language: %s', (locale, fillIn) => {
@@ -138,6 +112,22 @@ describe('findUnfilledPlaceholders', () => {
 
   it('reports a marker in brackets once', () => {
     expect(findUnfilledPlaceholders('', 'Agenda: [TODO]', EN)).toEqual(['[TODO]']);
+  });
+
+  it('finds a template placeholder with a default', () => {
+    expect(findUnfilledPlaceholders('Stay from {{arrival:Sat 13 Feb}}', 'Check-in at {{time:15:00}}.')).toEqual([
+      '{{arrival:Sat 13 Feb}}',
+      '{{time:15:00}}',
+    ]);
+  });
+
+  // The check reads the message's text, where an address in a default is
+  // just "<" and ">".
+  it('finds a template placeholder whose default holds an address', () => {
+    expect(findUnfilledPlaceholders('For {{contact:Jane <jane@x.com>}}', 'Write to {{to:Bob <bob@x.com>}} today.')).toEqual([
+      '{{contact:Jane <jane@x.com>}}',
+      '{{to:Bob <bob@x.com>}}',
+    ]);
   });
 
   it('lists each placeholder once', () => {

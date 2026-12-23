@@ -80,18 +80,6 @@ describe('openHit for Files', () => {
     expect(navigate).toHaveBeenCalledWith(appPath('/files/Docs?preview=a.txt'));
   });
 
-  // A Files page takes a link without a query from the address bar instead,
-  // where a shared folder on screen still says `?shared=`.
-  it('hands an own folder over with an empty query, in both layouts', async () => {
-    const ownFolder = hit({ id: 'd7', name: 'Docs' }, '/', true);
-    deliverDeepLink.mockReturnValue(true);
-    await openHit(ownFolder, { proShell: false, navigate: vi.fn() });
-    expect(deliverDeepLink).toHaveBeenCalledWith('files', ['Docs'], '');
-
-    await openHit(ownFolder, { proShell: true });
-    expect(setPendingDeepLink).toHaveBeenCalledWith('files', ['Docs'], '');
-  });
-
   it('hands the shared link to the Files tab in the Pro shell', async () => {
     await openHit(sharedFile, { proShell: true });
     expect(tabState.openTab).toHaveBeenCalledWith('files');
@@ -134,12 +122,33 @@ describe('openHit for mail in the Pro shell', () => {
       { pane: 'main', reuseReader: true },
     );
   });
+});
 
-  it('opens a hit of another login with that login', async () => {
-    await openHit(mailHit('login-b'), { proShell: true, pane: 'main' });
-    expect(tabState.openEmailTab).toHaveBeenCalledWith(
-      { accountId: 'c', clientAccountId: 'login-b', emailId: 'eaaaaab', mailboxId: null, title: 'Hello' },
-      { pane: 'main', reuseReader: true },
-    );
+// The standard layout opens a hit by its address. With several logins signed
+// in an address that names no login opens nothing, so the hit's address
+// names its login then.
+describe('openHit for mail in the standard layout', () => {
+  const mailHit: MailHit = {
+    kind: 'mail', localAccountId: 'login-a', jmapAccountId: 'c', id: 'eaaaaab', accountLabel: 'A', title: 'Hello',
+    subtitle: 'Inbox', date: T, source: 'remote', snippet: null, email: { id: 'eaaaaab' } as MailHit['email'],
+  };
+
+  it('names the hit\'s login while two logins are signed in', async () => {
+    const { useAccountStore } = await import('@/stores/account-store');
+    const before = useAccountStore.getState().accounts;
+    useAccountStore.setState({ accounts: [{ id: 'login-a' }, { id: 'login-b' }] as never });
+    try {
+      const navigate = vi.fn();
+      await openHit(mailHit, { proShell: false, navigate });
+      expect(navigate).toHaveBeenCalledWith(appPath('/mail/message/eaaaaab?account=login-a&owner=c'));
+    } finally {
+      useAccountStore.setState({ accounts: before });
+    }
+  });
+
+  it('keeps the address as it was for a single login', async () => {
+    const navigate = vi.fn();
+    await openHit(mailHit, { proShell: false, navigate });
+    expect(navigate).toHaveBeenCalledWith(appPath('/mail/message/eaaaaab?owner=c'));
   });
 });

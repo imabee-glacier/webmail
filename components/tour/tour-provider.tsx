@@ -4,8 +4,7 @@ import { createContext, useContext, useState, useCallback, useEffect, type React
 import { useRouter, usePathname } from "@/i18n/navigation";
 import { useAuthStore } from "@/stores/auth-store";
 import { useShallow } from "zustand/react/shallow";
-import { useCalendarStore } from "@/stores/calendar-store";
-import { useWebDAVStore } from "@/stores/webdav-store";
+import { useFileSupportProbe } from "@/lib/file-support-probe";
 import { useSettingsStore } from "@/stores/settings-store";
 import { usePolicyStore } from "@/stores/policy-store";
 import { getTourSteps, isTourStepOnPage, proTabOfTourStep, type TourStep } from "./tour-steps";
@@ -13,7 +12,10 @@ import { useProInterfaceActive } from "@/components/pro/pro-interface-redirect";
 import { useProTabStore } from "@/stores/pro-tab-store";
 import { useIsMobile, useMediaQuery } from "@/hooks/use-media-query";
 import { requestAppCommand } from "@/lib/app-commands";
-import { TourOverlay } from "./tour-overlay";
+import { lazyComponent } from "@/lib/lazy-component";
+
+// Drawn only while a tour runs; its code comes with the first run.
+const TourOverlay = lazyComponent(() => import("./tour-overlay").then((m) => m.TourOverlay));
 
 const TOUR_COMPLETED_KEY = "tour_completed";
 const TOUR_CURRENT_STEP_KEY = "tour_current_step";
@@ -56,9 +58,12 @@ export function TourProvider({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const proActive = useProInterfaceActive();
   const { isDemoMode } = useAuthStore(useShallow((state) => ({ isDemoMode: state.isDemoMode })));
-  const { supportsCalendar } = useCalendarStore(useShallow((state) => ({ supportsCalendar: state.supportsCalendar })));
+  const client = useAuthStore((s) => s.client);
+  const supportsCalendar = client?.supportsCalendars?.() ?? false;
   const calendarEnabled = usePolicyStore((s) => s.isFeatureEnabled('calendarEnabled'));
-  const { supportsWebDAV } = useWebDAVStore(useShallow((state) => ({ supportsWebDAV: state.supportsWebDAV })));
+  const filesEnabled = usePolicyStore((s) => s.isFeatureEnabled('filesEnabled'));
+  // Opening Files probes FileNode once more; a failed probe hides it too.
+  const filesProbe = useFileSupportProbe();
   const tourCompleted = useSettingsStore((s) => s.tourCompleted);
   const showOnboardingOnNewDevices = useSettingsStore((s) => s.showOnboardingOnNewDevices);
   const updateSetting = useSettingsStore((s) => s.updateSetting);
@@ -67,7 +72,6 @@ export function TourProvider({ children }: { children: ReactNode }) {
   const [currentStep, setCurrentStep] = useState(0);
   const [hasCompletedTour, setHasCompletedTour] = useState(false);
 
-  const client = useAuthStore((s) => s.client);
   const contactsEnabled = usePolicyStore((s) => s.isFeatureEnabled('contactsEnabled'));
   const touch = useMediaQuery("(pointer: coarse)");
   const phone = useIsMobile();
@@ -77,7 +81,7 @@ export function TourProvider({ children }: { children: ReactNode }) {
   const allSteps = getTourSteps({
     isDemoMode,
     supportsCalendar: supportsCalendar && calendarEnabled,
-    supportsWebDAV: supportsWebDAV !== false,
+    supportsFiles: (client?.supportsFiles?.() ?? false) && filesEnabled && filesProbe !== false,
     supportsContacts: (client?.supportsContacts?.() ?? false) && contactsEnabled,
     touch,
     phone,

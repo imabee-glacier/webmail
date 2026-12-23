@@ -2,17 +2,29 @@ name: "CI: Perf guard"
 
 # Render passes, component renders and JMAP requests per open / search /
 # folder switch, against a production build with the dev mock's
-# benchmark-sized corpus (scripts/perf-guard). Counts, not timings: they do
-# not drift with runner load, so a failure means the code does more work.
+# benchmark-sized corpus (scripts/perf-guard), and on a second server with
+# the fixture plugins what installed plugins cost: frames started per open,
+# switch and composer, size changes after a frame's first paint, the list
+# not waiting for a slow list hook (plugin-guard.spec.ts). Counts, not
+# timings: they do not drift with runner load, so a failure means the code
+# does more work.
 
 on:
+  # Branches get their run from the pull request, so they don't run twice.
   push:
+    branches: [main]
   pull_request:
 
 # The job builds and runs the checked-out code; a compromised step must not
 # hold a token that can write to the repository.
 permissions:
   contents: read
+
+# A newer push to a pull request replaces its run. Runs on main all finish,
+# so every main commit gets a result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   perf-guard:
@@ -21,19 +33,19 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
       - name: Install Playwright browser
-        run: npx playwright install --with-deps chromium
+        run: bash scripts/install-playwright-browser.sh chromium
 
       # The same bundler the Docker image uses, with the dev mock compiled in.
       - name: Build
@@ -65,3 +77,12 @@ jobs:
         env:
           CI: "true"
         run: npm run test:boot-skeleton-guard
+
+      # lib/pqc in Chromium, which has X-Wing, ML-DSA-65 and Ed25519 natively:
+      # the standards' vectors, native against noble both ways, and the window
+      # handover between this build and the one before X-Wing. No server.
+      - name: Run post-quantum browser check
+        if: success() || failure()
+        env:
+          CI: "true"
+        run: npm run test:pqc-browser

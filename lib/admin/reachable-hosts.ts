@@ -4,6 +4,7 @@ import { isBuiltInHost } from '@/lib/outgoing-hosts';
 import { DEFAULT_RELAY_BASE_URL } from '@/lib/push-relays';
 import { allFeeds } from './company-feeds';
 import { tracingEndpoint } from '@/lib/tracing/config';
+import { parseHttpUrl } from '@/lib/http-url';
 
 /**
  * What stays reachable with "no third-party traffic" on: the hosts the
@@ -25,18 +26,19 @@ export interface ReachableHost {
   side: 'server' | 'browser' | 'both';
   /** Something the admin should know about this line. */
   note?: string;
+  /**
+   * The names inside `kind` and `setIn`, so the admin page can word the line
+   * in the user's language. The other words of a line are fixed and double
+   * as ids.
+   */
+  names?: { plugin?: string; feed?: string; app?: string; scope?: string };
 }
 
 export const USER_ENTERED = 'any address your users enter';
 
 function parse(url: unknown): URL | null {
   if (typeof url !== 'string' || !url.trim()) return null;
-  try {
-    const parsed = new URL(url.trim());
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed : null;
-  } catch {
-    return null;
-  }
+  return parseHttpUrl(url.trim());
 }
 
 export interface ReachableInput {
@@ -53,14 +55,14 @@ export interface ReachableInput {
 }
 
 const BRANDING_KEYS = [
-  'faviconUrl', 'pwaIconUrl', 'pwaScreenshotMobileUrl', 'pwaScreenshotDesktopUrl',
+  'faviconUrl', 'pwaIconUrl', 'notificationBadgeUrl', 'pwaScreenshotMobileUrl', 'pwaScreenshotDesktopUrl',
   'appLogoLightUrl', 'appLogoDarkUrl', 'loginLogoLightUrl', 'loginLogoDarkUrl',
 ] as const;
 
 export function listReachableHosts({ get, policy, env, buildRelayUrl = DEFAULT_RELAY_BASE_URL, plugins = [] }: ReachableInput): ReachableHost[] {
   const out: ReachableHost[] = [];
   const seen = new Set<string>();
-  const add = (kind: string, url: unknown, setIn: string, side: ReachableHost['side'], note?: string) => {
+  const add = (kind: string, url: unknown, setIn: string, side: ReachableHost['side'], note?: string, names?: ReachableHost['names']) => {
     const parsed = parse(url);
     // A built-in host listed here would be off in the mode anyway; leaving
     // it out keeps the list to what really stays reachable.
@@ -69,12 +71,14 @@ export function listReachableHosts({ get, policy, env, buildRelayUrl = DEFAULT_R
     const key = `${kind}|${host}`;
     if (seen.has(key)) return;
     seen.add(key);
-    out.push({ kind, host, origin: parsed.origin, setIn, side, ...(note ? { note } : {}) });
+    out.push({ kind, host, origin: parsed.origin, setIn, side, ...(note ? { note } : {}), ...(names ? { names } : {}) });
   };
 
   add('JMAP server', get('jmapServerUrl'), 'JMAP_SERVER_URL', 'both');
+  if (get('jmapServerUrl')) add('JMAP server (internal)', get('jmapInternalServerUrl'), 'JMAP_INTERNAL_SERVER_URL', 'server');
   for (const server of parseJmapServers(get('jmapServers'))) {
     add('JMAP server', server.url, `JMAP_SERVERS (${server.label})`, 'both');
+    add('JMAP server (internal)', server.internalUrl, `JMAP_SERVERS (${server.label})`, 'server');
     add('OAuth issuer', server.oauth?.issuerUrl, `JMAP_SERVERS (${server.label})`, 'both');
     add('OAuth issuer', server.oauth?.endSessionUrl, `JMAP_SERVERS (${server.label})`, 'browser');
   }
@@ -97,13 +101,19 @@ export function listReachableHosts({ get, policy, env, buildRelayUrl = DEFAULT_R
   add('Extension directory', get('extensionDirectoryUrl'), 'EXTENSION_DIRECTORY_URL', 'server');
   // Company calendars of Everyone and of every scope: this server fetches
   // them (app/api/fetch-ical by feed id), whatever the switch says.
-  for (const feed of allFeeds(policy)) add('Company calendar', feed.url, `Organisation > Calendars (${feed.name})`, 'server');
+  for (const feed of allFeeds(policy)) add('Company calendar', feed.url, `Users > Calendars (${feed.name})`, 'server', undefined, { feed: feed.name });
   // A plugin's server the admin entered (a company link check): this server
   // proxies its requests (app/api/plugin-proxy).
   for (const plugin of plugins) {
-    for (const origin of plugin.origins) add(`Plugin ${plugin.name}`, origin, "The plugin's admin page", 'server');
+    for (const origin of plugin.origins) add(`Plugin ${plugin.name}`, origin, "The plugin's admin page", 'server', undefined, { plugin: plugin.name });
   }
-  for (const app of policy.defaultSidebarApps ?? []) add('Sidebar app', app?.url, `Features and settings > Default sidebar apps (${app?.name ?? ''})`, 'browser');
+  for (const app of policy.defaultSidebarApps ?? []) add('Sidebar app', app?.url, `Features and settings > Default sidebar apps (${app?.name ?? ''})`, 'browser', undefined, { app: app?.name ?? '' });
+  for (const scope of policy.scopes ?? []) {
+    for (const app of scope?.policy?.defaultSidebarApps ?? []) {
+      add('Sidebar app', app?.url, `Features and settings > Default sidebar apps, ${scope.label} (${app?.name ?? ''})`, 'browser', undefined,
+        { app: app?.name ?? '', scope: scope.label });
+    }
+  }
   add('Document editor (WOPI)', get('wopiClientUrl'), 'WOPI_CLIENT_URL', 'both');
   add('Translation (LibreTranslate)', env.LIBRETRANSLATE_URL, 'LIBRETRANSLATE_URL', 'server');
   // Only when an admin set it; browsers and this server send error reports there.

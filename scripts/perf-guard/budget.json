@@ -1,22 +1,22 @@
 {
   "open": {
-    "commits": 6,
-    "renders": 630,
+    "commits": 5,
+    "renders": 355,
     "requests": 1
   },
   "search": {
-    "commits": 9,
-    "renders": 513,
+    "commits": 8,
+    "renders": 380,
     "requests": 2
   },
   "folder (first visit)": {
-    "commits": 7,
-    "renders": 591,
+    "commits": 6,
+    "renders": 360,
     "requests": 2
   },
   "folder (revisit)": {
-    "commits": 3,
-    "renders": 337,
-    "requests": 1
+    "commits": 2,
+    "renders": 245,
+    "requests": 0
   }
 }

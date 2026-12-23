@@ -11,7 +11,9 @@
       "totp_required": "Ihr Konto braucht zur Anmeldung einen zweiten Code. Öffnen Sie Ihre Authenticator-App und geben Sie unten den 6-stelligen Code ein.",
       "totp_invalid": "Dieser Code ist falsch oder zu alt. Geben Sie den Code ein, den Ihre Authenticator-App gerade anzeigt.",
       "oauth_discovery_failed": "Die Anmeldung über Ihre Organisation funktioniert gerade nicht. Versuchen Sie es später noch einmal oder fragen Sie Ihre Administration.",
-      "token_exchange_failed": "Passwort und Code sind richtig, aber der Mailserver hat diese App nicht hereingelassen. Bitten Sie Ihre Administration, die Anmelde-Einstellungen für diese App zu prüfen."
+      "oauth_issuer_mismatch": "Die Anmeldung über Ihre Organisation ist nicht richtig eingerichtet. Bitte sagen Sie Ihrer Administration Bescheid.",
+      "token_exchange_failed": "Passwort und Code sind richtig, aber der Mailserver hat diese App nicht hereingelassen. Bitten Sie Ihre Administration, die Anmelde-Einstellungen für diese App zu prüfen.",
+      "login_refused": "Der Mailserver hat diese App nicht hereingelassen. Ihren Code hat er nicht geprüft. Bitten Sie Ihre Administration, die Anmelde-Einstellungen für diese App zu prüfen."
     },
     "token_hint": "Manche Mailanbieter geben Ihnen ein Token statt eines Passworts. Erstellen Sie es in den Einstellungen Ihres Mailanbieters, kopieren Sie es und fügen Sie es hier ein.",
     "config_error": {
@@ -33,12 +35,6 @@
     "max_message": "Ihre Organisation meldet Sie {hours, plural, one {# Stunde} other {# Stunden}} nach der Anmeldung ab. In {seconds, plural, one {# Sekunde} other {# Sekunden}} werden Sie abgemeldet. E-Mails, die Sie gerade schreiben, werden als Entwurf gespeichert.",
     "reason_max": "Sie wurden abgemeldet, weil Sie {hours, plural, one {# Stunde} other {# Stunden}} angemeldet waren. Länger erlaubt es Ihre Organisation nicht.",
     "drafts_not_saved": "Einige E-Mails, die Sie geschrieben haben, konnten nicht als Entwurf gespeichert werden."
-  },
-  "totp_reauth": {
-    "title": "Neuen Code eingeben",
-    "description": "Ihr letzter Code gilt nicht mehr. Öffnen Sie Ihre Authenticator-App und geben Sie den neuen Code ein, um weiterzumachen.",
-    "oauth_hint": "Diese Abfrage kommt immer wieder. Ihre Administration kann das abstellen, indem sie eine andere Anmeldeart (OAuth) einschaltet.",
-    "code_label": "Code aus Ihrer Authenticator-App"
   },
   "email_list": {
     "permanent_delete_confirm_message": "Diese E-Mail wird endgültig gelöscht. Sie können sie nicht zurückholen.",
@@ -108,10 +104,6 @@
     "copy_failed": "Kopieren hat nicht geklappt. Versuchen Sie es noch einmal.",
     "move_error": "Die E-Mails konnten nicht in diesen Ordner verschoben werden. Versuchen Sie es noch einmal.",
     "tag_failed": "Das Label konnte nicht hinzugefügt werden. Versuchen Sie es noch einmal.",
-    "identity_create_failed": "Die Absenderadresse konnte nicht hinzugefügt werden: {error}",
-    "identity_update_failed": "Die Absenderadresse konnte nicht geändert werden: {error}",
-    "identity_delete_failed": "Die Absenderadresse konnte nicht gelöscht werden: {error}",
-    "identity_unauthorized": "Sie dürfen von dieser E-Mail-Adresse nicht senden. Fragen Sie Ihre Administration, wenn Sie sie brauchen.",
     "vacation_save_failed": "Ihre automatische Antwort konnte nicht gespeichert werden. Versuchen Sie es noch einmal.",
     "filters_save_failed": "Ihre Filterregeln konnten nicht gespeichert werden. Versuchen Sie es noch einmal.",
     "export_email_error": "Die E-Mail konnte nicht als Datei gespeichert werden. Versuchen Sie es noch einmal.",
@@ -175,8 +167,6 @@
       },
       "show_folder_total_count": {
         "description": "Zeigen, wie viele E-Mails ein Ordner oder Label insgesamt hat, neben der Zahl der ungelesenen."
-      },
-      "favicon_unread_badge": {
       },
       "show_shared_mail_accounts": {
         "description": "Die Ordner von Postfächern, die andere mit Ihnen teilen, in der Ordnerliste unter „Geteilt“ zeigen. Schalten Sie das aus, um alle auszublenden, oder blenden Sie unten einzelne Konten aus. Kalender und Kontakte bleiben."
@@ -254,7 +244,7 @@
     },
     "email_behavior": {
       "inbox_type": {
-        "description": "Bei „Ungelesene zuerst“ stehen Ihre 25 neuesten ungelesenen E-Mails oben im Posteingang"
+        "description": "Bei „Ungelesene zuerst“ stehen Ihre neuesten ungelesenen E-Mails oben im Posteingang"
       },
       "clear_search_on_folder_change": {
         "description": "Wenn Sie einen anderen Ordner öffnen, endet Ihre Suche und Sie sehen den ganzen Ordner. Ist das aus, sucht die Suche im neuen Ordner weiter."
@@ -353,9 +343,23 @@
       "mention_adds_recipient": {
         "description": "Wenn Sie @ tippen, können Sie auch Personen aus Ihren Kontakten wählen. Sind sie noch keine Empfänger, werden sie zur E-Mail hinzugefügt."
       },
+      "shared_sent_recipients": {
+        "description": "Wenn Sie von der Adresse eines geteilten Postfachs senden, bekommen Sie auch Vorschläge für Personen, an die dieses Postfach Mails geschickt hat. Um sie zu finden, schaut die App bei der Anmeldung in die neuesten Mails im Ordner Gesendet jedes geteilten Postfachs."
+      },
+      "collect_recipient_addresses": {
+        "description": "Wenn Sie jemandem schreiben, der nicht in Ihren Kontakten steht, merkt sich die App die Adresse im Adressbuch „Collected Addresses“. Beim nächsten Schreiben wird sie Ihnen vorgeschlagen. Schalten Sie das aus, kommen keine neuen Adressen dazu. Die vorhandenen können Sie unter Kontakte löschen."
+      },
       "hide_inline_image_attachments": {
         "label": "Bilder im Text nicht als Anhang zeigen",
         "description": "Bilder, die zum Text der E-Mail gehören, stehen nicht noch einmal in der Liste der Anhänge"
+      },
+      "attachment_actions": {
+        "label": "Knöpfe an Anhängen",
+        "description": "Wählen Sie, welche Knöpfe Sie an einer Datei über der Nachricht sehen. Mit einem Klick auf die Datei öffnen Sie sie weiter",
+        "download": "Herunterladen",
+        "save_to_files": "In Dateien speichern",
+        "rename": "Umbenennen",
+        "copy_as_file": "Als Datei kopieren"
       },
       "attachment_image_previews": {
         "description": "Kleine Vorschaubilder von angehängten Bildern statt eines Datei-Symbols zeigen"
@@ -448,7 +452,6 @@
         "label": "E-Mails verschlüsselt speichern",
         "description": "Der Server speichert Ihre E-Mails verschlüsselt. Nur Ihr Schlüssel kann sie wieder lesbar machen.",
         "error": "Die Verschlüsselung konnte nicht geändert werden. Versuchen Sie es noch einmal.",
-        "algorithm_label": "Art der Verschlüsselung",
         "encrypt_on_append": "Auch E-Mails verschlüsseln, die Apps in Ihr Postfach legen",
         "allow_spam_training": "Den Spamfilter aus neuen E-Mails lernen lassen, bevor sie verschlüsselt werden",
         "disable_message": "Ab jetzt speichert der Server neue E-Mails ohne Verschlüsselung."
@@ -475,11 +478,6 @@
       }
     },
     "identities": {
-      "description": "Die E-Mail-Adressen, von denen Sie senden können",
-      "identities_count": {
-        "label": "Ihre Absenderadressen",
-        "description": "Adressen, von denen Sie E-Mails senden können"
-      },
       "sub_addressing": {
         "label": "Adressen mit Stichwort",
         "description": "Hängen Sie ein Stichwort an Ihre Adresse, etwa user+shop@domain.com. E-Mails daran kommen trotzdem bei Ihnen an, und Sie können sie nach dem Stichwort sortieren."
@@ -610,7 +608,6 @@
       "not_supported": "Ihr Mailserver kann keine Filterregeln nutzen.",
       "match_all": "Alle Bedingungen müssen zutreffen",
       "match_any": "Eine Bedingung genügt",
-      "stop_processing": "Die Regeln darunter nicht mehr prüfen",
       "condition_fields": {
         "header": "Andere Kopfzeile",
         "body": "Text der E-Mail"
@@ -623,7 +620,6 @@
       "header_name": "Name der Kopfzeile",
       "opaque_warning": "Diese Regeln wurden in einer anderen App geändert. Sie können sie hier nur als Code bearbeiten.",
       "open_sieve_editor": "Regeln als Code bearbeiten (Sieve)",
-      "expanded_view_description": "Jede Regel mit allen Bedingungen und Aktionen zeigen",
       "reset_warning": "Damit werden alle Ihre jetzigen Regeln gelöscht und Sie fangen ohne Regeln neu an.",
       "validation_empty_conditions": "Fügen Sie mindestens eine Bedingung hinzu und füllen Sie ihren Wert aus",
       "validation_empty_actions": "Fügen Sie mindestens eine Aktion hinzu",
@@ -640,10 +636,8 @@
         "validation_failed": "Der Code konnte nicht geprüft werden. Versuchen Sie es noch einmal."
       },
       "managed_by_tooltip": "{source} verwaltet das. Ändern Sie es in dieser App oder bearbeiten Sie die Regeln als Code.",
-      "apply_existing_unsupported": "Nur manche Regeln können auch für E-Mails laufen, die schon da sind: Regeln, die Absender, Empfänger, Betreff oder Kopfzeilen prüfen und die verschieben, kopieren, als gelesen markieren, mit Stern markieren oder mit Label versehen.",
       "period_hint": "Die Regel gilt für E-Mails, die in dieser Zeit ankommen. Lassen Sie ein Feld leer, wenn es keinen Start oder kein Ende gibt.",
-      "validation_period_invalid": "Geben Sie ein Datum mit Uhrzeit ein oder lassen Sie das Feld leer",
-      "apply_existing_period": "Eine Regel mit Zeitraum gilt nur für E-Mails, die in dieser Zeit ankommen. Deshalb kann sie nicht für E-Mails laufen, die schon da sind."
+      "validation_period_invalid": "Geben Sie ein Datum mit Uhrzeit ein oder lassen Sie das Feld leer"
     },
     "templates": {
       "description": "Speichern Sie E-Mails, die Sie oft schreiben, und nutzen Sie sie wieder. Sie können Lücken haben, die Sie jedes Mal ausfüllen.",
@@ -680,15 +674,8 @@
     "settings_error_description": "Ihre Einstellungen konnten nicht geladen werden. Was Sie jetzt ändern, wird vielleicht nicht gespeichert."
   },
   "identities": {
-    "delete_confirm": "Diese Absenderadresse löschen? Das können Sie nicht rückgängig machen.",
-    "cannot_delete": "Diese Absenderadresse können Sie nicht löschen",
     "validation_errors": {
       "invalid_emails": "Diese E-Mail-Adressen sind nicht richtig: {emails}"
-    },
-    "form": {
-      "email_invalid": "Geben Sie eine richtige E-Mail-Adresse ein",
-      "email_immutable": "Die E-Mail-Adresse können Sie nach dem Hinzufügen nicht mehr ändern",
-      "signature_byte_limit_reached": "Die Signatur ist zu lang für den Server"
     },
     "sub_address": {
       "invalid_tag": "Verwenden Sie im Stichwort nur Buchstaben, Ziffern und Bindestriche (-)"
@@ -756,5 +743,8 @@
   },
   "recover_deleted": {
     "load_failed": "Gelöschte E-Mails konnten nicht geladen werden. Versuchen Sie es noch einmal."
+  },
+  "mail_p3_conv": {
+    "sidebar_account_switcher_description": "Die Kontoliste über den Ordnern zeigen. Ausgeschaltet wechseln Sie das Konto über Ihr Bild in der linken Leiste."
   }
 }

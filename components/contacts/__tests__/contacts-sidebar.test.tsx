@@ -118,7 +118,17 @@ describe('ContactsSidebar - set default address book', () => {
     expect(screen.queryByText('address_books.set_default')).not.toBeInTheDocument();
   });
 
-  it('hides it for a book shared from another account', () => {
+  it('offers a writable shared book', () => {
+    const writable = { ...books[2], myRights: { mayWrite: true } } as AddressBook;
+    const choose = vi.fn();
+    render(<ContactsSidebar groups={[]} individuals={[]} addressBooks={[writable]} activeCategory="all"
+      onSelectCategory={vi.fn()} onCreateGroup={vi.fn()} onCreateContact={vi.fn()} onSetDefaultAddressBook={choose} />);
+    fireEvent.contextMenu(screen.getByText('Team'));
+    fireEvent.click(screen.getByText('address_books.set_default'));
+    expect(choose).toHaveBeenCalledWith(writable);
+  });
+
+  it('hides it without write permission on a shared book', () => {
     renderBooksSidebar();
     fireEvent.contextMenu(screen.getByText('Team'));
 
@@ -175,5 +185,177 @@ describe('ContactsSidebar — row menus without a right-click', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// The ⋮ of an address book, group or category row says whether its menu is
+// open, as the head's "+" and the menu buttons in Files' header do.
+describe('ContactsSidebar - row menu buttons say when their menu is open', () => {
+  const carol = {
+    id: 'c1',
+    addressBookIds: {},
+    name: { full: 'Carol' },
+    keywords: { Friends: true },
+  } as unknown as ContactCard;
+
+  function renderAll() {
+    render(
+      <ContactsSidebar
+        groups={[group]}
+        individuals={[carol]}
+        addressBooks={books.slice(0, 2)}
+        activeCategory="all"
+        onSelectCategory={vi.fn()}
+        onCreateGroup={vi.fn()}
+        onCreateContact={vi.fn()}
+        onEditGroup={vi.fn()}
+        onDeleteGroup={vi.fn()}
+        onRenameKeyword={vi.fn()}
+        onDeleteKeyword={vi.fn()}
+        onSetDefaultAddressBook={vi.fn()}
+      />,
+    );
+  }
+  const dots = (name: string) => within(screen.getByText(name).closest('div')!).getByRole('button', { name: 'row_actions' });
+
+  for (const name of ['Work', 'Team', 'Friends']) {
+    it(`${name}: false at rest, true while its menu is open, false again once it closes`, () => {
+      renderAll();
+      expect(dots(name)).toHaveAttribute('aria-haspopup', 'menu');
+      expect(dots(name)).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.click(dots(name));
+      expect(screen.getByRole('menu')).toBeInTheDocument();
+      expect(dots(name)).toHaveAttribute('aria-expanded', 'true');
+      // Only that row's.
+      for (const other of ['Personal', 'Work', 'Team', 'Friends'].filter((n) => n !== name)) {
+        expect(dots(other)).toHaveAttribute('aria-expanded', 'false');
+      }
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(dots(name)).toHaveAttribute('aria-expanded', 'false');
+    });
+  }
+
+  it('says so when the menu was opened by a right-click too', () => {
+    renderAll();
+    fireEvent.contextMenu(screen.getByText('Work'));
+    expect(dots('Work')).toHaveAttribute('aria-expanded', 'true');
+  });
+});
+
+// iOS writes an empty CATEGORIES: line, which the server keeps as "": true.
+describe('ContactsSidebar — blank categories', () => {
+  it('lists no blank category and counts such a card as uncategorized', () => {
+    const blankOnly = { id: 'b1', addressBookIds: {}, name: { full: 'Ann' }, keywords: { '': true } } as unknown as ContactCard;
+    const withFriends = { id: 'b2', addressBookIds: {}, name: { full: 'Ben' }, keywords: { ' ': true, Friends: true } } as unknown as ContactCard;
+    render(
+      <ContactsSidebar
+        groups={[]}
+        individuals={[blankOnly, withFriends]}
+        addressBooks={[]}
+        activeCategory="all"
+        onSelectCategory={vi.fn()}
+        onCreateGroup={vi.fn()}
+        onCreateContact={vi.fn()}
+        onEditGroup={vi.fn()}
+        onDeleteGroup={vi.fn()}
+      />,
+    );
+    const noCategory = screen.getByText('no_category').closest('button')!;
+    expect(noCategory).toHaveTextContent('1');
+    // The section holds its header, "No category" and one row per category.
+    const section = noCategory.parentElement!;
+    expect(section.children).toHaveLength(3);
+    expect(within(section).getByText('Friends')).toBeInTheDocument();
+  });
+});
+
+describe('ContactsSidebar — categories section', () => {
+  it('leaves the section out while no contact has a category', () => {
+    const plain = { id: 'p1', addressBookIds: {}, name: { full: 'Ann' } } as unknown as ContactCard;
+    render(
+      <ContactsSidebar
+        groups={[]}
+        individuals={[plain]}
+        addressBooks={[]}
+        activeCategory="all"
+        onSelectCategory={vi.fn()}
+        onCreateGroup={vi.fn()}
+        onCreateContact={vi.fn()}
+        onEditGroup={vi.fn()}
+        onDeleteGroup={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText('detail.categories')).not.toBeInTheDocument();
+    expect(screen.queryByText('no_category')).not.toBeInTheDocument();
+  });
+});
+
+// The headings that fold a part of the Contacts sidebar (Address books, Groups,
+// Categories, a shared account's books) are buttons. Each says whether its
+// part is open (aria-expanded), as the same headings do in Mail, Calendar and
+// Files, so a screen reader hears the state and a theme can read it.
+
+// Categories shows only once a contact has one.
+const tagged = {
+  id: 'c1',
+  kind: 'individual',
+  name: { full: 'Alice' },
+  keywords: { Friends: true },
+} as unknown as ContactCard;
+
+const sectionBooks: AddressBook[] = [
+  { id: 'ab-1', name: 'Personal', isDefault: true },
+  { id: 'ab-2', name: 'Work' },
+  { id: 'ab-3', name: 'Shared book', isShared: true, accountId: 'account-2', accountName: 'Team account' },
+];
+
+function renderSectionSidebar() {
+  render(
+    <ContactsSidebar
+      groups={[group]}
+      individuals={[tagged]}
+      addressBooks={sectionBooks}
+      activeCategory="all"
+      onSelectCategory={vi.fn()}
+      onCreateGroup={vi.fn()}
+      onCreateContact={vi.fn()}
+    />,
+  );
+}
+
+const heading = (text: string) => screen.getByText(text).closest('button')!;
+
+describe('ContactsSidebar: section headings say whether they are open', () => {
+  // What is folded is remembered in this browser.
+  beforeEach(() => localStorage.clear());
+
+  it.each([
+    ['address_books.title', 'Work'],
+    ['tabs.groups', 'Team'],
+    ['address_books.shared_prefix', 'Shared book'],
+  ])('%s is expanded, and collapsed after a click, then expanded again', (label, row) => {
+    renderSectionSidebar();
+    const toggle = heading(label);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(row)).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(heading(label)).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText(row)).not.toBeInTheDocument();
+
+    fireEvent.click(heading(label));
+    expect(heading(label)).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(row)).toBeInTheDocument();
+  });
+
+  it('Categories says so too', () => {
+    renderSectionSidebar();
+    const toggle = heading('detail.categories');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('Friends')).toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(heading('detail.categories')).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Friends')).not.toBeInTheDocument();
   });
 });

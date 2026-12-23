@@ -1,21 +1,21 @@
 "use client";
 
+import { EventDateTime } from "./event-date-time";
 import { useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect } from "react";
 import { useTranslations, useLocale } from "next-intl";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
+import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
+import { useOutsidePress } from "@/hooks/use-dismiss";
 import { IconButton } from "@/components/ui/icon-button";
 import { LinkifiedText } from "@/components/ui/linkified-text";
 import {
-  X, Clock, MapPin, Video, Users, Repeat, Bell, AlignLeft,
-  Pencil, Trash2, Copy, CopyPlus, Send, Check, MoreVertical, Printer, Calendar as CalendarIcon,
+  X, MapPin, Video, Users, Repeat, Bell, AlignLeft,
+  Pencil, Trash2, Copy, CopyPlus, Check, MoreVertical, Printer, Calendar as CalendarIcon, Save, Tag,
 } from "@/components/icons";
-import { format, isSameDay } from "date-fns";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import type { CalendarEvent, Calendar, CalendarParticipant } from "@/lib/jmap/types";
-import { parseDuration, getEventColor } from "./event-card";
-import { getEventDisplayEndDate, getEventEndDate, getEventStartDate } from "@/lib/calendar-utils";
-import { eventZonedTimes, zonedTimesText } from "@/lib/event-time-zone";
+import { getEventColor } from "@/lib/calendar-event-color";
 import { buildRecurrenceSummary } from "./recurrence-editor";
 import { formatEventAlertsLabel } from "./alert-list-editor";
 import {
@@ -28,17 +28,22 @@ import { useCalendarLocale } from "@/hooks/use-calendar-locale";
 import { useContactNameResolver } from "@/hooks/use-contact-name-resolver";
 import { findMeetingLink, locationAction, mapsUrl, primaryLocationName } from "@/lib/event-links";
 import { descriptionAsText } from "@/lib/calendar-description";
+import { contactKeywordNames } from "@/lib/contacts/keywords";
 import { useNoThirdPartyTraffic } from "@/hooks/use-third-party-mode";
+import { useSettingsStore } from "@/stores/settings-store";
 import { PluginSlot } from "@/components/plugins/plugin-slot";
+import { PluginEventActions } from "@/components/calendar/plugin-event-actions";
 import { eventToView } from "@/lib/plugin-projection";
 import { ParticipantStatusBadge } from "./rsvp-buttons";
 import { AnswerBars, useAnswerView } from "./answer-bars";
 import type { AnswerTarget } from "@/lib/calendar-delegate";
-import { isEditableEventTarget } from "@/lib/keyboard";
+import { isEditableEventTarget, shortcutKey } from "@/lib/keyboard";
 import { isSingleKeyShortcutOff } from "@/lib/single-key-shortcuts";
 import { useCvdColor } from "@/hooks/use-cvd-color";
 import { gateLinkClick } from "@/lib/plugin-hook-result";
 import { useCollectionNames } from "@/hooks/use-collection-names";
+import { eventAttachments } from "@/lib/calendar-attachments";
+import { EventAttachmentsRow, useEventAttachmentDownload } from "./event-attachments";
 
 interface EventDetailPopoverProps {
   event: CalendarEvent;
@@ -79,7 +84,7 @@ function maxPopoverHeight(): number {
   return Math.max(0, Math.min(MAX_HEIGHT, window.innerHeight - 2 * VIEWPORT_MARGIN));
 }
 
-function computePosition(
+export function computePosition(
   anchorRect: DOMRect,
   popoverHeight: number
 ): { top: number; left: number } {
@@ -108,26 +113,122 @@ function computePosition(
   }
 
   const aboveTop = anchorRect.top - POPOVER_GAP - clampedHeight;
+  if (aboveTop >= VIEWPORT_MARGIN) {
+    return { top: aboveTop, left: clampLeft(anchorRect.left) };
+  }
+
+  // No room on any side: an event as wide as the day view, in the middle of
+  // the window. Lie over its far end, level with it, so its title and the
+  // toolbar above the grid stay visible.
+  const rtl = document.documentElement.dir === "rtl";
   return {
-    top: Math.max(VIEWPORT_MARGIN, aboveTop),
-    left: clampLeft(anchorRect.left),
+    top: clampTop(anchorRect.top),
+    left: clampLeft(rtl ? anchorRect.left + POPOVER_GAP : anchorRect.right - POPOVER_WIDTH - POPOVER_GAP),
   };
 }
 
-/** "1 hr 30 min", "1 Std. 30 Min.": the language's own short units (pim-p2-19). */
-export function formatDurationDisplay(minutes: number, locale: string): string {
-  const unit = (value: number, name: "hour" | "minute") => {
-    try {
-      return new Intl.NumberFormat(locale, { style: "unit", unit: name, unitDisplay: "short" }).format(value);
-    } catch {
-      return `${value}${name === "hour" ? "h" : "min"}`;
-    }
-  };
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (h === 0) return unit(m, "minute");
-  if (m === 0) return unit(h, "hour");
-  return `${unit(h, "hour")} ${unit(m, "minute")}`;
+/**
+ * The description, cut to a few lines with a toggle when it is longer. Runs
+ * of blank lines (common in forwarded meeting invitations) show as one.
+ */
+function EventDescription({ text, showMore, showLess }: { text: string; showMore: string; showLess: string }) {
+  const shown = useMemo(() => text.replace(/\n[ \t]*(\n[ \t]*)+\n/g, "\n\n"), [text]);
+  const ref = useRef<HTMLParagraphElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && !expanded) setOverflows(el.scrollHeight > el.clientHeight + 1);
+  }, [shown, expanded]);
+  return (
+    <div className="min-w-0 flex-1">
+      <p ref={ref} dir="auto" className={cn("text-sm text-muted-foreground whitespace-pre-line break-words", !expanded && "line-clamp-8")}>
+        <LinkifiedText text={shown} />
+      </p>
+      {(overflows || expanded) && (
+        <button type="button" onClick={() => setExpanded(v => !v)} aria-expanded={expanded} className="mt-1 text-xs font-medium text-primary hover:underline">
+          {expanded ? showLess : showMore}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** An event's categories (JSCalendar keywords, #1820) as chips; nothing when it has none. */
+export function EventCategories({ keywords }: { keywords: CalendarEvent["keywords"] }) {
+  const t = useTranslations("contacts.detail");
+  const names = contactKeywordNames(keywords ?? undefined);
+  if (names.length === 0) return null;
+  return (
+    <div className="flex items-start gap-2.5" data-testid="event-categories">
+      <Tag className="w-4 h-4 text-muted-foreground mt-0.5 flex-shrink-0" aria-hidden="true" />
+      <ul className="flex flex-wrap gap-1.5 min-w-0" aria-label={t("categories")}>
+        {names.map((name) => (
+          <li key={name} dir="auto" className="px-2 py-0.5 rounded-full text-xs bg-primary/10 text-primary border border-primary/20 break-words">
+            {name}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** How many participants the popover lists before the "+N more" button. */
+const PARTICIPANTS_SHOWN = 5;
+
+/**
+ * The first participants, with a "+N more" button that opens the whole list
+ * in place (#1940). A long list scrolls inside its own box.
+ */
+function EventParticipantList({
+  participants,
+  organizerRole,
+  optionalRole,
+  moreLabel,
+  showLess,
+}: {
+  participants: ReturnType<typeof getParticipantList>;
+  organizerRole: string;
+  optionalRole: string;
+  moreLabel: (count: number) => string;
+  showLess: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const hidden = participants.length - PARTICIPANTS_SHOWN;
+  const shown = expanded || hidden <= 0 ? participants : participants.slice(0, PARTICIPANTS_SHOWN);
+  return (
+    <>
+      <ul
+        data-testid="event-popover-participants"
+        className={cn("mt-1 space-y-0.5", expanded && hidden > 0 && "max-h-48 overflow-y-auto pe-1")}
+      >
+        {shown.map((p) => (
+          <li key={p.id} className="flex items-center justify-between gap-2 text-xs">
+            <span dir="auto" className="truncate text-foreground" title={p.email}>
+              {p.name || p.email}
+              {p.isOrganizer && (
+                <span className="text-muted-foreground ms-1">({organizerRole})</span>
+              )}
+              {p.optional && (
+                <span className="text-muted-foreground ms-1">({optionalRole})</span>
+              )}
+            </span>
+            <ParticipantStatusBadge status={p.status} className="text-[0.625rem]" />
+          </li>
+        ))}
+      </ul>
+      {hidden > 0 && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="mt-0.5 text-xs font-medium text-primary hover:underline"
+        >
+          {expanded ? showLess : moreLabel(hidden)}
+        </button>
+      )}
+    </>
+  );
 }
 
 function getRecurrenceLabel(event: CalendarEvent, t: ReturnType<typeof useTranslations>, locale: string): string | null {
@@ -135,7 +236,15 @@ function getRecurrenceLabel(event: CalendarEvent, t: ReturnType<typeof useTransl
   return buildRecurrenceSummary(event.recurrenceRules[0], t, locale);
 }
 
-export function EventDetailPopover({
+/**
+ * Keyed by the event: the card stays open when another event is opened from
+ * it, and the note typed into it belongs to the event it was typed for.
+ */
+export function EventDetailPopover(props: EventDetailPopoverProps) {
+  return <EventDetailCard key={props.event.id} {...props} />;
+}
+
+function EventDetailCard({
   event,
   calendar,
   anchorRect,
@@ -174,26 +283,18 @@ export function EventDetailPopover({
   const resolveContactName = useContactNameResolver();
 
   const color = paint(getEventColor(event, calendar));
-  const startDate = getEventStartDate(event);
-  const durationMinutes = parseDuration(event.duration);
-  const endDate = getEventEndDate(event);
-  const displayEndDate = getEventDisplayEndDate(event);
-  const isMultiDay = !isSameDay(startDate, displayEndDate);
-  // An event on another zone's clock shows its own times too (pim-2).
-  const zoned = eventZonedTimes(event, startDate, endDate);
-  const zonedText = zoned
-    ? zonedTimesText(zoned, startDate, endDate, timeFormat === "12h" ? "h:mm a" : "HH:mm", locale)
-    : null;
-
   const locationName = useMemo(() => primaryLocationName(event) ?? null, [event]);
   // Re-computes the location link once the config is known (#903).
   const noThirdParty = useNoThirdPartyTraffic();
+  const mapsProvider = useSettingsStore((s) => s.mapsProvider);
 
   // Invitations (Teams above all) leave virtualLocations empty and bury the
   // join URL in the description; surface it as the meeting link anyway.
   const meeting = useMemo(() => findMeetingLink(event), [event]);
   const pluginProps = useMemo(() => ({ event: eventToView(event) }), [event]);
   const description = useMemo(() => descriptionAsText(event), [event]);
+  const attachments = useMemo(() => eventAttachments(event), [event]);
+  const downloadAttachment = useEventAttachmentDownload(event);
   const virtualLocation = meeting?.uri ?? null;
 
   // A URL opens as a link, a location that only names the service joins the
@@ -202,25 +303,14 @@ export function EventDetailPopover({
     if (!locationName) return null;
     const action = locationAction(locationName, meeting);
     if (action.kind === "url") return action.uri;
-    // No Google Maps link while third-party traffic is off (#903).
-    return noThirdParty ? null : mapsUrl(action.query);
-  }, [locationName, meeting, noThirdParty]);
-  const [locationCopied, setLocationCopied] = useState(false);
-  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (copiedTimer.current) clearTimeout(copiedTimer.current);
-  }, []);
+    // No maps link while third-party traffic is off (#903).
+    return noThirdParty ? null : mapsUrl(action.query, mapsProvider);
+  }, [locationName, meeting, noThirdParty, mapsProvider]);
+  const { copied: locationCopied, copy: copyText } = useCopyToClipboard(1500);
+  // A refused copy (insecure context or permission) changes nothing here.
   const copyLocation = useCallback(async () => {
-    if (!locationName) return;
-    try {
-      await navigator.clipboard.writeText(locationName);
-      setLocationCopied(true);
-      if (copiedTimer.current) clearTimeout(copiedTimer.current);
-      copiedTimer.current = setTimeout(() => setLocationCopied(false), 1500);
-    } catch {
-      // clipboard refused (insecure context or permission) - nothing to do
-    }
-  }, [locationName]);
+    if (locationName) await copyText(locationName);
+  }, [locationName, copyText]);
 
   const participants = useMemo(
     () => getParticipantList(event, { resolveName: resolveContactName }),
@@ -259,16 +349,13 @@ export function EventDetailPopover({
 
   const answerView = useAnswerView(event, calendar, currentUserEmails, canRsvp && !!userParticipantId);
 
-  const formatTime = useCallback(
-    (d: Date) => format(d, timeFormat === "12h" ? "h:mm a" : "HH:mm"),
-    [timeFormat]
-  );
-
   useLayoutEffect(() => {
     if (!popoverRef.current) return;
     const height = popoverRef.current.offsetHeight;
     setPosition(computePosition(anchorRect, height));
-    if (!ready) requestAnimationFrame(() => setReady(true));
+    if (ready) return;
+    const frame = requestAnimationFrame(() => setReady(true));
+    return () => cancelAnimationFrame(frame);
   }, [anchorRect, noteExpanded, ready]);
 
   // Content that grows after the popover was placed (a plugin section reports
@@ -324,7 +411,7 @@ export function EventDetailPopover({
       if (isEditableEventTarget(e)) return;
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       if (isSingleKeyShortcutOff(e)) return;
-      if (e.code === "KeyE" && !noteExpanded && canEditBody) {
+      if (shortcutKey(e) === "e" && !noteExpanded && canEditBody) {
         e.preventDefault();
         onEdit();
       }
@@ -333,22 +420,13 @@ export function EventDetailPopover({
     return () => window.removeEventListener("keydown", handleKey);
   }, [onClose, onEdit, noteExpanded, canEditBody]);
 
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
+  useOutsidePress(true, [popoverRef], (e) => {
+    const target = e.target as Element | null;
+    const el = target instanceof Element ? target : (target as unknown as Node | null)?.parentElement ?? null;
+    if (el?.closest?.('[role="menu"]')) return;
+    onClose();
+  }, { defer: true });
 
-    const timer = setTimeout(() => {
-      document.addEventListener("mousedown", handleClickOutside);
-    }, 0);
-
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener("mousedown", handleClickOutside);
-    };
-  }, [onClose]);
 
   const handleSaveNote = useCallback(async () => {
     const trimmed = noteText.trim();
@@ -442,6 +520,7 @@ export function EventDetailPopover({
           onClick={onMore ?? onDuplicate}
           className={HEADER_BUTTON}
           label={onMore ? t("toolbar.more") : t("events.duplicate")}
+          aria-haspopup={onMore ? "menu" : undefined}
         >
           {onMore ? <MoreVertical className="w-4 h-4" /> : <CopyPlus className="w-4 h-4" />}
         </IconButton>
@@ -486,64 +565,10 @@ export function EventDetailPopover({
         "px-4 py-2 space-y-2.5 overflow-y-auto",
         isMobile ? "flex-1" : "min-h-0"
       )} style={isMobile ? undefined : { maxHeight: MAX_HEIGHT - 140 }}>
-        {/* Date & Time */}
-        <div className="flex items-start gap-2.5">
-          <Clock className="w-4 h-4 text-muted-foreground mt-0.5 flex-shrink-0" />
-          <div className="text-sm">
-            {isMultiDay ? (
-              event.showWithoutTime ? (
-                <>
-                  {/* One range as the language writes it (pim-13). */}
-                  <div className="font-medium text-foreground">
-                    {formatDateRangeLabel(startDate, displayEndDate, { weekday: "short", day: "numeric", month: "short", year: "numeric" })}
-                  </div>
-                  <div className="text-muted-foreground">{t("events.all_day")}</div>
-                </>
-              ) : (
-                <>
-                  <div className="font-medium text-foreground">
-                    {formatEventDate(startDate)}
-                    <span className="ms-1.5 font-normal text-muted-foreground">
-                      {formatTime(startDate)}
-                    </span>
-                  </div>
-                  <div className="font-medium text-foreground">
-                    {formatEventDate(endDate)}
-                    <span className="ms-1.5 font-normal text-muted-foreground">
-                      {formatTime(endDate)}
-                    </span>
-                  </div>
-                  <div className="text-muted-foreground text-xs">
-                    ({formatDurationDisplay(durationMinutes, locale)})
-                  </div>
-                  {zoned && zonedText && (
-                    <div className="text-muted-foreground text-xs" data-testid="event-zone-times">
-                      {tEvent("zone_only", { times: zonedText.times, zone: zoned.zone })}
-                    </div>
-                  )}
-                </>
-              )
-            ) : (
-              <>
-                <span className="font-medium text-foreground">
-                  {formatEventDate(startDate)}
-                </span>
-                {event.showWithoutTime ? (
-                  <span className="text-muted-foreground ms-1.5">{t("events.all_day")}</span>
-                ) : zoned && zonedText ? (
-                  <div className="text-muted-foreground" data-testid="event-zone-times">
-                    {tEvent("zone_times", { times: zonedText.times, zone: zoned.zone, local: zonedText.local })}
-                  </div>
-                ) : (
-                  <div className="text-muted-foreground">
-                    <bdi dir="ltr">{formatTime(startDate)} – {formatTime(endDate)}</bdi>
-                    <span className="ms-1.5 text-xs">({formatDurationDisplay(durationMinutes, locale)})</span>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        </div>
+        <EventDateTime event={event} display={{
+          t, tEvent, locale, timeDisplayFmt: timeFormat === "12h" ? "h:mm a" : "HH:mm",
+          formatEventDate, formatDateRangeLabel,
+        }} />
 
         {/* Location */}
         {locationName && (
@@ -600,6 +625,10 @@ export function EventDetailPopover({
             </a>
           </div>
         )}
+        {/* Plugins' buttons for this event (Join a Jitsi room), given as data. */}
+        <PluginEventActions surface="calendar-event-detail" context={pluginProps} meetingLink={virtualLocation} className="ps-[1.625rem]" />
+
+        <EventCategories keywords={event.keywords} />
 
         {/* Participants */}
         {hasParticipants && (
@@ -609,26 +638,14 @@ export function EventDetailPopover({
               <span className="text-muted-foreground">
                 {t("participants.count", { count: participants.length })}
               </span>
-              <div className="mt-1 space-y-0.5">
-                {participants.slice(0, 5).map((p) => (
-                  <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
-                    <span dir="auto" className="truncate text-foreground" title={p.email}>
-                      {p.name || p.email}
-                      {p.isOrganizer && (
-                        <span className="text-muted-foreground ms-1">
-                          ({t("participants.organizer_role")})
-                        </span>
-                      )}
-                    </span>
-                    <ParticipantStatusBadge status={p.status} className="text-[0.625rem]" />
-                  </div>
-                ))}
-                {participants.length > 5 && (
-                  <span className="text-xs text-muted-foreground">
-                    +{participants.length - 5}
-                  </span>
-                )}
-              </div>
+              <EventParticipantList
+                key={event.id}
+                participants={participants}
+                organizerRole={t("participants.organizer_role")}
+                optionalRole={t("participants.optional_role")}
+                moreLabel={(count) => t("events.more", { count })}
+                showLess={t("events.show_less")}
+              />
             </div>
           </div>
         )}
@@ -661,11 +678,11 @@ export function EventDetailPopover({
         {description && (
           <div className="flex items-start gap-2.5">
             <AlignLeft className="w-4 h-4 text-muted-foreground mt-0.5 flex-shrink-0" />
-            <p dir="auto" className="text-sm text-muted-foreground whitespace-pre-line line-clamp-3 break-words">
-              <LinkifiedText text={description} />
-            </p>
+            <EventDescription text={description} showMore={t("events.show_more")} showLess={t("events.show_less")} />
           </div>
         )}
+
+        <EventAttachmentsRow attachments={attachments} onDownload={downloadAttachment} />
 
         <PluginSlot name="calendar-event-detail" className="w-full" extraProps={pluginProps} />
       </div>
@@ -702,7 +719,7 @@ export function EventDetailPopover({
                   onClick={handleSaveNote}
                   disabled={!noteText.trim() || isSavingNote}
                 >
-                  <Send className="w-3 h-3 me-1" />
+                  <Save className="w-3 h-3 me-1" />
                   {t("detail.save_note")}
                 </Button>
               </div>

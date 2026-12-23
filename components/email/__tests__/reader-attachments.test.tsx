@@ -108,11 +108,44 @@ describe('ReaderAttachments bar', () => {
     expect(ext.className).not.toContain('truncate');
   });
 
-  it('shows type and size under the name', () => {
+  it('gives the hidden hover actions no width, but keeps them reachable', () => {
+    renderBar([file('a', 'google.com!teelicht.pro!1795132800!1795219199!001.json.gz')], { onSaveToFiles: vi.fn(), onRename: vi.fn() });
+    const more = screen.getByTestId('attachment-more-actions');
+    // Until hover or focus they must not take space from the name.
+    expect(more.className.split(' ')).toEqual(expect.arrayContaining(['max-w-0', 'overflow-hidden']));
+    expect(more.className).toContain('group-hover:max-w-none');
+    expect(more.className).toContain('group-focus-within:max-w-none');
+    expect(more.className).toContain('pointer-coarse:max-w-none');
+    // Collapsed, not removed: Tab and screen readers still find them.
+    expect(within(more).getAllByRole('button')).toHaveLength(2);
+    expect(more.className).not.toMatch(/(^|\s)hidden(\s|$)/);
+  });
+
+  it('shows the type once, on the preview, and the size under the name', () => {
     renderBar([file('a', 'Invoice-2026-089.pdf', 'application/pdf', 51200)]);
     const tile = screen.getByTestId('attachment');
-    expect(tile.textContent).toContain('PDF · ');
-    expect(tile.textContent).toContain('50 KB');
+    expect(within(tile).getAllByText('PDF')).toHaveLength(1);
+    expect(within(tile).getByText('50 KB').parentElement!.textContent).toBe('50 KB');
+  });
+
+  it('leaves out the summary line for a single file, whose tile shows its size', () => {
+    renderBar([file('a', 'Invoice-2026-089.pdf', 'application/pdf', 51200)]);
+    expect(screen.queryByText('attachments_count')).toBeNull();
+    expect(screen.getByTestId('attachment')).toBeTruthy();
+  });
+
+  it('keeps the summary line for several files', () => {
+    renderBar([file('a', 'one.pdf'), file('b', 'two.pdf')]);
+    expect(screen.getByText('attachments_count')).toBeTruthy();
+  });
+
+  it('keeps Download all and Save all to folder together at the end of the summary line', () => {
+    renderBar([file('a', 'one.pdf'), file('b', 'two.pdf')], { onSaveAllToFolder: vi.fn() });
+    const all = screen.getByTitle('download_all');
+    const folder = screen.getByTestId('attachments-save-to-folder');
+    expect(all.parentElement).toBe(folder.parentElement);
+    // Their own group, so the row can't spread them out across the summary line.
+    expect(all.parentElement!.textContent).not.toContain('attachments_count');
   });
 
   it('opens the file from the tile and downloads it from its own button', () => {
@@ -211,5 +244,70 @@ describe('ReaderAttachments bar', () => {
       />,
     );
     expect(container.querySelector('img')?.getAttribute('src')).toBe('blob:thumb');
+  });
+});
+
+describe('renaming an attachment', () => {
+  afterEach(() => {
+    window.bulwarkDesktop = undefined;
+    cleanup();
+  });
+
+  it('has a Rename button in the tile actions that hands over the attachment', () => {
+    const onRename = vi.fn();
+    const props = renderBar([file('1', 'report.pdf')], { onRename });
+    fireEvent.click(screen.getByRole('button', { name: 'rename_named' }));
+    expect(onRename).toHaveBeenCalledWith(props.attachments[0]);
+  });
+
+  it('has no Rename button without the action', () => {
+    renderBar([file('1', 'report.pdf')]);
+    expect(screen.queryByRole('button', { name: 'rename_named' })).toBeNull();
+  });
+
+  it('has no Rename button with downloads off', () => {
+    renderBar([file('1', 'report.pdf')], { onRename: vi.fn(), downloadsOff: true });
+    expect(screen.queryByRole('button', { name: 'rename_named' })).toBeNull();
+  });
+
+  it('is in the desktop app right-click menu', async () => {
+    window.bulwarkDesktop = { version: 1, platform: 'win32', menu: { setState: () => {} } } as never;
+    const onRename = vi.fn();
+    const props = renderBar([file('1', 'report.pdf')], { onRename });
+    fireEvent.contextMenu(await screen.findByTestId('attachment'), { clientX: 5, clientY: 5 });
+    const menu = await screen.findByRole('menu');
+    const item = within(menu).getAllByRole('menuitem').find((el) => el.querySelector('[data-menu-label]')?.textContent === 'rename_menu');
+    fireEvent.click(item!);
+    await waitFor(() => expect(onRename).toHaveBeenCalledWith(props.attachments[0]));
+  });
+});
+
+describe('the tile buttons the user picked (Settings > Reading)', () => {
+  afterEach(() => {
+    window.bulwarkDesktop = undefined;
+    cleanup();
+  });
+
+  const tileButtons = () => within(screen.getByTestId('attachment')).getAllByRole('button').map((b) => b.getAttribute('aria-label'));
+
+  it('shows every button when nothing is picked', () => {
+    renderBar([file('1', 'report.pdf')], { onSaveToFiles: vi.fn(), onRename: vi.fn() });
+    expect(tileButtons()).toEqual(['download_named', 'save_to_files.title', 'rename_named', 'download_named']);
+  });
+
+  it('leaves out the buttons that are turned off, and a click on the tile still opens the file', () => {
+    const props = renderBar([file('1', 'report.pdf')], { onSaveToFiles: vi.fn(), onRename: vi.fn(), actions: ['rename'] });
+    expect(tileButtons()).toEqual(['download_named', 'rename_named']);
+    fireEvent.click(screen.getAllByRole('button', { name: 'download_named' })[0]);
+    expect(props.onOpen).toHaveBeenCalledWith(props.attachments[0]);
+  });
+
+  it('keeps every action in the desktop app right-click menu', async () => {
+    window.bulwarkDesktop = { version: 1, platform: 'win32', menu: { setState: () => {} } } as never;
+    renderBar([file('1', 'report.pdf')], { onRename: vi.fn(), onCopyFile: vi.fn(), actions: [] });
+    fireEvent.contextMenu(await screen.findByTestId('attachment'), { clientX: 5, clientY: 5 });
+    const menu = await screen.findByRole('menu');
+    const labels = within(menu).getAllByRole('menuitem').map((item) => item.querySelector('[data-menu-label]')?.textContent);
+    expect(labels).toEqual(['open', 'save_as', 'rename_menu', 'copy']);
   });
 });

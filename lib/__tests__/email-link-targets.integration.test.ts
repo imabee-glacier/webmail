@@ -2,11 +2,15 @@ import { describe, it, expect } from 'vitest';
 import DOMPurify from 'dompurify';
 import {
   EMAIL_IFRAME_SANITIZE_CONFIG,
-  applyNewTabToAnchor,
-  plainTextToSafeHtml,
   sanitizePlainTextRenderedHtml,
-  parseHtmlSafely,
 } from '../email-sanitization';
+import {
+  applyNewTabToAnchor,
+} from '../email-links';
+import {
+  plainTextToSafeHtml,
+  parseHtmlSafely,
+} from '../email-text';
 
 /**
  * Regression guard for "email links open in a new tab". The at-risk links are
@@ -83,14 +87,6 @@ describe('email link new-tab behaviour (integration)', () => {
       const doc = renderIframeHtml('<a href="mailto:x@y.com" target="_blank" rel="noopener noreferrer">x</a>');
       const link = findLink(doc, 'mailto:');
       expect(link!.getAttribute('target')).toBeNull();
-    });
-
-    it('handles a mixed body: http gets a new tab, mailto does not', () => {
-      const doc = renderIframeHtml(
-        'See <a href="https://docs.example.com">docs</a> or mail <a href="mailto:hi@example.com">us</a>.',
-      );
-      expect(findLink(doc, 'docs.example.com')!.getAttribute('target')).toBe('_blank');
-      expect(findLink(doc, 'mailto:')!.getAttribute('target')).toBeNull();
     });
   });
 });

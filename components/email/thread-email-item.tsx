@@ -3,15 +3,18 @@
 import { useCallback } from "react";
 import { emailListDate } from "@/lib/email-date";
 import { useTranslations } from "next-intl";
-import { cleanPreview, formatDate } from "@/lib/utils";
+import { formatDate } from "@/lib/date-format";
+import { cleanMailListPreview } from "@/lib/mail-list-preview";
 import { Email } from "@/lib/jmap/types";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
+import { flagColorOf, flagStarClass } from "@/lib/flag-colors";
 import { Avatar } from "@/components/ui/avatar";
 import { useSenderWarning } from "@/hooks/use-sender-warning";
-import { brandIndicatorDomain } from "@/lib/email-headers";
+import { useBrandDomain } from "@/hooks/use-brand-domain";
 import { Paperclip, Star, Circle, CheckSquare, Square, Reply, Forward, CalendarClock } from "@/components/icons";
 import { useEmailDrag } from "@/hooks/use-email-drag";
 import { useLongPress } from "@/hooks/use-long-press";
+import { isModifiedClick, pickRowsOnClick } from "@/components/email/list-row-parts";
 import { useEmailStore } from "@/stores/email-store";
 import { useShallow } from "zustand/react/shallow";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -19,11 +22,13 @@ import { useUIStore } from "@/stores/ui-store";
 import { emailKeyFor, getEmailTagIds } from "@/lib/thread-utils";
 import { useKeywordFormat } from "@/hooks/use-keyword-format";
 import { useEmailTagScope } from "@/hooks/use-account-tags";
-import { useTagDisplay } from "@/hooks/use-tag-display";
+import { useRowTagDisplay } from "@/hooks/use-tag-display";
 import { TagBadge } from "./tag-badge";
 import { ROW_TAG_GROUP_CLASS } from "./row-tag-classes";
+import { PluginRowBadges } from "./plugin-row-badges";
 import { useListRowShape, LIST_COLUMN_CLASS } from "@/hooks/use-list-row-shape";
 import { SizeCell, listLeadClass } from "./list-columns";
+import { densityShowsAvatar } from "@/lib/density";
 import { rowA11yProps, rowLabel } from "./list-a11y";
 
 interface ThreadEmailItemProps {
@@ -50,14 +55,16 @@ export function ThreadEmailItem({
   const isStarred = email.keywords?.$flagged;
   const isAnswered = email.keywords?.$answered;
   const isForwarded = email.keywords?.$forwarded;
+  const showTagChips = useSettingsStore((state) => state.showTagChips);
   const tagScope = useEmailTagScope(email);
   const { sortTagIds } = useKeywordFormat(tagScope);
-  const { variant: tagVariant } = useTagDisplay();
   // A message inside an expanded thread carries its own tags; the collapsed
   // header pools them, so without this they disappear on the way in.
   const tagIds = sortTagIds(getEmailTagIds(email.keywords));
+  const { variant: tagVariant } = useRowTagDisplay(showTagChips && tagIds.length > 0);
   const sender = email.from?.[0];
   const senderWarning = useSenderWarning(email);
+  const brandDomain = useBrandDomain(email);
   const { selectedMailbox, selectedEmailKeys, toggleEmailSelection, selectRangeEmails } = useEmailStore(useShallow((state) => ({
     selectedMailbox: state.selectedMailbox,
     selectedEmailKeys: state.selectedEmailKeys,
@@ -96,12 +103,8 @@ export function ThreadEmailItem({
   };
 
   const handleClick = (e: React.MouseEvent) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      toggleEmailSelection(email);
-    } else if (e.shiftKey) {
-      e.preventDefault();
-      selectRangeEmails(email);
+    if (pickRowsOnClick(e, { toggle: () => toggleEmailSelection(email), range: () => selectRangeEmails(email) })) {
+      return;
     } else if (selectedEmailKeys.size > 0) {
       // Selection mode: the whole row is the checkbox (#1014).
       toggleEmailSelection(email);
@@ -112,6 +115,7 @@ export function ThreadEmailItem({
 
   const senderName = sender?.name || sender?.email?.split('@')[0] || t('unknown_sender');
   const selectLabel = tBatch('select_row', { sender: senderName, subject: email.subject || t('no_subject') });
+  const preview = cleanMailListPreview(email.preview);
   const a11y = rowA11yProps({
     rowKey: emailKeyFor(email),
     label: rowLabel([
@@ -123,7 +127,7 @@ export function ThreadEmailItem({
       isForwarded && tStatus('forwarded'),
       email.hasAttachment && tStatus('has_attachment'),
       // The row shows the message's text where the subject would be.
-      cleanPreview(email.preview),
+      preview,
     ]),
     selected: !!selected,
     level: 2,
@@ -136,7 +140,7 @@ export function ThreadEmailItem({
   const rowHandlers = {
     onClick: handleClick,
     onDoubleClick: (e: React.MouseEvent) => {
-      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (isModifiedClick(e)) return;
       if (!onDoubleClick || selectedEmailKeys.size > 0) return;
       e.preventDefault();
       onDoubleClick();
@@ -197,7 +201,9 @@ export function ThreadEmailItem({
                 </span>
               </span>
               <div className="flex min-w-0 flex-1 items-center gap-2 text-sm">
-                {tagIds.length > 0 && (
+                {/* Plugins' badges, as on the conversation's own row. */}
+                <PluginRowBadges email={email} />
+                {showTagChips && tagIds.length > 0 && (
                   <span className={ROW_TAG_GROUP_CLASS}>
                     {tagIds.map((id) => (
                       <TagBadge key={id} tagId={id} variant={tagVariant} scope={tagScope} className="max-w-[min(12rem,100%)]" />
@@ -205,13 +211,13 @@ export function ThreadEmailItem({
                   </span>
                 )}
                 <span className={cn("flex-1 min-w-0 truncate", isUnread ? "text-muted-foreground" : "text-muted-foreground")}>
-                  {cleanPreview(email.preview) || t('no_preview_available')}
+                  {preview || t('no_preview_available')}
                 </span>
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-2.5">
               {email.isScheduled && <CalendarClock className="w-3.5 h-3.5 text-primary" />}
-              {isStarred && <Star className="w-3 h-3 fill-amber-400 text-amber-400" />}
+              {isStarred && <Star className={cn("w-3 h-3", flagStarClass(flagColorOf(email.keywords)))} />}
               {isAnswered && <Reply className="w-3 h-3 text-muted-foreground" />}
               {isForwarded && <Forward className="w-3 h-3 text-muted-foreground" />}
               {email.hasAttachment && <Paperclip className="w-3 h-3 text-muted-foreground" />}
@@ -250,7 +256,7 @@ export function ThreadEmailItem({
       )}
       onClick={handleClick}
       onDoubleClick={(e) => {
-        if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (isModifiedClick(e)) return;
         if (!onDoubleClick || selectedEmailKeys.size > 0) return;
         e.preventDefault();
         onDoubleClick();
@@ -288,21 +294,21 @@ export function ThreadEmailItem({
         {isUnread && (
           <div
             className="absolute start-7 -translate-y-1/2"
-            style={{ top: `calc(var(--density-item-py) + ${density === 'extra-compact' ? '0.625rem' : '1rem'})` }}
+            style={{ top: `calc(var(--density-item-py) + ${densityShowsAvatar(density) ? '1rem' : '0.625rem'})` }}
           >
             <Circle className="w-1.5 h-1.5 fill-unread text-unread" />
           </div>
         )}
 
         {/* Small Avatar */}
-        {density !== 'extra-compact' && (
+        {densityShowsAvatar(density) && (
           <Avatar
             name={sender?.name}
             email={sender?.email}
             size="sm"
             className="flex-shrink-0"
             senderWarning={senderWarning}
-            brandDomain={brandIndicatorDomain(email)}
+            brandDomain={brandDomain}
           />
         )}
 
@@ -325,7 +331,7 @@ export function ThreadEmailItem({
                 <CalendarClock className="w-3 h-3 text-primary" />
               )}
               {isStarred && (
-                <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                <Star className={cn("w-3 h-3", flagStarClass(flagColorOf(email.keywords)))} />
               )}
               {isAnswered && !isForwarded && (
                 <Reply className="w-3 h-3 text-muted-foreground" />
@@ -343,7 +349,8 @@ export function ThreadEmailItem({
                 <Paperclip className="w-3 h-3 text-muted-foreground" />
               )}
             </div>
-            {tagIds.length > 0 && (
+            <PluginRowBadges email={email} />
+            {showTagChips && tagIds.length > 0 && (
               <span className={ROW_TAG_GROUP_CLASS}>
                 {tagIds.map((id) => (
                   <TagBadge key={id} tagId={id} variant={tagVariant} scope={tagScope} className="max-w-[min(12rem,100%)]" />
@@ -358,7 +365,7 @@ export function ThreadEmailItem({
                 ? "text-muted-foreground"
                 : "text-muted-foreground"
             )}>
-              {cleanPreview(email.preview) || t('no_preview_available')}
+              {preview || t('no_preview_available')}
             </span>
 
             {/* Date */}

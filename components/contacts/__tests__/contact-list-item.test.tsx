@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, act } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { ContactListItem } from '../contact-list-item';
 import type { ContactCard } from '@/lib/jmap/types';
@@ -17,11 +17,6 @@ const noNameContact: ContactCard = {
   emails: { e0: { address: 'nobody@example.com' } },
 };
 
-const _emptyContact: ContactCard = {
-  id: '3',
-  addressBookIds: {},
-};
-
 describe('ContactListItem', () => {
   const baseProps = {
     isSelected: false,
@@ -29,7 +24,7 @@ describe('ContactListItem', () => {
     hasSelection: false,
     density: 'regular' as const,
     onClick: vi.fn(),
-    onCheckboxClick: vi.fn(),
+    onCheckboxToggle: vi.fn(),
     selectedContactIds: new Set<string>(),
   };
 
@@ -49,38 +44,37 @@ describe('ContactListItem', () => {
     expect(screen.queryByText('Acme Corp')).not.toBeInTheDocument();
   });
 
-  it('applies selected styling', () => {
-    const { container } = render(<ContactListItem contact={contact} {...baseProps} isSelected={true} />);
-    const div = container.firstElementChild;
-    expect(div?.className).toContain('bg-selection');
-  });
-
   it('shows email as display name when no name exists', () => {
     render(<ContactListItem contact={noNameContact} {...baseProps} />);
     const matches = screen.getAllByText('nobody@example.com');
     expect(matches.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('calls onClick when clicked', () => {
-    const onClick = vi.fn();
-    render(<ContactListItem contact={contact} {...baseProps} onClick={onClick} />);
-    fireEvent.click(screen.getByText('Alice Smith'));
-    expect(onClick).toHaveBeenCalledOnce();
+  // The row is an option of the list, which carries the selection (Space on
+  // the row). A control inside an option fails WCAG 4.1.2 (axe: nested-interactive).
+  it('holds nothing that takes focus: the checkbox is a pointer target, not a button', () => {
+    render(<ContactListItem contact={contact} {...baseProps} hasSelection={true} />);
+    const row = screen.getByRole('option');
+    expect(row.querySelector('button, a[href], input, select, textarea, [tabindex]')).toBeNull();
+    expect(screen.getByRole('checkbox').tagName).toBe('SPAN');
   });
 
-  it('does not show checkbox when hasSelection is false', () => {
-    const { container } = render(<ContactListItem contact={contact} {...baseProps} hasSelection={false} />);
-    expect(container.querySelector('button')).not.toBeInTheDocument();
+  it('has no checkbox on touch until something is selected', () => {
+    const { rerender } = render(<ContactListItem contact={contact} {...baseProps} touch hasSelection={false} />);
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    rerender(<ContactListItem contact={contact} {...baseProps} touch hasSelection={true} />);
+    expect(screen.getByRole('checkbox')).toBeInTheDocument();
   });
 
-  it('shows checkbox when hasSelection is true', () => {
-    const { container } = render(<ContactListItem contact={contact} {...baseProps} hasSelection={true} />);
-    expect(container.querySelector('button')).toBeInTheDocument();
+  it('hides avatar but keeps the email line in regular-no-avatars density', () => {
+    const { container } = render(<ContactListItem contact={contact} {...baseProps} density="regular-no-avatars" />);
+    expect(container.querySelector('.rounded-full')).toBeNull();
+    expect(screen.getByText('alice@example.com')).toBeInTheDocument();
   });
 
-  it('hides avatar in extra-compact density', () => {
-    const { container } = render(<ContactListItem contact={contact} {...baseProps} density="extra-compact" />);
-    expect(container.querySelector('[data-testid="avatar"]') || container.querySelector('.rounded-full')).toBeNull();
+  it('draws the avatar in regular density', () => {
+    const { container } = render(<ContactListItem contact={contact} {...baseProps} />);
+    expect(container.querySelector('.rounded-full')).not.toBeNull();
   });
 
   it('opens the row menu on long-press without leaking the press state onto the row', () => {

@@ -12,10 +12,28 @@ export interface SearchFilters {
   minSizeKb: string;
   maxSizeKb: string;
   /**
+   * Only messages without a tag. The tag ids to leave out come from the
+   * caller (see buildJMAPFilter): JMAP can't ask for "no keyword with this
+   * prefix".
+   */
+  untagged: boolean;
+  /**
    * A raw JMAP Email filter a plugin ran via `api.search.run` (#1024). ANDed
    * into the search like the fields above and cleared with them.
    */
   pluginFilter?: PluginSearchFilter | null;
+}
+
+/** The criteria needed to replay an account search through Advanced Search. */
+export interface SearchCriteria {
+  query: string;
+  filters: Omit<SearchFilters, "pluginFilter">;
+  mailboxId: string;
+}
+
+export interface SavedSearch extends SearchCriteria {
+  id: string;
+  name: string;
 }
 
 export interface PluginSearchFilter {
@@ -23,6 +41,23 @@ export interface PluginSearchFilter {
   /** Chip text: the plugin's label for the search, or its name. */
   label: string;
   filter: Record<string, unknown>;
+  /**
+   * The messages a plugin found itself (`api.search.showMessages`, #954),
+   * in its order. With these the list shows exactly them and `filter` is
+   * empty: no JMAP query asks for messages by id.
+   */
+  emails?: PluginListedEmail[];
+}
+
+/** A message of a plugin's list: its id and, outside the user's own account, the account's id. */
+export interface PluginListedEmail {
+  id: string;
+  accountId?: string;
+}
+
+/** Whether the search is a plugin's own list of messages rather than a query. */
+export function isPluginMessageList(filters: Pick<SearchFilters, 'pluginFilter'>): boolean {
+  return Array.isArray(filters.pluginFilter?.emails);
 }
 
 export const DEFAULT_SEARCH_FILTERS: SearchFilters = {
@@ -37,8 +72,36 @@ export const DEFAULT_SEARCH_FILTERS: SearchFilters = {
   isStarred: null,
   minSizeKb: "",
   maxSizeKb: "",
+  untagged: false,
   pluginFilter: null,
 };
+
+/** Settings can come from another client or an imported file. */
+export function sanitizeSavedSearches(value: unknown): Record<string, SavedSearch[]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const { pluginFilter: _pluginFilter, ...defaults } = DEFAULT_SEARCH_FILTERS;
+  return Object.fromEntries(Object.entries(value).flatMap(([accountId, list]) => {
+    if (!Array.isArray(list)) return [];
+    const searches: SavedSearch[] = [];
+    const ids = new Set<string>();
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object") continue;
+      const { id, name, query, mailboxId, filters } = entry;
+      if (typeof id !== "string" || !id || ids.has(id) || typeof name !== "string" || !name.trim()
+        || typeof query !== "string" || typeof mailboxId !== "string"
+        || !filters || typeof filters !== "object" || Array.isArray(filters) || filters.pluginFilter) continue;
+      const criteria = Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => {
+        const field = filters[key];
+        const valid = fallback === null ? typeof field === "boolean" : typeof field === typeof fallback;
+        return [key, valid ? field : fallback];
+      })) as SearchCriteria["filters"];
+      if (!query.trim() && isFilterEmpty(criteria)) continue;
+      ids.add(id);
+      searches.push({ id, name: name.trim(), query, mailboxId, filters: criteria });
+    }
+    return [[accountId, searches]];
+  }));
+}
 
 // Upper bound on a serialized plugin filter. A filter tree bigger than this
 // is either a bug or an abuse vector for the JMAP request budget.
@@ -171,10 +234,28 @@ export function textFilter(raw: string, property: SearchTextProperty = "text"): 
   return conditions.length === 1 ? conditions[0] : { operator: "AND", conditions };
 }
 
+// The tag keyword prefixes, current and legacy (KEYWORD_PREFIX and
+// KEYWORD_PREFIX_LEGACY in lib/thread-utils.ts).
+const TAG_KEYWORD_PREFIXES = ["$label:", "$color:"] as const;
+
+/**
+ * One `notKeyword` per tag id and prefix: JMAP has no condition for "no
+ * keyword starting with", so leaving out tagged mail means naming every tag.
+ * No ids, no conditions.
+ */
+export function untaggedConditions(tagIds: readonly string[]): Record<string, string>[] {
+  return tagIds.flatMap((id) => TAG_KEYWORD_PREFIXES.map((prefix) => ({ notKeyword: `${prefix}${id}` })));
+}
+
+/**
+ * `tagIds` are the tags the "No tags" filter (`untagged`) leaves out, see
+ * knownTagIds in lib/known-tag-ids.ts. Without them it adds no condition.
+ */
 export function buildJMAPFilter(
   textQuery: string,
   filters: SearchFilters,
-  mailboxId?: string
+  mailboxId?: string,
+  tagIds: readonly string[] = []
 ): Record<string, unknown> {
   const conditions: Record<string, unknown>[] = [];
 
@@ -244,7 +325,11 @@ export function buildJMAPFilter(
     conditions.push({ maxSize });
   }
 
-  if (filters.pluginFilter) {
+  if (filters.untagged) {
+    conditions.push(...untaggedConditions(tagIds));
+  }
+
+  if (filters.pluginFilter && !filters.pluginFilter.emails) {
     conditions.push(filters.pluginFilter.filter);
   }
 
@@ -291,6 +376,7 @@ export function isFilterEmpty(filters: SearchFilters): boolean {
     filters.isStarred === null &&
     sizeFilterBytes(filters.minSizeKb) === null &&
     sizeFilterBytes(filters.maxSizeKb) === null &&
+    !filters.untagged &&
     !filters.pluginFilter
   );
 }
@@ -308,6 +394,7 @@ export function activeFilterCount(filters: SearchFilters): number {
   if (filters.isStarred !== null) count++;
   if (sizeFilterBytes(filters.minSizeKb) !== null) count++;
   if (sizeFilterBytes(filters.maxSizeKb) !== null) count++;
+  if (filters.untagged) count++;
   if (filters.pluginFilter) count++;
   return count;
 }

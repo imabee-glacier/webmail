@@ -2,12 +2,15 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { ComposerDraftData } from '@/components/email/email-composer';
 import type { ComposePrefill } from '@/lib/plugin-compose-gate';
-import type { EmailWriteSource } from '@/stores/email-store';
+import type { EmailWriteSource } from '@/stores/email/types';
 import type { SearchScope } from '@/lib/global-search/query-parser';
 import { useOfflineStore } from '@/lib/offline/state';
+import { openComposerInWindow } from '@/lib/popout/compose-in-window';
+import type { ComposePopoutPayload } from '@/lib/popout/compose-payload';
+import { useAuthStore } from '@/stores/auth-store';
 
 export type ProTabKind =
-  | 'mail' | 'calendar' | 'contacts' | 'files' | 'settings'
+  | 'mail' | 'calendar' | 'tasks' | 'contacts' | 'files' | 'settings'
   | 'compose' | 'email' | 'folder' | 'search';
 
 export type ProAppTabKind = Exclude<ProTabKind, 'compose' | 'email' | 'folder' | 'search'>;
@@ -37,13 +40,18 @@ export interface ProReplyContext {
   cc?: { email?: string; name?: string }[];
   bcc?: { email?: string; name?: string }[];
   deliveredTo?: string[];
+  sharedMailboxEmail?: string;
   subject?: string;
   body?: string;
   htmlBody?: string;
   receivedAt?: string;
   accountId?: string;
+  sourceAccountId?: string;
+  sourceClientAccountId?: string;
   /** The original carries the phishing mark. */
   phishingMarked?: boolean;
+  /** Reply with attachments: the reply starts with the original's files. */
+  attachOriginals?: boolean;
   attachments?: Array<{
     blobId: string; name?: string; type: string; size: number;
     cid?: string; disposition?: string;
@@ -76,6 +84,20 @@ export interface ProComposeTabData {
   title: string;
 }
 
+/** What a composer window starts from: the same as a compose tab. */
+function composePayloadOf(data: ProComposeTabData): ComposePopoutPayload {
+  return {
+    mode: data.mode,
+    replyTo: data.replyTo,
+    initialDraftText: data.initialDraftText,
+    initialData: data.initialData ?? null,
+    prefill: data.prefill ?? null,
+    ...(data.initialFiles?.length ? { initialFiles: data.initialFiles } : {}),
+    sourceEmailId: data.sourceEmailId ?? null,
+    sourceEmailSource: data.sourceEmailSource ?? null,
+  };
+}
+
 export interface ProEmailTabData {
   accountId: string;
   emailId: string;
@@ -83,18 +105,20 @@ export interface ProEmailTabData {
   title: string;
   /**
    * Connected-account id (login) whose client fetches this email, with
-   * `accountId` the JMAP account there; unset = the active account. Set for
-   * a list row and a hit from another login (global search) - bare email ids
-   * are ambiguous across logins (#847).
+   * `accountId` the JMAP account there. Every opener names it - bare email
+   * ids are ambiguous across logins (#847). Unset only in a tab kept from a
+   * version that wrote none: it belongs to the only login there is, or to
+   * none (components/pro/pro-tab-login.ts).
    */
   clientAccountId?: string;
 }
 
 export interface ProFolderTabData {
   /**
-   * Connected-account id the folder belongs to (multi-account sidebar
-   * groups); null = the active account. Used to resolve the JMAP client the
-   * folder tab fetches through.
+   * Connected-account id (login) the folder belongs to, whose client the
+   * folder tab fetches through. Named when the tab is opened, the active
+   * login too. Null only in a tab kept from a version that wrote none for
+   * the active login (see ProEmailTabData.clientAccountId).
    */
   accountId: string | null;
   mailboxId: string;
@@ -171,11 +195,16 @@ export interface ProTabCoreState {
   /** The reusable double-click/drop "reader" email tab, if it still exists. */
   readerTabId: string | null;
   loadedTabIds: string[];
+  /** Most-recently-activated tab ids, newest first (position 0). */
+  tabHistory?: string[];
 }
 
 interface ProTabState extends ProTabCoreState {
   openTab: (kind: ProAppTabKind) => string;
+  /** A compose tab, or a window of its own with "Always write messages in a new window": then ''. */
   openComposeTab: (data: ProComposeTabData) => string;
+  /** A compose tab, whatever that setting says. */
+  openComposeTabHere: (data: ProComposeTabData) => string;
   openEmailTab: (data: ProEmailTabData, opts?: OpenEmailTabOptions) => string;
   /**
    * Open a mailbox in its own tab (sidebar folder dragged onto a tab strip
@@ -221,12 +250,18 @@ interface ProTabState extends ProTabCoreState {
   collapseSplit: () => void;
 
   updateTabTitle: (id: string, title: string) => void;
+  /**
+   * Writes `login` into a message or folder tab that names none (one kept
+   * from before tabs named their login). A tab that names one keeps it.
+   */
+  nameTabLogin: (id: string, login: string) => void;
   updateComposeDraft: (id: string, draft: ComposerDraftData) => void;
 }
 
 const TAB_BLUEPRINTS: Record<ProAppTabKind, { labelKey: string }> = {
   mail:     { labelKey: 'mail' },
   calendar: { labelKey: 'calendar' },
+  tasks:    { labelKey: 'tasks' },
   contacts: { labelKey: 'contacts' },
   files:    { labelKey: 'files' },
   settings: { labelKey: 'settings' },
@@ -296,6 +331,31 @@ function neighborInPane(tabs: ProTab[], removedId: string, paneId: ProPaneId): s
   return (inPane[idx + 1] ?? inPane[idx - 1])?.id ?? null;
 }
 
+function pushTabHistory(history: string[] | undefined, id: string): string[] {
+  return [id, ...(history ?? []).filter((entry) => entry !== id)];
+}
+
+/**
+ * Pick the next active tab in `paneId` when `removedId` leaves it: prefer the
+ * most recently activated remaining tab in that pane, falling back to a visual
+ * neighbour when no activation history exists for the remaining tabs.
+ */
+function nextActiveInPane(
+  tabs: ProTab[],
+  history: string[] | undefined,
+  removedId: string,
+  paneId: ProPaneId,
+): string | null {
+  const inPaneIds = new Set(
+    tabs.filter((t) => t.paneId === paneId && t.id !== removedId).map((t) => t.id),
+  );
+  if (inPaneIds.size === 0) return null;
+  for (const id of history ?? []) {
+    if (inPaneIds.has(id)) return id;
+  }
+  return neighborInPane(tabs, removedId, paneId);
+}
+
 /**
  * The single invariant enforcer. Every mutation builds its intended next
  * state and runs it through here; rehydration runs through here too. The
@@ -326,6 +386,7 @@ export function normalizeProTabState(input: ProTabCoreState): ProTabCoreState {
       splitSide: input.splitSide === 'left' ? 'left' : 'right',
       readerTabId: null,
       loadedTabIds: [HOME_TAB.id],
+      tabHistory: [HOME_TAB.id],
     };
   }
 
@@ -372,6 +433,27 @@ export function normalizeProTabState(input: ProTabCoreState): ProTabCoreState {
     loadedTabIds = [...loadedTabIds, activeSplitTabId];
   }
 
+  // Prune ghosts and duplicates from MRU history; ensure active tabs are tracked.
+  const seenHistory = new Set<string>();
+  const tabHistory: string[] = [];
+  for (const id of input.tabHistory ?? []) {
+    if (ids.has(id) && !seenHistory.has(id)) {
+      seenHistory.add(id);
+      tabHistory.push(id);
+    }
+  }
+  if (!seenHistory.has(activeTabId)) {
+    tabHistory.unshift(activeTabId);
+    seenHistory.add(activeTabId);
+  }
+  if (activeSplitTabId && !seenHistory.has(activeSplitTabId)) {
+    if (focusedPaneId === 'split') {
+      tabHistory.unshift(activeSplitTabId);
+    } else {
+      tabHistory.push(activeSplitTabId);
+    }
+  }
+
   return {
     tabs,
     activeTabId,
@@ -381,6 +463,7 @@ export function normalizeProTabState(input: ProTabCoreState): ProTabCoreState {
     splitSide: input.splitSide === 'left' ? 'left' : 'right',
     readerTabId,
     loadedTabIds,
+    tabHistory,
   };
 }
 
@@ -399,6 +482,7 @@ function core(state: ProTabState): ProTabCoreState {
     splitSide: state.splitSide,
     readerTabId: state.readerTabId,
     loadedTabIds: state.loadedTabIds,
+    tabHistory: state.tabHistory,
   };
 }
 
@@ -412,7 +496,22 @@ function withTabActivated(state: ProTabCoreState, tab: ProTab): ProTabCoreState 
     loadedTabIds: state.loadedTabIds.includes(tab.id)
       ? state.loadedTabIds
       : [...state.loadedTabIds, tab.id],
+    tabHistory: pushTabHistory(state.tabHistory, tab.id),
   };
+}
+
+function isSameEmailTab(a: ProEmailTabData, b: ProEmailTabData): boolean {
+  if (a.emailId !== b.emailId || a.clientAccountId !== b.clientAccountId) return false;
+  if (a.accountId === b.accountId) return true;
+
+  // A folder can leave the login's own account implicit, while search
+  // results name it. Only the tab's login can tell us what that means.
+  const login = a.clientAccountId;
+  const owner = a.accountId || b.accountId;
+  if (!login || !owner || (a.accountId && b.accountId)) return false;
+  const auth = useAuthStore.getState();
+  const client = auth.getClientForAccount(login) ?? (login === auth.activeAccountId ? auth.client : null);
+  return client?.getAccountId() === owner;
 }
 
 export const useProTabStore = create<ProTabState>()(
@@ -432,6 +531,7 @@ export const useProTabStore = create<ProTabState>()(
         splitSide: 'right',
         readerTabId: null,
         loadedTabIds: [HOME_TAB.id],
+        tabHistory: [HOME_TAB.id],
 
         openTab: (kind) => {
           const state = core(get());
@@ -455,6 +555,14 @@ export const useProTabStore = create<ProTabState>()(
         },
 
         openComposeTab: (data) => {
+          // "Always write messages in a new window": the window instead of a tab, and the
+          // tab after all when the window doesn't show it.
+          const addTab = () => get().openComposeTabHere(data);
+          if (openComposerInWindow(composePayloadOf(data), { notShown: addTab })) return '';
+          return addTab();
+        },
+
+        openComposeTabHere: (data) => {
           const newTab: ProTab = {
             id: makeId(),
             kind: 'compose',
@@ -474,10 +582,7 @@ export const useProTabStore = create<ProTabState>()(
           // Same email already open anywhere: focus it, never open twice.
           // Of the same login: ids and account ids repeat across servers.
           const existing = state.tabs.find(
-            (tab) => tab.kind === 'email'
-              && tab.emailData?.emailId === data.emailId
-              && tab.emailData?.accountId === data.accountId
-              && tab.emailData?.clientAccountId === data.clientAccountId
+            (tab) => tab.kind === 'email' && tab.emailData && isSameEmailTab(tab.emailData, data),
           );
           if (existing) {
             commit((s) => withTabActivated(s, existing));
@@ -606,16 +711,16 @@ export const useProTabStore = create<ProTabState>()(
           commit((s) => ({
             ...s,
             tabs: s.tabs.filter((t) => t.id !== id),
-            // If the closed tab was active, hand its pane to a neighbour
-            // (looked up in the pre-close list, so it's the tab next door,
-            // not just the pane's first tab). normalize() covers the
-            // emptied-pane cases.
+            // If the closed tab was active, activate the most recently used
+            // remaining tab in its pane (falling back to a neighbour when no
+            // history exists). normalize() covers the emptied-pane cases.
             activeTabId: tab.paneId === 'main' && s.activeTabId === id
-              ? (neighborInPane(s.tabs, id, 'main') ?? s.activeTabId)
+              ? (nextActiveInPane(s.tabs, s.tabHistory, id, 'main') ?? s.activeTabId)
               : s.activeTabId,
             activeSplitTabId: tab.paneId === 'split' && s.activeSplitTabId === id
-              ? neighborInPane(s.tabs, id, 'split')
+              ? nextActiveInPane(s.tabs, s.tabHistory, id, 'split')
               : s.activeSplitTabId,
+            tabHistory: (s.tabHistory ?? []).filter((entry) => entry !== id),
           }));
         },
 
@@ -633,7 +738,14 @@ export const useProTabStore = create<ProTabState>()(
         setFocusedPane: (paneId) => {
           const state = core(get());
           if (state.focusedPaneId === paneId) return;
-          commit((s) => ({ ...s, focusedPaneId: paneId }));
+          commit((s) => {
+            const focusedTabId = paneId === 'split' ? s.activeSplitTabId : s.activeTabId;
+            return {
+              ...s,
+              focusedPaneId: paneId,
+              tabHistory: focusedTabId ? pushTabHistory(s.tabHistory, focusedTabId) : s.tabHistory,
+            };
+          });
         },
 
         setSplitSide: (side) => {
@@ -663,10 +775,10 @@ export const useProTabStore = create<ProTabState>()(
               // active there (its neighbour in the pre-move list); the new
               // pane activates the dragged tab.
               if (dragged.paneId === 'main' && s.activeTabId === draggedId) {
-                next = { ...next, activeTabId: neighborInPane(s.tabs, draggedId, 'main') ?? s.activeTabId };
+                next = { ...next, activeTabId: nextActiveInPane(s.tabs, s.tabHistory, draggedId, 'main') ?? s.activeTabId };
               }
               if (dragged.paneId === 'split' && s.activeSplitTabId === draggedId) {
-                next = { ...next, activeSplitTabId: neighborInPane(s.tabs, draggedId, 'split') };
+                next = { ...next, activeSplitTabId: nextActiveInPane(s.tabs, s.tabHistory, draggedId, 'split') };
               }
               next = withTabActivated(next, moved);
             }
@@ -694,10 +806,10 @@ export const useProTabStore = create<ProTabState>()(
             // before activating the moved tab in its new pane. If the
             // vacated pane emptied, normalize() collapses/merges as needed.
             if (tab.paneId === 'main' && s.activeTabId === tabId) {
-              next = { ...next, activeTabId: neighborInPane(s.tabs, tabId, 'main') ?? s.activeTabId };
+              next = { ...next, activeTabId: nextActiveInPane(s.tabs, s.tabHistory, tabId, 'main') ?? s.activeTabId };
             }
             if (tab.paneId === 'split' && s.activeSplitTabId === tabId) {
-              next = { ...next, activeSplitTabId: neighborInPane(s.tabs, tabId, 'split') };
+              next = { ...next, activeSplitTabId: nextActiveInPane(s.tabs, s.tabHistory, tabId, 'split') };
             }
             return withTabActivated(next, moved);
           });
@@ -719,6 +831,21 @@ export const useProTabStore = create<ProTabState>()(
             tabs: get().tabs.map((tab) => (tab.id === id
               ? { ...tab, title, ...(tab.emailData ? { emailData: { ...tab.emailData, title } } : {}) }
               : tab)),
+          });
+        },
+
+        nameTabLogin: (id, login) => {
+          const tab = get().tabs.find((candidate) => candidate.id === id);
+          if (!tab || !login) return;
+          const unnamedEmail = tab.kind === 'email' && !!tab.emailData && !tab.emailData.clientAccountId;
+          const unnamedFolder = tab.kind === 'folder' && !!tab.folderData && !tab.folderData.accountId;
+          if (!unnamedEmail && !unnamedFolder) return;
+          set({
+            tabs: get().tabs.map((candidate) => {
+              if (candidate.id !== id) return candidate;
+              if (unnamedEmail) return { ...candidate, emailData: { ...candidate.emailData!, clientAccountId: login } };
+              return { ...candidate, folderData: { ...candidate.folderData!, accountId: login } };
+            }),
           });
         },
 
@@ -749,21 +876,12 @@ export const useProTabStore = create<ProTabState>()(
         splitSide: state.splitSide,
         readerTabId: state.readerTabId,
         loadedTabIds: state.loadedTabIds,
+        tabHistory: state.tabHistory,
       }),
-      migrate: (persisted, version) => {
-        // v3 -> v4: `splitSide` and `readerTabId` are new; earlier versions
-        // carried an un-persisted "which side" that always reset to the
-        // right. Everything else is repaired by normalize() on rehydrate.
-        const state = persisted as Partial<ProTabCoreState>;
-        if (version < 4) {
-          return {
-            ...state,
-            splitSide: 'right' as const,
-            readerTabId: null,
-          };
-        }
-        return state;
-      },
+      // Any stored copy is taken as it is: normalize() on rehydrate repairs
+      // what an older version left out (zustand drops a copy of another
+      // version when there is no migrate).
+      migrate: (persisted) => persisted as Partial<ProTabCoreState>,
       onRehydrateStorage: () => (state) => {
         if (!state) return;
         const normalized = normalizeProTabState({
@@ -775,6 +893,7 @@ export const useProTabStore = create<ProTabState>()(
           splitSide: state.splitSide ?? 'right',
           readerTabId: state.readerTabId ?? null,
           loadedTabIds: Array.isArray(state.loadedTabIds) ? state.loadedTabIds : [],
+          tabHistory: Array.isArray(state.tabHistory) ? state.tabHistory : [],
         });
         state.tabs = normalized.tabs;
         state.activeTabId = normalized.activeTabId;
@@ -784,6 +903,7 @@ export const useProTabStore = create<ProTabState>()(
         state.splitSide = normalized.splitSide;
         state.readerTabId = normalized.readerTabId;
         state.loadedTabIds = normalized.loadedTabIds;
+        state.tabHistory = normalized.tabHistory;
       },
     },
   ),

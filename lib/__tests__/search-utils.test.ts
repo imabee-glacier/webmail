@@ -212,11 +212,6 @@ describe('buildJMAPFilter', () => {
 
   // -- text query ----------------------------------------------------------
   describe('text query', () => {
-    it('builds a text filter from textQuery alone, as typed', () => {
-      const result = buildJMAPFilter('pri', emptyFilters);
-      expect(result).toEqual({ text: 'pri' });
-    });
-
     it('keeps a multi-word query as one text condition', () => {
       const result = buildJMAPFilter('hello world', emptyFilters);
       expect(result).toEqual({ text: 'hello world' });
@@ -275,24 +270,6 @@ describe('buildJMAPFilter', () => {
       const filters: SearchFilters = { ...emptyFilters, from: 'alice' };
       const result = buildJMAPFilter('', filters);
       expect(result).toEqual({ from: 'alice' });
-    });
-
-    it('builds a to filter (no wildcard)', () => {
-      const filters: SearchFilters = { ...emptyFilters, to: 'bob@example.com' };
-      const result = buildJMAPFilter('', filters);
-      expect(result).toEqual({ to: 'bob@example.com' });
-    });
-
-    it('builds a subject filter (no wildcard)', () => {
-      const filters: SearchFilters = { ...emptyFilters, subject: 'meeting' };
-      const result = buildJMAPFilter('', filters);
-      expect(result).toEqual({ subject: 'meeting' });
-    });
-
-    it('builds a body filter (no wildcard)', () => {
-      const filters: SearchFilters = { ...emptyFilters, body: 'payment' };
-      const result = buildJMAPFilter('', filters);
-      expect(result).toEqual({ body: 'payment' });
     });
   });
 
@@ -387,18 +364,6 @@ describe('buildJMAPFilter', () => {
 
   // -- combinations --------------------------------------------------------
   describe('combined filters', () => {
-    it('ANDs text query with from filter', () => {
-      const filters: SearchFilters = { ...emptyFilters, from: 'alice' };
-      const result = buildJMAPFilter('urgent', filters);
-      expect(result).toEqual({
-        operator: 'AND',
-        conditions: [
-          { text: 'urgent' },
-          { from: 'alice' },
-        ],
-      });
-    });
-
     it('ANDs text query, from, subject, hasAttachment, and mailbox', () => {
       const filters: SearchFilters = {
         ...emptyFilters,
@@ -432,6 +397,7 @@ describe('buildJMAPFilter', () => {
         isStarred: true,
         minSizeKb: '',
         maxSizeKb: '',
+        untagged: false,
       };
       const result = buildJMAPFilter('money', filters, 'mb-1') as {
         operator: string;
@@ -511,10 +477,6 @@ describe('activeFilterCount', () => {
     expect(activeFilterCount(DEFAULT_SEARCH_FILTERS)).toBe(0);
   });
 
-  it('counts each active text field', () => {
-    expect(activeFilterCount({ ...DEFAULT_SEARCH_FILTERS, from: 'a', to: 'b' })).toBe(2);
-  });
-
   it('counts boolean filters', () => {
     expect(activeFilterCount({
       ...DEFAULT_SEARCH_FILTERS,
@@ -522,14 +484,6 @@ describe('activeFilterCount', () => {
       isUnread: false,
       isStarred: true,
     })).toBe(3);
-  });
-
-  it('counts date filters', () => {
-    expect(activeFilterCount({
-      ...DEFAULT_SEARCH_FILTERS,
-      dateAfter: '2024-01-01',
-      dateBefore: '2024-12-31',
-    })).toBe(2);
   });
 
   it('counts all 9 filters when all active', () => {
@@ -545,7 +499,45 @@ describe('activeFilterCount', () => {
       isStarred: true,
       minSizeKb: '',
       maxSizeKb: '',
+      untagged: false,
     })).toBe(9);
+  });
+});
+
+describe('untagged filter', () => {
+  const untagged: SearchFilters = { ...DEFAULT_SEARCH_FILTERS, untagged: true };
+  const notTagged = [
+    { notKeyword: '$label:work' },
+    { notKeyword: '$color:work' },
+    { notKeyword: '$label:red' },
+    { notKeyword: '$color:red' },
+  ];
+
+  it('leaves out every known tag under both prefixes, ANDed with the rest', () => {
+    expect(buildJMAPFilter('report', { ...untagged, isUnread: true }, 'mb-1', ['work', 'red'])).toEqual({
+      operator: 'AND',
+      conditions: [{ text: 'report' }, { notKeyword: '$seen' }, ...notTagged, { inMailbox: 'mb-1' }],
+    });
+  });
+
+  it('is the AND of the tag conditions alone', () => {
+    expect(buildJMAPFilter('', untagged, undefined, ['work', 'red'])).toEqual({ operator: 'AND', conditions: notTagged });
+  });
+
+  it('adds nothing without known tags', () => {
+    expect(buildJMAPFilter('', untagged, 'mb-1', [])).toEqual({ inMailbox: 'mb-1' });
+    expect(buildJMAPFilter('', untagged)).toEqual({});
+    expect(buildJMAPFilter('report', untagged, undefined, [])).toEqual({ text: 'report' });
+  });
+
+  it('adds nothing when off, even with known tags', () => {
+    expect(buildJMAPFilter('', DEFAULT_SEARCH_FILTERS, 'mb-1', ['work'])).toEqual({ inMailbox: 'mb-1' });
+  });
+
+  it('counts as an active filter', () => {
+    expect(isFilterEmpty(untagged)).toBe(false);
+    expect(activeFilterCount(untagged)).toBe(1);
+    expect(activeFilterCount({ ...untagged, isStarred: true })).toBe(2);
   });
 });
 

@@ -2,16 +2,15 @@
 
 import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type WheelEvent } from "react";
 import { useTranslations } from "next-intl";
-import { Mail, Calendar, BookUser, HardDrive, Settings, PenSquare, MailOpen, Folder, Search, X, type AppIcon } from "@/components/icons";
-import { cn } from "@/lib/utils";
+import { Mail, Calendar, Users, Settings, PenSquare, MailOpen, Folder, Search, X, type AppIcon, ListCheck } from "@/components/icons";
+import { cn } from "@/lib/cn";
 import { useRestoredTabTitles } from "@/hooks/use-restored-tab-titles";
 import { useProTabStore, type ProTab, type ProTabKind, type ProPaneId } from "@/stores/pro-tab-store";
+import { EMAIL_SOURCES_DRAG_MIME, parseEmailSourcesPayload, type EmailDragSource } from "@/lib/email-drag-payload";
 import {
   PRO_TAB_DRAG_MIME,
-  EMAIL_IDS_DRAG_MIME,
   MAILBOX_DRAG_MIME,
   dragKindFromTypes,
-  parseEmailIdsPayload,
   parseMailboxDragPayload,
   type MailboxDragPayload,
 } from "@/components/pro/pro-shell-drop";
@@ -30,7 +29,7 @@ interface ProTabBarProps {
   /** Fires on tab drag start/end so the shell can show body drop zones. */
   onDragStateChange?: (dragging: boolean, tabId: string | null) => void;
   /** Emails dragged from a message list and dropped on this strip. */
-  onEmailDrop?: (emailIds: string[]) => void;
+  onEmailDrop?: (sources: EmailDragSource[]) => void;
   /** A sidebar folder dragged onto this strip - opens it as a folder tab. */
   onFolderDrop?: (payload: MailboxDragPayload) => void;
   className?: string;
@@ -39,8 +38,9 @@ interface ProTabBarProps {
 const TAB_ICONS: Record<ProTabKind, AppIcon> = {
   mail: Mail,
   calendar: Calendar,
-  contacts: BookUser,
-  files: HardDrive,
+  tasks: ListCheck,
+  contacts: Users,
+  files: Folder,
   settings: Settings,
   compose: PenSquare,
   email: MailOpen,
@@ -97,6 +97,9 @@ export function ProTabBar({
     ro.observe(strip);
     return () => ro.disconnect();
   }, [activeTabId, tabCount]);
+  useEffect(() => () => {
+    if (dragLeaveTimer.current !== null) window.clearTimeout(dragLeaveTimer.current);
+  }, []);
 
   // The strip draws no scrollbar: an ordinary mouse wheel moves along it.
   const handleStripWheel = (e: WheelEvent<HTMLDivElement>) => {
@@ -163,9 +166,9 @@ export function ProTabBar({
       if (payload) onFolderDrop?.(payload);
       return true;
     }
-    if (!e.dataTransfer.types.includes(EMAIL_IDS_DRAG_MIME)) return false;
-    const ids = parseEmailIdsPayload(e.dataTransfer.getData(EMAIL_IDS_DRAG_MIME));
-    if (ids.length > 0) onEmailDrop?.(ids);
+    if (!e.dataTransfer.types.includes(EMAIL_SOURCES_DRAG_MIME)) return false;
+    const sources = parseEmailSourcesPayload(e.dataTransfer.getData(EMAIL_SOURCES_DRAG_MIME));
+    if (sources.length > 0) onEmailDrop?.(sources);
     return true;
   };
 

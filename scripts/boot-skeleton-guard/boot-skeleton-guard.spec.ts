@@ -66,6 +66,11 @@ const CASES: Case[] = [
 ];
 
 async function seedStorage(context: BrowserContext, items: Seed) {
+  // A browser that keeps a sign-in carries the marker the page script sets
+  // (lib/signed-out-start.ts); without it the root sends a first visit to /login.
+  if (items["auth-storage"] || items["account-registry"]) {
+    await context.addCookies([{ name: "bulwark_local", value: "1", url: String(test.info().project.use.baseURL) }]);
+  }
   await context.addInitScript((seed) => {
     if (sessionStorage.getItem("__boot_guard_seeded")) return;
     localStorage.clear();
@@ -203,6 +208,34 @@ test("the login page hydrates what the server sent", async ({ browser }) => {
   expect(errors).toEqual([]);
 });
 
+// The frame the sign-in page and its skeleton share (app/login.css) draws one
+// shadow: around the card, or around card and footer on a picture. The panel at
+// the side has none, in the dark theme as in the light one.
+test("the sign-in card has one shadow, and none in the panel at the side", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  await page.goto("/en/login");
+  await page.getByRole("button", { name: /^sign in$/i }).first().waitFor({ timeout: 60_000 });
+  const shadows = (dark: boolean, attrs: Record<string, string>) => page.evaluate(({ dark, attrs }) => {
+    const root = document.documentElement;
+    root.classList.toggle("dark", dark);
+    for (const name of ["data-login-layout", "data-login-bg"]) {
+      if (name in attrs) root.setAttribute(name, attrs[name]);
+      else root.removeAttribute(name);
+    }
+    const has = (selector: string) => getComputedStyle(document.querySelector(selector)!).boxShadow !== "none";
+    return { card: has(".login-card"), panel: has(".login-panel") };
+  }, { dark, attrs });
+  for (const dark of [false, true]) {
+    const theme = dark ? "dark" : "light";
+    expect(await shadows(dark, {}), `${theme}, plain`).toEqual({ card: true, panel: false });
+    expect(await shadows(dark, { "data-login-bg": "image" }), `${theme}, picture`).toEqual({ card: false, panel: true });
+    expect(await shadows(dark, { "data-login-layout": "split" }), `${theme}, at the side`).toEqual({ card: false, panel: false });
+    expect(await shadows(dark, { "data-login-layout": "split", "data-login-bg": "image" }), `${theme}, at the side of a picture`).toEqual({ card: false, panel: false });
+  }
+  await context.close();
+});
+
 // The sign-in page and the mail view get only the first screen's part of the
 // catalog (i18n/first-screen.ts); the rest comes after the first paint. With the
 // rest held back, nothing they draw may be missing from that part.
@@ -242,6 +275,38 @@ test("the first screen's catalog has every key the sign-in page and the mail vie
       expect(await misses(login), `${path} @${viewport.width}`).toEqual([]);
     }
     await signedOut.close();
+  }
+});
+
+// The sign-in page's notices are on its first screen too: why the session ended,
+// a wipe of this device, mail the outbox lost. They draw from the first screen's
+// part of the catalog on the first render, with the rest of it held back.
+test("the sign-in page draws its notices from the first screen's catalog", async ({ browser }) => {
+  const reasons = [
+    { kind: "idle", minutes: 15, draftsUnsaved: true },
+    { kind: "max", hours: 8, draftsUnsaved: true },
+  ];
+  for (const reason of reasons) {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await context.addInitScript((r) => {
+      (window as unknown as { __holdCatalogRest: boolean }).__holdCatalogRest = true;
+      if (sessionStorage.getItem("__notices_seeded")) return;
+      sessionStorage.setItem("__notices_seeded", "1");
+      sessionStorage.setItem("session_end_reason", JSON.stringify(r));
+      sessionStorage.setItem("bulwark-offline-lost", JSON.stringify(["", "Quarterly report"]));
+      localStorage.setItem("bulwark-wipe-note", JSON.stringify({ unsent: 2 }));
+    }, reason);
+    const page = await context.newPage();
+    await page.goto("/en/login");
+    await page.getByRole("button", { name: /^sign in$/i }).first().waitFor({ timeout: 60_000 });
+    for (const id of ["session-expired-reason", "session-drafts-not-saved", "session-outbox-lost", "device-wipe-note"]) {
+      const text = (await page.getByTestId(id).first().innerText()).trim();
+      expect(text, `${reason.kind}: ${id}`).not.toBe("");
+    }
+    expect(await page.getByTestId("session-outbox-lost").innerText()).toContain("Quarterly report");
+    const misses = await page.evaluate(() => (window as unknown as { __bulwarkCatalogMisses?: string[] }).__bulwarkCatalogMisses ?? []);
+    expect(misses, reason.kind).toEqual([]);
+    await context.close();
   }
 });
 

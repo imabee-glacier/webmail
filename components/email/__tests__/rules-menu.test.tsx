@@ -5,20 +5,30 @@ import type { QuickRuleTarget } from '@/lib/filters/quick-rule-target';
 
 const targets = new Map<string, QuickRuleTarget | null>();
 
+const spamBypassIds = new Set<string>();
+
 vi.mock('@/lib/filters/quick-rule-target', () => ({
   resolveQuickRuleTarget: (email: Email) => targets.get(email.id) ?? null,
   getOwnAddresses: () => new Set(['me@example.org']),
   getRuleAccountAddresses: () => ({ own: new Set(['me@example.org']), main: new Set(['me@example.org']) }),
   knownListId: () => null,
+  knownSpamBypass: (_target: unknown, email: Email) => spamBypassIds.has(email.id),
   loadListIds: async () => {},
   sourceMailboxOf: () => ({ id: 'inbox' }),
 }));
 
 const runPresetRule = vi.fn(async () => {});
+const openRuleWithSenders = vi.fn(async () => {});
 vi.mock('@/lib/filters/quick-rule-flow', () => ({
   runPresetRule: (...args: unknown[]) => runPresetRule(...(args as [])),
+  openRuleWithSenders: (...args: unknown[]) => openRuleWithSenders(...(args as [])),
   ensureFiltersStatus: () => {},
   openFilterSettings: async () => {},
+}));
+
+const readAccountFilters = vi.fn(async () => ({ parsed: { isOpaque: false, rules: [] } }));
+vi.mock('@/lib/filters/account-filters', () => ({
+  readAccountFilters: (...args: unknown[]) => readAccountFilters(...(args as [])),
 }));
 
 const { RulesContextSubMenu } = await import('../rules-menu');
@@ -67,10 +77,59 @@ function openRules() {
 describe('Rules entry of the message menu', () => {
   beforeEach(() => {
     targets.clear();
+    spamBypassIds.clear();
     runPresetRule.mockClear();
+    openRuleWithSenders.mockClear();
+    readAccountFilters.mockReset();
+    readAccountFilters.mockResolvedValue({ parsed: { isOpaque: false, rules: [] } });
     useAuthStore.setState({ client } as never);
     useFilterStore.setState({ selectedAccountId: 'a', isSupported: true, isLoading: false, error: null, isOpaque: false });
     useSettingsStore.setState({ emailKeywords: [{ id: 'work', label: 'Work', color: 'blue' }] } as never);
+  });
+
+  it('offers editable existing rules and opens the selected one with the message sender', async () => {
+    const t = target();
+    targets.set('e1', t);
+    const existing = {
+      id: 'existing',
+      name: 'Newsletters',
+      enabled: true,
+      matchType: 'all',
+      conditions: [{ field: 'subject', comparator: 'contains', value: 'weekly' }],
+      actions: [{ type: 'mark_read' }],
+      stopProcessing: false,
+    };
+    readAccountFilters.mockResolvedValue({
+      parsed: {
+        isOpaque: false,
+        rules: [
+          existing,
+          { ...existing, id: 'external', name: 'External', origin: 'external' },
+          // Needs both: a From condition added here would narrow it to Anna's mail.
+          {
+            ...existing,
+            id: 'both',
+            name: 'Both',
+            conditions: [...existing.conditions, { field: 'to', comparator: 'contains', value: 'team@' }],
+          },
+        ],
+      },
+    } as never);
+    renderMenu(email('e1'));
+    openRules();
+    expect(screen.getByTestId('rules:add-sender').getAttribute('title')).toBe('anna@acme.com');
+    fireEvent.mouseEnter(screen.getByTestId('rules:add-sender').parentElement!);
+    const item = await screen.findByTestId('rules:add-sender:existing');
+    expect(screen.queryByTestId('rules:add-sender:external')).toBeNull();
+    expect(screen.queryByTestId('rules:add-sender:both')).toBeNull();
+    fireEvent.click(item);
+    expect(openRuleWithSenders).toHaveBeenCalledWith(
+      t,
+      'existing',
+      [{ email: 'anna@acme.com', name: 'Anna Schmidt' }],
+      'inbox',
+      expect.any(Object),
+    );
   });
 
   it('is hidden for an account without Sieve', () => {
@@ -79,10 +138,10 @@ describe('Rules entry of the message menu', () => {
     expect(screen.queryByTestId('ctx-rules')).toBeNull();
   });
 
-  it('is hidden for a message in a shared account', () => {
-    targets.set('e1', target({ shared: true, key: 'shared' }));
+  it('is offered for a message in a shared account whose script the login reaches', () => {
+    targets.set('e1', target({ shared: true, key: 'shared', accountId: 'c', sieveAccountId: 'c' }));
     renderMenu(email('e1'));
-    expect(screen.queryByTestId('ctx-rules')).toBeNull();
+    expect(screen.getByTestId('ctx-rules')).toBeTruthy();
   });
 
   it('is disabled, with the reason, for a selection that spans accounts', () => {
@@ -144,6 +203,21 @@ describe('Rules entry of the message menu', () => {
     expect(screen.getByTestId('rules:move_sender:shared').closest('[data-native-submenu]')).not.toBeNull();
   });
 
+  it('draws Junk with the Junk icon in the folder list, as the sidebar does', () => {
+    const boxes = [
+      { id: 'inbox', name: 'Inbox', role: 'inbox', parentId: null, myRights: { mayAddItems: true } },
+      { id: 'junk', name: 'Spam', role: 'junk', parentId: null, myRights: { mayAddItems: true } },
+      { id: 'news', name: 'News', role: null, parentId: null, myRights: { mayAddItems: true } },
+    ] as unknown as Mailbox[];
+    targets.set('e1', target({ mailboxes: boxes }));
+    renderMenu(email('e1'));
+    openRules();
+    fireEvent.mouseEnter(screen.getByTestId('rules:move_sender').parentElement!);
+    const iconOf = (id: string) => screen.getByTestId(`rules:move_sender:${id}`).querySelector('svg')?.getAttribute('class') ?? '';
+    expect(iconOf('junk')).toContain('tabler-icon-shield-exclamation');
+    expect(iconOf('news')).toContain('tabler-icon-folder');
+  });
+
   it('disables Block sender with a hint when the account has no Junk folder', () => {
     targets.set('e1', target());
     renderMenu(email('e1'));
@@ -175,5 +249,24 @@ describe('Rules entry of the message menu', () => {
     // Mail to the account's own address is all its mail: no To chip.
     expect(editor.suggestions.map((s) => s.id)).toEqual(['sender', 'domain', 'subject']);
     useQuickRuleStore.getState().closeEditor();
+  });
+
+  // #2076: Rules menu pre-enables includeSpam when the message bypassed spam filtering.
+  it('enables includeSpam for Create rule… and Always move… on a spam-bypassed message (#2076)', () => {
+    targets.set('e-bypass', target());
+    spamBypassIds.add('e-bypass');
+    renderMenu(email('e-bypass'));
+    openRules();
+
+    fireEvent.click(screen.getByTestId('rules:create'));
+    expect(useQuickRuleStore.getState().editor?.rule.includeSpam).toBe(true);
+    useQuickRuleStore.getState().closeEditor();
+
+    fireEvent.mouseEnter(screen.getByTestId('rules:move_sender').parentElement!);
+    fireEvent.click(screen.getByTestId('rules:move_sender:news'));
+    expect(runPresetRule).toHaveBeenCalledWith(expect.objectContaining({
+      preset: expect.objectContaining({ kind: 'move_sender' }),
+      subject: expect.objectContaining({ includeSpam: true }),
+    }));
   });
 });

@@ -33,14 +33,12 @@ vi.mock('../plugin-sandbox/host-bridge', () => ({
   })),
   SandboxInstance: class {},
 }));
-vi.mock('../plugin-sandbox/host-api', () => ({
-  cancelPluginDialogs: vi.fn(),
-}));
 vi.mock('../plugin-sandbox/shortcuts', () => ({
   registerShortcuts: (...args: unknown[]) => mocks.registerShortcuts(...args),
 }));
 
-import { loadSandboxedPlugin, unloadSandboxedPlugin, setSandboxStoreAccessor, setSandboxLocale } from '../plugin-sandbox/loader';
+import { forgetSlotOffers, loadSandboxedPlugin, unloadSandboxedPlugin, setSandboxStoreAccessor, setSandboxLocale } from '../plugin-sandbox/loader';
+import { rememberSlotSize } from '../plugin-sandbox/slot-heights';
 import { get as getActive, offersForSlot } from '../plugin-sandbox/registry';
 
 const CODE = 'export default { activate() {} }';
@@ -69,6 +67,9 @@ function plugin(overrides: Partial<InstalledPlugin> = {}): InstalledPlugin {
 function fakeBackground() {
   const bg = {
     initPromise: Promise.resolve({ hooks: [], slots: [], shortcuts: [] }) as Promise<unknown>,
+    // The frame has run the bundle (hooks-declared); the hooks come with init here.
+    hooksDeclared: Promise.resolve([] as string[]),
+    hooksReady: true,
     invokeHook: vi.fn(),
     closed: false,
     destroy: vi.fn(() => { bg.closed = true; }),
@@ -101,6 +102,29 @@ afterEach(() => {
 function lastStatus() {
   return statuses[statuses.length - 1];
 }
+
+// Whatever starts it (the start of the page, the user turning it on), a plugin the server's
+// last answer refused doesn't run until a sync takes it back (plugin-store.ts).
+describe('loadSandboxedPlugin for a plugin the server refused', () => {
+  it('starts nothing, and says why', async () => {
+    mocks.getCode.mockResolvedValue(CODE);
+    await loadSandboxedPlugin(plugin({ refusedByServer: 'the server refuses it' }));
+    expect(lastStatus()).toMatchObject({ id: 'managed-plugin', status: 'error', error: 'server-refused' });
+    expect(mocks.createBackgroundInstance).not.toHaveBeenCalled();
+    expect(mocks.getCode).not.toHaveBeenCalled();
+  });
+
+  it('starts nothing this page could not check', async () => {
+    mocks.getCode.mockResolvedValue(CODE);
+    await loadSandboxedPlugin(plugin({ signatureUnchecked: 'unchecked' }));
+    expect(lastStatus()).toMatchObject({ id: 'managed-plugin', status: 'error', error: 'signature-unchecked' });
+    await loadSandboxedPlugin(plugin({ signatureUnchecked: 'key-gone' }));
+    expect(lastStatus()).toMatchObject({ id: 'managed-plugin', status: 'error', error: 'signing-key-gone' });
+    await loadSandboxedPlugin(plugin({ signatureUnchecked: 'key-changed' }));
+    expect(lastStatus()).toMatchObject({ id: 'managed-plugin', status: 'error', error: 'signing-key-changed' });
+    expect(mocks.createBackgroundInstance).not.toHaveBeenCalled();
+  });
+});
 
 describe('loadSandboxedPlugin under the OS policy of the device', () => {
   it('starts nothing the policy refuses: no frame, no download', async () => {
@@ -155,9 +179,13 @@ describe('loadSandboxedPlugin when a frame is slow to boot', () => {
   const hung = () => ({ ...fakeBackground(), initPromise: new Promise(() => {}) });
 
   // The bundle check runs on real promises and crypto: wait for the frame
-  // that is due before moving the clock past its timeout.
+  // that is due before moving the clock past its timeout. A clock moved
+  // before the frame exists leaves its timeout unfired and the load hanging,
+  // so the wait is bounded by real time, not by a number of turns.
   const framesStarted = async (count: number) => {
-    for (let i = 0; i < 2000 && mocks.createBackgroundInstance.mock.calls.length < count; i++) {
+    const deadline = performance.now() + 10_000;
+    while (mocks.createBackgroundInstance.mock.calls.length < count) {
+      if (performance.now() > deadline) throw new Error(`frame ${count} did not start`);
       await new Promise((resolve) => setImmediate(resolve));
     }
     await new Promise((resolve) => setImmediate(resolve));
@@ -303,6 +331,40 @@ describe('a plugin turned off during its first start, with no remembered slots',
     expect(getActive('managed-plugin')).toBeDefined();
     expect(lastStatus()).toMatchObject({ id: 'managed-plugin', status: 'running' });
   });
+
+  // #2274: its frame has the microphone it was created with.
+  it('starts over, not on, when the user took a permission back while it was starting', async () => {
+    const { bg, finish } = startingFrame();
+    const calls = { permissions: ['media:microphone'] };
+    const load = loadSandboxedPlugin(plugin({ ...calls, grantedPermissions: ['media:microphone'] }));
+    await started();
+
+    unloadSandboxedPlugin('managed-plugin');
+    const again = loadSandboxedPlugin(plugin(calls));
+    finish(INFO);
+    await Promise.all([load, again]);
+
+    expect(bg.destroy).toHaveBeenCalled();
+    expect(mocks.createBackgroundInstance).toHaveBeenCalledTimes(2);
+    const [{ plugin: restarted }] = mocks.createBackgroundInstance.mock.lastCall as [{ plugin: InstalledPlugin }];
+    expect(restarted.grantedPermissions).toBeUndefined();
+  });
+
+  it('stays off when it is turned off again before it could start over', async () => {
+    const { finish } = startingFrame();
+    const calls = { permissions: ['media:microphone'] };
+    const load = loadSandboxedPlugin(plugin({ ...calls, grantedPermissions: ['media:microphone'] }));
+    await started();
+
+    unloadSandboxedPlugin('managed-plugin');
+    const again = loadSandboxedPlugin(plugin(calls));
+    unloadSandboxedPlugin('managed-plugin');
+    finish(INFO);
+    await Promise.all([load, again]);
+
+    expect(mocks.createBackgroundInstance).toHaveBeenCalledTimes(1);
+    expect(getActive('managed-plugin')).toBeUndefined();
+  });
 });
 
 describe('loadSandboxedPlugin bundle sourcing', () => {
@@ -319,7 +381,7 @@ describe('loadSandboxedPlugin bundle sourcing', () => {
     mocks.getCode.mockResolvedValue(null);
     mocks.downloadManagedBundle.mockResolvedValue(CODE);
     await loadSandboxedPlugin(plugin());
-    expect(mocks.downloadManagedBundle).toHaveBeenCalledWith('managed-plugin', HASH, { requireSignature: false });
+    expect(mocks.downloadManagedBundle).toHaveBeenCalledWith(expect.objectContaining({ id: 'managed-plugin', bundleHash: HASH }));
     expect(mocks.saveCode).toHaveBeenCalledWith('managed-plugin', CODE);
     expect(lastStatus()).toMatchObject({ status: 'running' });
     expect(getActive('managed-plugin')?.code).toBe(CODE);
@@ -356,7 +418,7 @@ describe('loadSandboxedPlugin bundle sourcing', () => {
   it('accepts a managed bundle without a recorded hash (older records)', async () => {
     mocks.downloadManagedBundle.mockResolvedValue(CODE);
     await loadSandboxedPlugin(plugin({ bundleHash: undefined }));
-    expect(mocks.downloadManagedBundle).toHaveBeenCalledWith('managed-plugin', undefined, { requireSignature: false });
+    expect(mocks.downloadManagedBundle).toHaveBeenCalledWith(expect.objectContaining({ id: 'managed-plugin', bundleHash: undefined }));
     expect(lastStatus()).toMatchObject({ status: 'running' });
   });
 
@@ -416,7 +478,8 @@ describe('plugin shortcuts', () => {
 
     await loadSandboxedPlugin(plugin({ permissions: ['ui:keyboard'] }));
 
-    expect(mocks.registerShortcuts).toHaveBeenCalledWith(expect.anything(), SHORTCUT);
+    // The plugin too: its handler gets the context its permissions allow (app-context.ts).
+    expect(mocks.registerShortcuts).toHaveBeenCalledWith(expect.anything(), SHORTCUT, expect.objectContaining({ id: expect.any(String) }));
   });
 });
 
@@ -434,7 +497,8 @@ describe('setSandboxLocale', () => {
 
 describe('failing hooks', () => {
   it('turns a plugin off on its third failure, not its second', async () => {
-    const { emailHooks, pluginErrorTracker } = await import('../plugin-hooks');
+    const { emailHooks } = await import('../plugin-hooks');
+    const { pluginErrorTracker } = await import('../plugin-hook-bus');
     const { setupSandboxAutoDisable } = await import('../plugin-sandbox/loader');
     const markAutoDisabled = vi.fn();
     setSandboxStoreAccessor({ setPluginStatus: () => {}, markAutoDisabled });
@@ -525,7 +589,7 @@ describe('slots remembered from the last start', () => {
     await load;
   });
 
-  it('takes them down when the plugin fails to start', async () => {
+  it('keeps them as failed when the plugin fails to start, so each says so instead of vanishing', async () => {
     localStorage.setItem('plugin-slot-offers:managed-plugin', JSON.stringify({ hash: HASH, slots: OFFERS }));
     const { fail } = startingBackground();
     const load = loadSandboxedPlugin(plugin(perms));
@@ -533,9 +597,25 @@ describe('slots remembered from the last start', () => {
 
     fail(new Error('boom'));
     await load;
-    expect(offersForSlot('sidebar-section')).toEqual([]);
-    expect(getActive('managed-plugin')).toBeUndefined();
+    expect(offersForSlot('sidebar-section')).toEqual([{ pluginId: 'managed-plugin', order: 100, hasShouldShow: false, failed: true }]);
+    expect(getActive('managed-plugin')?.failed).toBe('boom');
     expect(lastStatus()).toMatchObject({ status: 'error' });
+
+    // Turned on again (or the page asks again): a fresh start, not the failed entry.
+    mocks.createBackgroundInstance.mockImplementation(() => ({ ...fakeBackground(), initPromise: Promise.resolve({ hooks: [], slots: OFFERS, shortcuts: [] }) }));
+    await loadSandboxedPlugin(plugin(perms));
+    expect(getActive('managed-plugin')?.failed).toBeUndefined();
+    expect(offersForSlot('sidebar-section')).toEqual([{ pluginId: 'managed-plugin', order: 100, hasShouldShow: false }]);
+    unloadSandboxedPlugin('managed-plugin');
+  });
+
+  it('offers nothing when a plugin with no slots from before fails to start', async () => {
+    const { fail } = startingBackground();
+    const load = loadSandboxedPlugin(plugin(perms));
+    await new Promise((r) => setTimeout(r, 20));
+    fail(new Error('boom'));
+    await load;
+    expect(getActive('managed-plugin')).toBeUndefined();
   });
 
   it('is not marked failed when it was turned off while starting', async () => {
@@ -549,5 +629,33 @@ describe('slots remembered from the last start', () => {
     fail(new Error('sandbox destroyed'));
     await load;
     expect(lastStatus()).toMatchObject({ status: 'disabled' });
+  });
+});
+
+describe('frame heights', () => {
+  const perms = { permissions: ['ui:email-banner', 'ui:side-panel'], grantedPermissions: ['ui:email-banner', 'ui:side-panel'] } as Partial<InstalledPlugin>;
+  beforeEach(() => {
+    localStorage.clear();
+    mocks.getCode.mockResolvedValue(CODE);
+  });
+
+  it('keeps the height a plugin declares for the first run of a slot, within the limit of the slot, with the bundle it came from', async () => {
+    mocks.createBackgroundInstance.mockImplementation(() => ({ ...fakeBackground(), initPromise: Promise.resolve({ hooks: [], shortcuts: [], slots: [
+      { name: 'email-banner', hasShouldShow: false, order: 100, placeholderHeight: 9000 },
+      { name: 'side-panel', hasShouldShow: false, order: 100, fill: true, placeholderHeight: 300 },
+    ] }) }));
+    await loadSandboxedPlugin(plugin(perms));
+    const entry = getActive('managed-plugin')!;
+    expect(entry.bundleHash).toBe(HASH);
+    expect(entry.slotOffers.find((o) => o.name === 'email-banner')?.placeholderHeight).toBe(400);
+    // A frame that fills its panel has the panel's height.
+    expect(entry.slotOffers.find((o) => o.name === 'side-panel')?.placeholderHeight).toBeUndefined();
+    unloadSandboxedPlugin('managed-plugin');
+  });
+
+  it('forgets the remembered heights with the remembered slots when the plugin is removed', () => {
+    rememberSlotSize('managed-plugin', HASH, 'email-banner', 'desktop', { height: 40 });
+    forgetSlotOffers('managed-plugin');
+    expect(localStorage.getItem('plugin-slot-heights:managed-plugin')).toBeNull();
   });
 });

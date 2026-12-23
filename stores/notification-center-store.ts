@@ -1,9 +1,11 @@
 import { create } from 'zustand';
-import { generateUUID } from '@/lib/utils';
+import { onFullSignOut } from '@/lib/sign-out-cleanup';
+import { generateUUID } from '@/lib/uuid';
 
 // The in-app notification list behind the bell: what plugins showed with
 // api.notifications.show and the app's own error and warning toasts. Kept in
-// this browser only (localStorage), the last MAX_ENTRIES of them.
+// this browser only (localStorage), the last MAX_ENTRIES of them, until
+// everyone signs out.
 
 export const MAX_ENTRIES = 50;
 const STORAGE_KEY = 'notification-center';
@@ -21,6 +23,7 @@ export interface CenterEntry {
   tag?: string;
   /** A link the plugin added (checked by the host when it was shown). */
   action?: { label: string; url: string };
+  path?: string;
   read: boolean;
 }
 
@@ -31,6 +34,7 @@ interface NotificationCenterState {
   add: (input: CenterEntryInput) => void;
   markRead: (id: string) => void;
   markAllRead: () => void;
+  dismiss: (id: string) => void;
   clear: () => void;
 }
 
@@ -40,7 +44,23 @@ function isEntry(value: unknown): value is CenterEntry {
   return typeof e.id === 'string' && typeof e.time === 'number' && typeof e.title === 'string'
     && typeof e.body === 'string' && typeof e.read === 'boolean'
     && (e.level === 'error' || e.level === 'warning' || e.level === 'info')
-    && (e.action === undefined || isLink(e.action));
+    && (e.action === undefined || isLink(e.action))
+    && (e.path === undefined || isInternalPath(e.path));
+}
+
+function isInternalPath(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return false;
+  if (value.length > 2048 || value.includes('\\')) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  try {
+    const url = new URL(value, 'http://notification.local');
+    return url.origin === 'http://notification.local' && url.pathname.startsWith('/');
+  } catch {
+    return false;
+  }
 }
 
 // Storage is the user's own, but a link is only ever shown when it is http(s).
@@ -89,6 +109,7 @@ export const useNotificationCenterStore = create<NotificationCenterState>((set, 
       ...(input.pluginId ? { pluginId: input.pluginId, pluginName: input.pluginName ?? input.pluginId } : {}),
       ...(input.tag ? { tag: input.tag } : {}),
       ...(input.action && isLink(input.action) ? { action: { label: input.action.label, url: input.action.url } } : {}),
+      ...(isInternalPath(input.path) ? { path: input.path } : {}),
       read: false,
     };
     const entries = [entry, ...get().entries].slice(0, MAX_ENTRIES);
@@ -104,6 +125,12 @@ export const useNotificationCenterStore = create<NotificationCenterState>((set, 
 
   markAllRead: () => {
     const entries = get().entries.map((e) => (e.read ? e : { ...e, read: true }));
+    set({ entries });
+    save(entries);
+  },
+
+  dismiss: (id) => {
+    const entries = get().entries.filter((e) => e.id !== id);
     set({ entries });
     save(entries);
   },
@@ -129,3 +156,6 @@ export function recordNotification(input: CenterEntryInput): void {
 export function reloadNotificationCenter(): void {
   useNotificationCenterStore.setState({ entries: load() });
 }
+
+// Once everyone has signed out, the next person in this tab finds an empty list.
+onFullSignOut(() => useNotificationCenterStore.getState().clear());

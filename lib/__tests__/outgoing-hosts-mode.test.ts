@@ -29,7 +29,11 @@ vi.mock('@/lib/security/same-origin', () => ({ rejectCrossOriginRequest: () => n
 const bimiResolve = vi.hoisted(() => vi.fn(async (_domain: string) => null));
 vi.mock('@/lib/bimi/lookup', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/bimi/lookup')>()),
-  bimiResolver: () => ({ resolve: bimiResolve, clear: () => {} }),
+  bimiResolver: () => ({
+    resolve: bimiResolve,
+    answer: async (domain: string) => ({ indicator: await bimiResolve(domain), deferred: false }),
+    clear: () => {},
+  }),
 }));
 
 import { configManager } from '@/lib/admin/config-manager';
@@ -59,6 +63,12 @@ const probes: Record<string, () => Promise<boolean>> = {
     await checkOnce();
     return fetchedHosts().includes('version.telemetry.bulwarkmail.org');
   },
+  license: async () => {
+    // Activating with a code is the one call that needs no licence installed.
+    const { activateWithCode } = await import('@/lib/license');
+    await activateWithCode('BW-TEST-TEST-TEST');
+    return fetchedHosts().includes('license.bulwarkmail.org');
+  },
   'push-relay': async () => {
     const { resolvePushRelayOptions, resolveDefaultRelayUrl } = await import('@/lib/push-relays');
     return resolvePushRelayOptions({}).some((o) => isBuiltInHost(o.url)) || isBuiltInHost(resolveDefaultRelayUrl({}));
@@ -86,14 +96,9 @@ const probes: Record<string, () => Promise<boolean>> = {
     const { dictionaryDownloadAllowed } = await import('@/lib/desktop/dictionary-download');
     return dictionaryDownloadAllowed();
   },
-  translate: async () => {
-    const { POST } = await import('@/app/api/translate/route');
-    await POST(new NextRequest('https://webmail.example/api/translate', {
-      method: 'POST', body: JSON.stringify({ text: 'Hallo Welt', target: 'en', source: 'de' }),
-    }));
-    return fetchedHosts().includes('api.mymemory.translated.net');
-  },
   maps: async () => mapsLinksAllowed(),
+  'maps-openstreetmap': async () => mapsLinksAllowed(),
+  'maps-cartes': async () => mapsLinksAllowed(),
   wkd: async () => wkdAllowed(),
   'dev-avatars': async () => sampleAvatarsAllowed(),
 };
@@ -103,6 +108,7 @@ beforeAll(() => {
   process.env.ADMIN_CONFIG_DIR = dir;
   process.env.TELEMETRY_DATA_DIR = path.join(dir, 'telemetry');
   process.env.VERSION_CHECK_DATA_DIR = path.join(dir, 'version');
+  process.env.LICENSE_DATA_DIR = path.join(dir, 'license');
   delete process.env.NO_THIRD_PARTY_TRAFFIC;
 });
 afterAll(() => {
@@ -111,6 +117,7 @@ afterAll(() => {
   delete process.env.ADMIN_CONFIG_DIR;
   delete process.env.TELEMETRY_DATA_DIR;
   delete process.env.VERSION_CHECK_DATA_DIR;
+  delete process.env.LICENSE_DATA_DIR;
 });
 beforeEach(() => {
   fetchMock.mockClear();

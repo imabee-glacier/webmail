@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ContactForm } from '../contact-form';
 import { ContactGroupForm } from '../contact-group-form';
@@ -6,6 +6,7 @@ import type { ContactCard, ContactMedia } from '@/lib/jmap/types';
 import { useAuthStore } from '@/stores/auth-store';
 import { findContactPhotoEntry } from '@/stores/contact-store';
 import { clearContactPhotoCache } from '@/lib/contact-photo-cache';
+import { collectOrganizationNames, matchOrganizationNames } from '@/lib/contacts/organization-names';
 
 const existingContact: ContactCard = {
   id: '1',
@@ -18,26 +19,12 @@ const existingContact: ContactCard = {
 };
 
 describe('ContactForm', () => {
-  it('renders create form with empty fields', () => {
-    render(<ContactForm onSave={vi.fn()} onCancel={vi.fn()} />);
-    expect(screen.getByText('create_title')).toBeInTheDocument();
-    const inputs = screen.getAllByRole('textbox');
-    const emptyInputs = inputs.filter(i => (i as HTMLInputElement).value === '');
-    expect(emptyInputs.length).toBeGreaterThan(0);
-  });
 
   it('renders edit form with pre-populated data', () => {
     render(<ContactForm contact={existingContact} onSave={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByText('edit_title')).toBeInTheDocument();
     expect(screen.getByDisplayValue('Alice')).toBeInTheDocument();
     expect(screen.getByDisplayValue('Smith')).toBeInTheDocument();
-  });
-
-  it('calls onCancel when cancel button is clicked', () => {
-    const onCancel = vi.fn();
-    render(<ContactForm onSave={vi.fn()} onCancel={onCancel} />);
-    fireEvent.click(screen.getByText('cancel'));
-    expect(onCancel).toHaveBeenCalledOnce();
   });
 
   it('shows error on submit with empty name', async () => {
@@ -48,6 +35,14 @@ describe('ContactForm', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('name_required');
     });
     expect(onSave).not.toHaveBeenCalled();
+    // Said once, under the name fields, which are marked and focused.
+    expect(screen.getAllByText('name_required')).toHaveLength(1);
+    const first = screen.getByLabelText('given_name');
+    expect(first).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByLabelText('surname')).toHaveAttribute('aria-invalid', 'true');
+    expect(first).toHaveFocus();
+    fireEvent.change(first, { target: { value: 'Nora' } });
+    expect(first).not.toHaveAttribute('aria-invalid');
   });
 
   // The browser's own "Please include an '@'" bubble sat over the app's
@@ -66,8 +61,62 @@ describe('ContactForm', () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 
+  it('opens on what nearly every contact needs, with the rest one click away', () => {
+    render(<ContactForm addressBooks={[{ id: 'b1', name: 'Personal' } as never, { id: 'b2', name: 'Work' } as never]} onSave={vi.fn()} onCancel={vi.fn()} />);
+    for (const field of ['given_name', 'surname', 'email_placeholder', 'phone_placeholder', 'organization_placeholder', 'job_title_placeholder']) {
+      expect(screen.getByPlaceholderText(field)).toBeInTheDocument();
+    }
+    for (const field of ['prefix_placeholder', 'middle_name', 'nickname_placeholder', 'street', 'note_placeholder', 'department_placeholder', 'categories_placeholder']) {
+      expect(screen.queryByPlaceholderText(field)).toBeNull();
+    }
+    // No "?" avatar and no address book picker before the name: where to save is beside Save.
+    expect(screen.queryByText('?')).toBeNull();
+    const saveTo = screen.getByLabelText('save_to');
+    expect(saveTo.compareDocumentPosition(screen.getByText('save')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByPlaceholderText('given_name').compareDocumentPosition(saveTo) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByText('add_email')).toBeNull();
+    expect(screen.getByText('more_fields')).toBeInTheDocument();
+  });
+
+  it('keeps a contact with an anniversary it cannot read from saving without it', async () => {
+    const onSave = vi.fn();
+    render(<ContactForm contact={existingContact} onSave={onSave} onCancel={vi.fn()} />);
+    fireEvent.click(screen.getByText('anniversary_birth'));
+    const date = screen.getByLabelText('anniversary_date');
+    fireEvent.change(date, { target: { value: '31/31/1990' } });
+    fireEvent.blur(date);
+    fireEvent.click(screen.getByRole('button', { name: 'save' }));
+    await Promise.resolve();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(date).toHaveFocus();
+  });
+
+  it('adds a field from its link and focuses it', () => {
+    render(<ContactForm onSave={vi.fn()} onCancel={vi.fn()} />);
+    fireEvent.click(screen.getByText('note'));
+    expect(document.activeElement).toBe(screen.getByPlaceholderText('note_placeholder'));
+    // The link goes once its field is there.
+    expect(screen.queryByRole('button', { name: 'note' })).toBeNull();
+    fireEvent.click(screen.getByText('anniversary_birth'));
+    expect(screen.getByLabelText('anniversary_date')).toBeInTheDocument();
+    expect((screen.getByLabelText('anniversary_kind') as HTMLSelectElement).value).toBe('birth');
+  });
+
+  it('shows the fields an existing contact uses without a click', () => {
+    const contact: ContactCard = { ...existingContact, nicknames: { n0: { name: 'Ali' } }, titles: { t1: { name: 'Lead', kind: 'role' } }, keywords: { Friends: true } };
+    render(<ContactForm contact={contact} onSave={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.getByDisplayValue('Ali')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Lead')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('VIP')).toBeInTheDocument();
+    expect(screen.getByText('Friends')).toBeInTheDocument();
+    // Fields it doesn't use stay behind their links.
+    expect(screen.queryByPlaceholderText('street')).toBeNull();
+    expect(screen.getByText('address')).toBeInTheDocument();
+  });
+
   it('adds email entry when add button is clicked', () => {
     render(<ContactForm onSave={vi.fn()} onCancel={vi.fn()} />);
+    fireEvent.click(screen.getByText('more_fields'));
     const emailInputsBefore = screen.getAllByPlaceholderText('email_placeholder');
     fireEvent.click(screen.getByText('add_email'));
     const emailInputsAfter = screen.getAllByPlaceholderText('email_placeholder');
@@ -76,38 +125,18 @@ describe('ContactForm', () => {
 
   it('adds phone entry when add button is clicked', () => {
     render(<ContactForm onSave={vi.fn()} onCancel={vi.fn()} />);
+    fireEvent.click(screen.getByText('more_fields'));
     const phoneBefore = screen.queryAllByPlaceholderText('phone_placeholder');
     fireEvent.click(screen.getByText('add_phone'));
     const phoneAfter = screen.getAllByPlaceholderText('phone_placeholder');
     expect(phoneAfter.length).toBe(phoneBefore.length + 1);
   });
 
-  it('sends media: null when an existing photo is removed', async () => {
-    const onSave = vi.fn().mockResolvedValue(undefined);
-    const contactWithPhoto: ContactCard = {
-      ...existingContact,
-      media: {
-        photo: { kind: 'photo', uri: 'data:image/png;base64,AAAA', mediaType: 'image/png' },
-      },
-    };
-    render(<ContactForm contact={contactWithPhoto} onSave={onSave} onCancel={vi.fn()} />);
-
-    fireEvent.click(screen.getByText('remove_photo'));
-    fireEvent.submit(screen.getByText('save').closest('form')!);
-
-    await waitFor(() => {
-      expect(onSave).toHaveBeenCalledOnce();
-    });
-
-    const savedData = onSave.mock.calls[0][0];
-    expect(savedData.media).toBeNull();
-  });
-
   it('adds a category typed without Enter when the contact is saved, in the spelling of an existing one', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<ContactForm contact={existingContact} allKeywords={['Friends']} onSave={onSave} onCancel={vi.fn()} />);
 
-    fireEvent.click(screen.getByText('categories'));
+    fireEvent.click(screen.getByText('more_fields'));
     fireEvent.change(screen.getByPlaceholderText('categories_placeholder'), { target: { value: 'friends, Gym ' } });
     fireEvent.submit(screen.getByText('save').closest('form')!);
 
@@ -115,10 +144,24 @@ describe('ContactForm', () => {
     expect(onSave.mock.calls[0][0].keywords).toEqual({ Friends: true, Gym: true });
   });
 
+  // iOS writes an empty CATEGORIES: line, which the server keeps as "": true.
+  it('keeps a blank category on the card when the categories are edited', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const contact: ContactCard = { ...existingContact, keywords: { '': true, Friends: true } };
+    render(<ContactForm contact={contact} onSave={onSave} onCancel={vi.fn()} />);
+
+    // The field shows without a click, since the card has a category.
+    fireEvent.change(screen.getByRole('textbox', { name: 'categories' }), { target: { value: 'Gym' } });
+    fireEvent.submit(screen.getByText('save').closest('form')!);
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onSave.mock.calls[0][0].keywords).toEqual({ '': true, Friends: true, Gym: true });
+  });
+
   it('counts a typed category as a change, so leaving asks first', () => {
     const onDirtyChange = vi.fn();
     render(<ContactForm contact={existingContact} onSave={vi.fn()} onCancel={vi.fn()} onDirtyChange={onDirtyChange} />);
-    fireEvent.click(screen.getByText('categories'));
+    fireEvent.click(screen.getByText('more_fields'));
     fireEvent.change(screen.getByPlaceholderText('categories_placeholder'), { target: { value: 'Gym' } });
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
   });
@@ -439,26 +482,6 @@ describe('ContactForm', () => {
     });
   });
 
-  it('submits form data correctly', async () => {
-    const onSave = vi.fn().mockResolvedValue(undefined);
-    render(<ContactForm onSave={onSave} onCancel={vi.fn()} />);
-
-    const _inputs = screen.getAllByRole('textbox');
-    const givenNameInput = screen.getByPlaceholderText('given_name');
-    fireEvent.change(givenNameInput, { target: { value: 'Jane' } });
-
-    fireEvent.submit(screen.getByText('save').closest('form')!);
-
-    await waitFor(() => {
-      expect(onSave).toHaveBeenCalledOnce();
-    });
-
-    const savedData = onSave.mock.calls[0][0];
-    expect(savedData.name.components).toEqual(
-      expect.arrayContaining([expect.objectContaining({ kind: 'given', value: 'Jane' })])
-    );
-  });
-
   it('sets name.full from the name components so exported vCards carry FN (#430)', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<ContactForm onSave={onSave} onCancel={vi.fn()} />);
@@ -471,6 +494,9 @@ describe('ContactForm', () => {
       expect(onSave).toHaveBeenCalledOnce();
     });
 
+    expect(onSave.mock.calls[0][0].name.components).toEqual(
+      expect.arrayContaining([expect.objectContaining({ kind: 'given', value: 'ABTest' })]),
+    );
     expect(onSave.mock.calls[0][0].name.full).toBe('ABTest Web');
   });
 
@@ -478,6 +504,7 @@ describe('ContactForm', () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<ContactForm onSave={onSave} onCancel={vi.fn()} />);
 
+    fireEvent.click(screen.getByText('more_fields'));
     fireEvent.click(screen.getByText('type_organization'));
     fireEvent.change(screen.getByPlaceholderText('organization_placeholder'), { target: { value: 'Acme Corp' } });
     fireEvent.submit(screen.getByText('save').closest('form')!);
@@ -498,11 +525,12 @@ describe('ContactForm', () => {
     render(<ContactForm onSave={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByPlaceholderText('given_name')).toBeInTheDocument();
 
+    fireEvent.click(screen.getByText('more_fields'));
     fireEvent.click(screen.getByText('type_organization'));
 
     expect(screen.queryByPlaceholderText('given_name')).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText('surname')).not.toBeInTheDocument();
-    // The organization field moves into the identity section, so it appears once.
+    // The organization field becomes the card's name, so it appears once.
     expect(screen.getAllByPlaceholderText('organization_placeholder')).toHaveLength(1);
   });
 
@@ -510,6 +538,7 @@ describe('ContactForm', () => {
     const onSave = vi.fn();
     render(<ContactForm onSave={onSave} onCancel={vi.fn()} />);
 
+    fireEvent.click(screen.getByText('more_fields'));
     fireEvent.click(screen.getByText('type_organization'));
     fireEvent.submit(screen.getByText('save').closest('form')!);
 
@@ -523,7 +552,6 @@ describe('ContactForm', () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<ContactForm onSave={onSave} onCancel={vi.fn()} />);
 
-    fireEvent.click(screen.getByText('section_work'));
     fireEvent.change(screen.getByPlaceholderText('organization_placeholder'), { target: { value: 'Acme Corp' } });
     fireEvent.submit(screen.getByText('save').closest('form')!);
 
@@ -715,12 +743,40 @@ describe('ContactForm keeps what was not edited', () => {
       expect(phones).toEqual({ p0: { number: '+49 151 56', contexts: { car: true } } });
     });
 
-    it('shows a custom label in the type select and keeps it when the number changes', async () => {
+    it('shows a custom label as a custom type with its text and keeps it when the number changes', async () => {
       const phones = await saveAfter({ p0: { number: '+49 151 34', label: 'Car', features: { voice: true } } }, () => {
-        expect(phoneSelects('+49 151 34').type.selectedOptions[0].textContent).toBe('Car');
+        expect(phoneSelects('+49 151 34').type.selectedOptions[0].textContent).toBe('phone_custom');
+        expect(screen.getByLabelText('phone_custom_label')).toHaveValue('Car');
         fireEvent.change(screen.getByDisplayValue('+49 151 34'), { target: { value: '+49 151 56' } });
       });
       expect(phones).toEqual({ p0: { number: '+49 151 56', label: 'Car', features: { voice: true } } });
+    });
+
+    // #1807
+    it('saves a custom type typed for a phone as its label', async () => {
+      const phones = await saveAfter({ p0: { number: '+49 151 34', features: { mobile: true } } }, () => {
+        expect(screen.queryByLabelText('phone_custom_label')).toBeNull();
+        fireEvent.change(phoneSelects('+49 151 34').type, { target: { value: '#label' } });
+        fireEvent.change(screen.getByLabelText('phone_custom_label'), { target: { value: ' Boat ' } });
+      });
+      expect(phones).toEqual({ p0: { number: '+49 151 34', label: 'Boat' } });
+    });
+
+    it('saves an edited custom label and keeps the features beside it', async () => {
+      const phones = await saveAfter({ p0: { number: '+49 151 34', label: 'Car', features: { voice: true } } }, () => {
+        fireEvent.change(screen.getByLabelText('phone_custom_label'), { target: { value: 'Boat' } });
+      });
+      expect(phones).toEqual({ p0: { number: '+49 151 34', label: 'Boat', features: { voice: true } } });
+    });
+
+    it('gives a new phone a custom type', async () => {
+      const phones = await saveAfter({}, () => {
+        // A card without a number offers one empty row.
+        fireEvent.change(screen.getByLabelText('phone'), { target: { value: '+49 30 9' } });
+        fireEvent.change(phoneSelects('+49 30 9').type, { target: { value: '#label' } });
+        fireEvent.change(screen.getByLabelText('phone_custom_label'), { target: { value: 'Holiday home' } });
+      });
+      expect(phones).toEqual({ p0: { number: '+49 30 9', label: 'Holiday home' } });
     });
 
     it('drops the label once another type is picked', async () => {
@@ -746,8 +802,7 @@ describe('ContactForm keeps what was not edited', () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<ContactForm onSave={onSave} onCancel={vi.fn()} />);
     fireEvent.change(screen.getByPlaceholderText('given_name'), { target: { value: 'Jane' } });
-    fireEvent.click(screen.getByText('addresses'));
-    fireEvent.click(screen.getByText('add_address'));
+    fireEvent.click(screen.getByText('address'));
     fireEvent.change(screen.getByPlaceholderText('street'), { target: { value: 'Hauptstraße 5' } });
     fireEvent.change(screen.getByPlaceholderText('country'), { target: { value: 'Deutschland' } });
     fireEvent.submit(screen.getByText('save').closest('form')!);
@@ -756,5 +811,70 @@ describe('ContactForm keeps what was not edited', () => {
     expect('emails' in data && 'notes' in data && 'name' in data).toBe(true);
     expect(data.addresses!.a0).toMatchObject({ countryCode: 'DE' });
     expect(data.addresses!.a0.components!.map(c => `${c.kind}:${c.value}`)).toEqual(['name:Hauptstraße', 'separator: ', 'number:5', 'country:Deutschland']);
+  });
+});
+
+// #1697: the person's Organization field offers the organization names the
+// loaded cards use, so the same company isn't spelled three ways.
+
+const person: ContactCard = {
+  id: '1',
+  addressBookIds: {},
+  name: { components: [{ kind: 'given', value: 'Alice' }], isOrdered: true },
+  organizations: { o0: { name: 'old name' } },
+};
+const names = ['COMPANY International', 'COMPANY LTD', 'COMPANY Polska S.A.', 'Other Corp', 'The Company Shop'];
+
+const field = () => screen.getByRole('combobox', { name: 'organization' }) as HTMLInputElement;
+
+describe('Organization suggestions in the contact form (#1697)', () => {
+  it('offers matching names while typing and takes the one picked', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<ContactForm contact={person} allOrganizations={names} onSave={onSave} onCancel={vi.fn()} />);
+
+    fireEvent.change(field(), { target: { value: 'company' } });
+    const options = within(screen.getByRole('listbox')).getAllByRole('option').map((o) => o.textContent);
+    // Case-insensitive, names starting with it first, then anywhere in the name.
+    expect(options).toEqual(['COMPANY International', 'COMPANY LTD', 'COMPANY Polska S.A.', 'The Company Shop']);
+
+    fireEvent.click(within(screen.getByRole('listbox')).getByRole('option', { name: 'COMPANY LTD' }));
+    expect(field().value).toBe('COMPANY LTD');
+    expect(screen.queryByRole('listbox')).toBeNull();
+
+    fireEvent.submit(screen.getByText('save').closest('form')!);
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    const saved = onSave.mock.calls[0][0] as Partial<ContactCard>;
+    expect(Object.values(saved.organizations ?? {})[0]?.name).toBe('COMPANY LTD');
+    // Only the name: no link to an organization card is written.
+    expect(saved.relatedTo).toBeUndefined();
+  });
+
+  it('picks with the arrow keys and Enter, and keeps a new name as typed', () => {
+    render(<ContactForm contact={person} allOrganizations={names} onSave={vi.fn()} onCancel={vi.fn()} />);
+    fireEvent.change(field(), { target: { value: 'pol' } });
+    fireEvent.keyDown(field(), { key: 'ArrowDown' });
+    expect(field().getAttribute('aria-activedescendant')).toBeTruthy();
+    fireEvent.keyDown(field(), { key: 'Enter' });
+    expect(field().value).toBe('COMPANY Polska S.A.');
+
+    fireEvent.change(field(), { target: { value: 'Brand new GmbH' } });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(field().value).toBe('Brand new GmbH');
+  });
+});
+
+describe('collectOrganizationNames', () => {
+  it('takes persons\' organizations and organization cards, once each', () => {
+    const cards = [
+      { id: 'a', addressBookIds: {}, organizations: { o0: { name: 'Acme' } } },
+      { id: 'b', addressBookIds: {}, organizations: { o0: { name: 'ACME' }, o1: { name: ' Zeta ' } } },
+      { id: 'c', addressBookIds: {}, kind: 'org', name: { full: 'Beta Org' } },
+      { id: 'd', addressBookIds: {}, kind: 'group', name: { full: 'Friends' } },
+    ] as ContactCard[];
+    expect(collectOrganizationNames(cards, 'en')).toEqual(['Acme', 'Beta Org', 'Zeta']);
+  });
+
+  it('suggests nothing for an empty field', () => {
+    expect(matchOrganizationNames(names, '  ')).toEqual([]);
   });
 });

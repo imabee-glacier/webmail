@@ -4,6 +4,7 @@ import type { IJMAPClient } from "@/lib/jmap/client-interface";
 import { useAuthStore } from "@/stores/auth-store";
 import { useMailTransferStore } from "@/stores/mail-transfer-store";
 import { downloadAllowed } from "@/lib/download-guard";
+import { errorMessage } from "@/lib/error-message";
 
 export interface StartExportInput {
   format: ExportFormat;
@@ -46,12 +47,13 @@ export function startExport(input: StartExportInput): void {
     try {
       folders = input.mailboxId
         ? [{ mailboxId: input.mailboxId, path: [] }]
-        : folderTree(await client.getMailboxes(input.accountId));
+        // The whole mailbox, team notes included: they are part of it.
+        : folderTree(await client.getMailboxes(input.accountId, { includeHidden: true }));
     } catch (error) {
       await input.sink.abort().catch(() => {});
       useMailTransferStore.getState().updateProgress({
         phase: "failed", exported: 0, failed: 0, failures: [], total: 0, fraction: 0,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return;
     }

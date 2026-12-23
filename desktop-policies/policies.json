@@ -28,6 +28,7 @@
   "KeystoreAllowedOrigins": [
     "https://mail.example.com"
   ],
+  "KeystoreUnwrapGrant": "15m",
   "BrowserSignIn": true,
   "OpenWithEnabled": true,
   "DeveloperToolsAvailability": 2,
@@ -35,6 +36,7 @@
   "FilesDriveEnabled": true,
   "FilesFolderSyncEnabled": true,
   "FilesDriveLetter": "none",
+  "ComposeInNewWindow": true,
   "Recommended": {
     "UpdateChannel": "stable"
   }

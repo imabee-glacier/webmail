@@ -1,7 +1,8 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import { ATTACHMENT_DRAG_MIME, parseAttachmentDragPayload } from '@/lib/attachment-drag-payload';
 
 // Attachments always sit right under the message header and its security
 // warnings (forged sender, reported phishing, the plugins' S/MIME and PGP
@@ -78,6 +79,19 @@ const inlineOnly = () => mail({
   ] as Email['attachments'],
 });
 
+// Inline images plus a copy of each declared as an attachment, with the same
+// Content-ID, type and size (seen from Exchange Online).
+const inlineWithCopies = (withInvoice = false) => mail({
+  bodyValues: { '1': { value: '<p>Regards</p><img src="cid:image001.png"><img src="cid:image002.png">', isTruncated: false } } as Email['bodyValues'],
+  attachments: [
+    { partId: '2', blobId: 'blob-image1', name: 'image001.png', type: 'image/png', size: 23567, disposition: 'inline', cid: 'image001.png' },
+    { partId: '3', blobId: 'blob-image2', name: 'image002.png', type: 'image/png', size: 26526, disposition: 'inline', cid: 'image002.png' },
+    { partId: '4', blobId: 'blob-image1-copy', name: 'image001.png', type: 'image/png', size: 23567, disposition: 'attachment', cid: 'image001.png' },
+    { partId: '5', blobId: 'blob-image2-copy', name: 'image002.png', type: 'image/png', size: 26526, disposition: 'attachment', cid: 'image002.png' },
+    ...(withInvoice ? [{ partId: '6', blobId: 'blob-pdf', name: 'Invoice-2026-089.pdf', type: 'application/pdf', size: 51200, disposition: 'attachment' }] : []),
+  ] as Email['attachments'],
+});
+
 // Reported as phishing, from a sender whose domain failed DMARC.
 const dangerous = () => mail({
   keywords: { $seen: true, [PHISHING_KEYWORD]: true },
@@ -100,7 +114,7 @@ function fakePrintWindow() {
 
 beforeEach(() => {
   useAuthStore.setState({ client } as never);
-  useSettingsStore.setState({ markAsReadDelay: -1, externalContentPolicy: 'ask', trustedSenders: [], hideInlineImageAttachments: true });
+  useSettingsStore.setState({ markAsReadDelay: -1, externalContentPolicy: 'ask', trustedSenders: [], hideInlineImageAttachments: true, mailViewMode: 'html' });
 });
 
 afterEach(() => {
@@ -123,6 +137,33 @@ describe('the reader (reading pane, pop-outs, Pro tabs)', () => {
     expect(screen.queryByTestId('attachments-jump')).toBeNull();
   });
 
+  it('carries a blob token when an attachment is dragged to another window', async () => {
+    render(<EmailViewer
+      email={mail()}
+      mailboxes={mailboxes}
+      selectedMailbox="inbox"
+      blobSource={{ client, accountId: 'account-1', clientAccountId: 'login-a' }}
+    />);
+    const tile = (await screen.findByText('Invoice-2026-089')).closest('[data-testid="attachment"]')!;
+    const data = new Map<string, string>();
+    const dataTransfer = {
+      setData: (type: string, value: string) => data.set(type, value),
+      effectAllowed: 'none',
+    };
+
+    fireEvent.dragStart(tile, { dataTransfer });
+
+    expect(dataTransfer.effectAllowed).toBe('copyMove');
+    expect(parseAttachmentDragPayload(data.get(ATTACHMENT_DRAG_MIME))).toMatchObject({
+      blobId: 'blob-pdf',
+      name: 'Invoice-2026-089.pdf',
+      type: 'application/pdf',
+      size: 51200,
+      sourceAccountId: 'login-a',
+      sourceJmapAccountId: 'account-1',
+    });
+  });
+
   it('shows security warnings before the attachments, and other notices after them', async () => {
     const { container } = render(<EmailViewer email={dangerous()} mailboxes={mailboxes} selectedMailbox="inbox" />);
     const notice = await screen.findByTestId('external-content-notice');
@@ -132,6 +173,17 @@ describe('the reader (reading pane, pop-outs, Pro tabs)', () => {
     expect(follows(strip, phishing)).toBe(true);
     expect(follows(strip, forged)).toBe(true);
     expect(follows(notice, strip)).toBe(true);
+  });
+
+  // The sender check is one of the reader's notices: the icon plain on its
+  // first line, no tinted chip, no label above the text.
+  it("draws the sender check as the reader's other notices", async () => {
+    render(<EmailViewer email={dangerous()} mailboxes={mailboxes} selectedMailbox="inbox" />);
+    const forged = await screen.findByTestId('sender-check-warning');
+    expect(forged.hasAttribute('data-reader-notice')).toBe(true);
+    expect(forged.firstElementChild?.tagName.toLowerCase()).toBe('svg');
+    expect(forged.querySelector('.shadow-sm, .rounded-full')).toBeNull();
+    expect(forged.innerHTML).not.toContain('0.6875rem');
   });
 
   it('keeps them on top whatever an older build stored as their position', async () => {
@@ -148,6 +200,58 @@ describe('the reader (reading pane, pop-outs, Pro tabs)', () => {
     await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
     expect(container.querySelector('[data-testid="reader-attachments"]')).toBeNull();
     expect(container.querySelector('[data-reader-attachments-strip]')).toBeNull();
+  });
+
+  it('draws no strip for a message whose attachments only repeat its inline images', async () => {
+    const { container } = render(<EmailViewer email={inlineWithCopies()} mailboxes={mailboxes} selectedMailbox="inbox" />);
+    await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
+    expect(container.querySelector('[data-testid="reader-attachments"]')).toBeNull();
+    expect(container.querySelector('[data-reader-attachments-strip]')).toBeNull();
+  });
+
+  it('lists only the real file next to such copies', async () => {
+    const { container } = render(<EmailViewer email={inlineWithCopies(true)} mailboxes={mailboxes} selectedMailbox="inbox" />);
+    await waitFor(() => expect(container.querySelector('[data-testid="reader-attachments"]')).not.toBeNull());
+    const chips = container.querySelectorAll('[data-testid="reader-attachments"] [data-testid="attachment"]');
+    expect(chips).toHaveLength(1);
+    expect(chips[0].textContent).toContain('Invoice-2026-089.pdf');
+  });
+
+  it('lists the copies with the inline images when the user shows inline images', async () => {
+    useSettingsStore.setState({ hideInlineImageAttachments: false });
+    const { container } = render(<EmailViewer email={inlineWithCopies()} mailboxes={mailboxes} selectedMailbox="inbox" />);
+    await waitFor(() => expect(container.querySelector('[data-testid="reader-attachments"]')).not.toBeNull());
+    expect(container.querySelectorAll('[data-testid="reader-attachments"] [data-testid="attachment"]')).toHaveLength(4);
+  });
+
+  it('lists the copies when the message is shown as plain text, since the body shows no image then', async () => {
+    useSettingsStore.setState({ mailViewMode: 'plain' });
+    const { container } = render(<EmailViewer email={inlineWithCopies()} mailboxes={mailboxes} selectedMailbox="inbox" />);
+    await waitFor(() => expect(container.querySelector('[data-testid="reader-attachments"]')).not.toBeNull());
+    const chips = container.querySelectorAll('[data-testid="reader-attachments"] [data-testid="attachment"]');
+    expect(chips).toHaveLength(2);
+    expect(chips[0].textContent).toContain('image001.png');
+    expect(chips[1].textContent).toContain('image002.png');
+  });
+
+  it('lists an inline image when the message is shown as plain text, since the body shows no image then', async () => {
+    useSettingsStore.setState({ mailViewMode: 'plain' });
+    const { container } = render(<EmailViewer email={inlineOnly()} mailboxes={mailboxes} selectedMailbox="inbox" />);
+    await waitFor(() => expect(container.querySelector('[data-testid="reader-attachments"]')).not.toBeNull());
+    const chips = container.querySelectorAll('[data-testid="reader-attachments"] [data-testid="attachment"]');
+    expect(chips).toHaveLength(1);
+    expect(chips[0].textContent).toContain('logo.png');
+  });
+
+  it('lists an inline image once the reader switches one message to plain text', async () => {
+    const { container } = render(<EmailViewer email={inlineOnly()} mailboxes={mailboxes} selectedMailbox="inbox" />);
+    await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
+    expect(container.querySelector('[data-testid="reader-attachments"]')).toBeNull();
+    await act(async () => { screen.getByRole('button', { name: 'more_actions' }).click(); });
+    const item = screen.getAllByRole('menuitem').find((el) => el.textContent?.includes('show_as_plain_text'))!;
+    await act(async () => { item.click(); });
+    await waitFor(() => expect(container.querySelector('[data-testid="reader-attachments"]')).not.toBeNull());
+    expect(container.querySelector('[data-testid="reader-attachments"]')!.textContent).toContain('logo.png');
   });
 });
 
@@ -171,6 +275,36 @@ describe('a conversation message (phone thread, Mountain View)', () => {
     await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
     expect(container.querySelector('[data-conversation-attachments]')).toBeNull();
     expect(container.textContent).not.toContain('logo.png');
+  });
+
+  it('draws no strip for a message whose attachments only repeat its inline images', async () => {
+    const { container } = render(<ConversationEmailBody email={inlineWithCopies()} allowExternal={false} onAllowExternal={() => {}} />);
+    await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
+    expect(container.querySelector('[data-conversation-attachments]')).toBeNull();
+    expect(screen.queryByText('image001.png')).toBeNull();
+  });
+
+  it('lists only the real file next to such copies', async () => {
+    const { container } = render(<ConversationEmailBody email={inlineWithCopies(true)} allowExternal={false} onAllowExternal={() => {}} />);
+    await screen.findByText('Invoice-2026-089.pdf');
+    expect(container.querySelectorAll('[data-conversation-attachments] [data-row-item]')).toHaveLength(1);
+    expect(screen.queryByText('image001.png')).toBeNull();
+    expect(screen.queryByText('image002.png')).toBeNull();
+  });
+
+  it('lists the copies when mail is shown as plain text, since the body shows no image then', async () => {
+    useSettingsStore.setState({ mailViewMode: 'plain' });
+    const { container } = render(<ConversationEmailBody email={inlineWithCopies()} allowExternal={false} onAllowExternal={() => {}} />);
+    await screen.findByText('image001.png');
+    expect(container.querySelectorAll('[data-conversation-attachments] [data-row-item]')).toHaveLength(2);
+    expect(screen.getByText('image002.png')).toBeTruthy();
+  });
+
+  it('lists an inline image when mail is shown as plain text, since the body shows no image then', async () => {
+    useSettingsStore.setState({ mailViewMode: 'plain' });
+    const { container } = render(<ConversationEmailBody email={inlineOnly()} allowExternal={false} onAllowExternal={() => {}} />);
+    await screen.findByText('logo.png');
+    expect(container.querySelectorAll('[data-conversation-attachments] [data-row-item]')).toHaveLength(1);
   });
 
   it('keeps many attachments to one line, the rest behind "Show N more"', () => {
@@ -246,5 +380,17 @@ describe('the printout', () => {
     render(<EmailViewer email={email} mailboxes={mailboxes} selectedMailbox="inbox" currentMailboxRole="inbox" />);
     await waitFor(() => expect(write).toHaveBeenCalled());
     expect(write.mock.calls[0][0]).not.toContain('data-print-attachments');
+  });
+
+  it('prints only the real file next to copies of inline images', async () => {
+    const { write, win } = fakePrintWindow();
+    const email = inlineWithCopies(true);
+    usePrintRequestStore.getState().setRequest({ key: emailKeyFor(email), win });
+    render(<EmailViewer email={email} mailboxes={mailboxes} selectedMailbox="inbox" currentMailboxRole="inbox" />);
+    await waitFor(() => expect(write).toHaveBeenCalled());
+    const html = write.mock.calls[0][0] as string;
+    const list = html.indexOf('data-print-attachments');
+    expect(list).toBeGreaterThan(0);
+    expect(html.slice(list)).toMatch(/^[^<]*<strong>attachments:<\/strong> Invoice-2026-089\.pdf \(50 KB\)<\/div>/);
   });
 });

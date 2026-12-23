@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InstalledPlugin } from '../plugin-types';
-import { HIGH_RISK_PERMISSIONS } from '../plugin-sandbox/permission-text';
 import { registerComposer, resetComposers, type ComposerHandle } from '../plugin-sandbox/composer-registry';
 import { plainOwnRange, replaceInputText, replaceTextareaRange } from '../plugin-sandbox/composer-edit';
 import { resetPluginRateLimits } from '../plugin-sandbox/host-api-input';
@@ -147,6 +146,18 @@ describe('api.composer', () => {
     expect(handle.calls[1][1]).toContain('Hi');
   });
 
+  it('hands the editor no style that loads from another origin', async () => {
+    const handle = fakeHandle();
+    const { id } = registerComposer(handle);
+    const html = '<p style="color:red;background:url(https://elsewhere.example/a.png)">Hi</p>';
+    await call(WRITE, 'composer.replaceBody', id, { html });
+    await call(WRITE, 'composer.replaceSelection', id, { html });
+    for (const [, sent] of handle.calls) {
+      expect(sent).not.toContain('elsewhere.example');
+      expect(sent).toContain('color:red');
+    }
+  });
+
   it('keeps lists, quotes and headings a plugin sends as HTML', async () => {
     const handle = fakeHandle();
     const { id } = registerComposer(handle);
@@ -233,11 +244,6 @@ describe('api.composer', () => {
     const { id } = registerComposer(handle);
     for (let i = 0; i < 60; i++) await call(WRITE, 'composer.setSubject', id, `${i}`);
     await expect(call(WRITE, 'composer.setSubject', id, 'one more')).rejects.toThrow(/at most 60 edits a minute/);
-  });
-
-  it('counts reading the draft as ordinary, not high-risk; the plugin still needs a composer id', () => {
-    expect(HIGH_RISK_PERMISSIONS.has('compose:read')).toBe(false);
-    expect(HIGH_RISK_PERMISSIONS.has('compose:write')).toBe(false);
   });
 });
 

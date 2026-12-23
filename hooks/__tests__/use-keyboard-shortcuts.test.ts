@@ -1,6 +1,6 @@
 import { renderHook } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
-import { useKeyboardShortcuts, KEYBOARD_SHORTCUTS } from '../use-keyboard-shortcuts';
+import { useKeyboardShortcuts } from '../use-keyboard-shortcuts';
 
 // #683: the help modal advertises `x` for thread expansion and the hook binds
 // it; the handler must actually be invoked when a message is selected.
@@ -133,10 +133,6 @@ describe('useKeyboardShortcuts: n opens the next unread message', () => {
 
     expect(onNextUnread).not.toHaveBeenCalled();
   });
-
-  it('is listed in the help modal under navigation', () => {
-    expect(KEYBOARD_SHORTCUTS.navigation).toContainEqual({ key: 'n', description: 'shortcuts.navigation.next_unread' });
-  });
 });
 
 // Enter on the focused "Skip to message list" link (or any button) belongs to
@@ -175,23 +171,64 @@ describe('useKeyboardShortcuts: Enter on a link or button', () => {
 });
 
 describe('useKeyboardShortcuts: Ctrl+A', () => {
-  const pressCtrlA = () => {
+  // Dispatched from `target`, appended to the page (the list or the reading pane).
+  const pressCtrlA = (target: HTMLElement) => {
+    document.body.appendChild(target);
     const event = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true, bubbles: true, cancelable: true });
-    document.dispatchEvent(event);
+    try {
+      target.dispatchEvent(event);
+    } finally {
+      target.remove();
+    }
     return event;
   };
+  const el = (id: string) => Object.assign(document.createElement('div'), { id });
 
-  it('selects all where there is a list', () => {
+  it('selects all from inside the message list', () => {
     const onSelectAll = vi.fn();
     const { unmount } = renderHook(() => useKeyboardShortcuts({ emails: [], handlers: { onSelectAll } }));
-    expect(pressCtrlA().defaultPrevented).toBe(true);
+    expect(pressCtrlA(el('message-list')).defaultPrevented).toBe(true);
     expect(onSelectAll).toHaveBeenCalled();
+    unmount();
+  });
+
+  // #1993: in the reading pane it is the browser's select-all of the message text.
+  it('leaves it to the browser outside the message list', () => {
+    const onSelectAll = vi.fn();
+    const { unmount } = renderHook(() => useKeyboardShortcuts({ emails: [], handlers: { onSelectAll } }));
+    expect(pressCtrlA(el('reading-pane')).defaultPrevented).toBe(false);
+    expect(onSelectAll).not.toHaveBeenCalled();
     unmount();
   });
 
   it('leaves it to the browser without a list', () => {
     const { unmount } = renderHook(() => useKeyboardShortcuts({ emails: [], selectedEmailId: 'e1', handlers: {} }));
-    expect(pressCtrlA().defaultPrevented).toBe(false);
+    expect(pressCtrlA(el('message-list')).defaultPrevented).toBe(false);
     unmount();
+  });
+});
+
+// #1714: shortcuts follow the letter the key types, not its US place.
+describe('useKeyboardShortcuts: keyboard layouts', () => {
+  const setup = () => {
+    const onArchive = vi.fn();
+    const onForward = vi.fn();
+    renderHook(() => useKeyboardShortcuts({ emails: [], selectedEmailId: 'e1', handlers: { onArchive, onForward } }));
+    return { onArchive, onForward };
+  };
+  const press = (key: string, code: string) =>
+    document.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true }));
+
+  it('archives with the key that types e on Colemak', () => {
+    const { onArchive, onForward } = setup();
+    press('e', 'KeyF');
+    expect(onArchive).toHaveBeenCalledTimes(1);
+    expect(onForward).not.toHaveBeenCalled();
+  });
+
+  it('keeps the US place on a Cyrillic layout', () => {
+    const { onArchive } = setup();
+    press('у', 'KeyE');
+    expect(onArchive).toHaveBeenCalledTimes(1);
   });
 });

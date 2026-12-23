@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeBroadcastChannel } from '@/lib/__tests__/fixtures/fake-broadcast-channel';
 import { openPopoutChannel, type PopoutMessage, type RescuedDraft } from '@/lib/popout/channel';
@@ -59,6 +59,7 @@ vi.mock('@/hooks/use-pro-multi-account-identities', async () => {
   };
 });
 
+const { SendCancelledCleanupError } = await import('@/lib/send-failure-message');
 const { PopoutComposeApp } = await import('../popout-compose-app');
 
 const original = useAuthStore.getState();
@@ -66,15 +67,38 @@ const PAYLOAD = { mode: 'compose' as const, initialData: { subject: 'Moving', dr
 let heard: PopoutMessage[];
 let listener: NonNullable<ReturnType<typeof openPopoutChannel>>;
 
+// The window's timers (its countdown, the waits for a main window's answer,
+// the channel's hops) run on fake time: these move it on.
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const settle = async (ms = 10) => {
-  for (let round = 0; round < 5; round++) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, ms));
-    });
-  }
+  for (let round = 0; round < 5; round++) await advance(ms);
 };
+const STEP = 10;
+/** Moves time on in small steps until `check` passes, or throws its error after `limit` ms. */
+async function until(check: () => unknown, limit = 1000) {
+  for (let waited = 0; ; waited += STEP) {
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (waited >= limit) throw error;
+    }
+    await advance(STEP);
+  }
+}
+/** Moves time on in small steps until `promise` settles, and hands back its outcome. */
+async function untilDone<T>(promise: Promise<T>, limit = 30_000): Promise<T> {
+  let done = false;
+  promise.then(() => { done = true; }, () => { done = true; });
+  for (let waited = 0; !done; waited += STEP) {
+    if (waited > limit) throw new Error(`still pending after ${limit} ms`);
+    await advance(STEP);
+  }
+  return promise;
+}
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
   FakeBroadcastChannel.reset();
   vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
   sessionStorage.clear();
@@ -90,6 +114,7 @@ afterEach(() => {
   useAuthStore.setState(original);
   vi.unstubAllGlobals();
   vi.resetModules();
+  vi.useRealTimers();
   window.history.replaceState(null, '', '/');
 });
 
@@ -119,7 +144,6 @@ describe('a composer coming back on its draft', () => {
 
   afterEach(() => {
     window.bulwarkDesktop = undefined;
-    vi.useRealTimers();
   });
 
   const draft = {
@@ -139,7 +163,7 @@ describe('a composer coming back on its draft', () => {
   it('reads the draft from where it lives, and opens the composer on it, id and all', async () => {
     const getEmail = vi.fn(async () => draft);
     openDraft(getEmail);
-    await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Half-written'));
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Half-written'));
     expect(getEmail).toHaveBeenCalledWith('d1', 'group');
     // Saving goes over this draft, not next to it, and its files stay.
     expect(composer?.initialData).toMatchObject({ draftId: 'd1', draftAccountId: 'group', draftLocalAccountId: LOGIN, to: 'a@example.org' });
@@ -155,13 +179,13 @@ describe('a composer coming back on its draft', () => {
     ['mail in the Inbox that is no draft at all', { keywords: {}, mailboxIds: { mInbox: true } }],
   ])('%s is not opened', async (_name, shape) => {
     openDraft(vi.fn(async () => ({ ...draft, ...shape })));
-    await waitFor(() => expect(closeSelf).toHaveBeenCalledTimes(1));
+    await until(() => expect(closeSelf).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId('composer')).toBeNull();
   });
 
   it('a send brought back has no $draft, and in Drafts it opens', async () => {
     openDraft(vi.fn(async () => ({ ...draft, keywords: {}, mailboxIds: { mDrafts: true } })));
-    await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+    await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
   });
 
   it('an address with no login opens nothing, not the active account\'s mail under the same id', async () => {
@@ -169,13 +193,13 @@ describe('a composer coming back on its draft', () => {
     useAuthStore.setState({ client: { getEmail, getMailboxes: async () => MAILBOXES } as never, getClientForAccount: () => undefined } as never);
     window.history.replaceState(null, '', '/en/popout/compose?draft=d1');
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(closeSelf).toHaveBeenCalledTimes(1));
+    await until(() => expect(closeSelf).toHaveBeenCalledTimes(1));
     expect(getEmail).not.toHaveBeenCalled();
   });
 
   it('a draft gone since closes the window', async () => {
     openDraft(vi.fn(async () => null));
-    await waitFor(() => expect(closeSelf).toHaveBeenCalledTimes(1));
+    await until(() => expect(closeSelf).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId('composer')).toBeNull();
   });
 
@@ -186,20 +210,20 @@ describe('a composer coming back on its draft', () => {
       return draft;
     });
     openDraft(getEmail);
-    await screen.findByText('unavailable_title');
+    await until(() => screen.getByText('unavailable_title'));
     expect(closeSelf).not.toHaveBeenCalled();
     // On the list for next time.
     expect(setRestore.mock.lastCall![0]).toEqual([expect.stringContaining('draft=d1')]);
     up = true;
     fireEvent.click(screen.getByText('try_again'));
-    await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+    await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
   });
 
   it('plugins get their say on the draft, as when it opens from the list', async () => {
     const hook = emailHooks.onBeforeEditDraft.register('test', ((value: unknown) => ({ ...(value as object), subject: 'Changed by a plugin' })) as never);
     try {
       openDraft(vi.fn(async () => draft));
-      await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Changed by a plugin'));
+      await until(() => expect(screen.getByTestId('composer').textContent).toBe('Changed by a plugin'));
     } finally {
       hook.dispose();
     }
@@ -219,26 +243,23 @@ describe('a composer coming back on its draft', () => {
         identityMocks.multi = { enabled: true, allIdentities: [OTHER], groups: [] };
         identityMocks.bump?.();
       });
-      await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+      await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
       expect(composer?.initialData).toMatchObject({ selectedIdentityId: OTHER.id });
       expect((composer?.initialData as unknown as { fromOverrideEnabled?: boolean }).fromOverrideEnabled).toBeUndefined();
     });
 
     it('an address no identity has any more stays as the From, not the default', async () => {
       identityMocks.multi = { enabled: true, allIdentities: [], groups: [] };
-      vi.useFakeTimers({ shouldAdvanceTime: true });
       openDraft(vi.fn(async () => ({ ...draft, from: [{ name: 'Gone', email: 'gone@example.org' }] })));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(4100);
-      });
-      await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+      await advance(4100);
+      await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
       expect(composer?.initialData).toMatchObject({ selectedIdentityId: null, fromOverrideEnabled: true, fromOverrideEmail: 'gone@example.org', fromOverrideName: 'Gone' });
     });
   });
 
   it('a save moves the address on, or a reload would look for a version that is gone', async () => {
     openDraft(vi.fn(async () => draft));
-    await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+    await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
     act(() => (composer as unknown as { ownWindow: { onDraftSaved: (id: string) => void } }).ownWindow.onDraftSaved('d2'));
     expect(new URLSearchParams(window.location.search).get('draft')).toBe('d2');
     expect(new URLSearchParams(window.location.search).get('account')).toBe(LOGIN);
@@ -354,7 +375,7 @@ describe('PopoutComposeApp', () => {
       if (message.type === 'rescue-query') main.post({ type: 'rescue-answer', rescueKey: message.rescueKey, draftId: 'saved-by-main' });
     })!;
     openAt('h1');
-    await waitFor(() => expect(composer?.initialData?.draftId).toBe('saved-by-main'));
+    await until(() => expect(composer?.initialData?.draftId).toBe('saved-by-main'));
     expect(composer?.initialData?.unsaved).toBe(false);
     main.close();
   });
@@ -362,7 +383,7 @@ describe('PopoutComposeApp', () => {
   it('after a reload with nothing handed over, keeps what it holds', async () => {
     rememberComposePayload('h2', PAYLOAD);
     openAt('h2');
-    await waitFor(() => expect(composer?.initialData?.draftId).toBe('old'), { timeout: 4000 });
+    await until(() => expect(composer?.initialData?.draftId).toBe('old'), 4000);
     expect(composer?.initialData?.unsaved).toBe(true);
   });
 
@@ -372,7 +393,7 @@ describe('PopoutComposeApp', () => {
     })!;
     rememberComposePayload('h3', { mode: 'compose' });
     openAt('h3');
-    await waitFor(() => expect(composer).not.toBeNull());
+    await until(() => expect(composer).not.toBeNull());
     await settle();
     usePluginStore.setState({ initialized: false });
     expect(composer!.ownWindow.rescueDraft({ state: {} } as RescuedDraft), 'before plugins have started').toBe(false);
@@ -420,7 +441,7 @@ describe('back into the main window', () => {
     window.bulwarkDesktop = { version: 1, platform: 'win32', windows: { focus } } as never;
     const main = mainWindowAnswers('shown');
     const props = await openComposer();
-    await waitFor(() => expect((composer as unknown as { popOut?: unknown }).popOut).toBeTruthy(), { timeout: 5000 });
+    await until(() => expect((composer as unknown as { popOut?: unknown }).popOut).toBeTruthy(), 5000);
     expect((composer as unknown as { popOutToMainLabel: string }).popOutToMainLabel).toBe('back_to_main');
     expect(props).toBeTruthy();
     main.close();
@@ -451,12 +472,10 @@ describe('back into the main window', () => {
     window.bulwarkDesktop = { version: 1, platform: 'win32', windows: { focus } } as never;
     const main = mainWindowAnswers('shown');
     await openComposer();
-    await waitFor(() => expect((composer as unknown as { popOut?: unknown }).popOut).toBeTruthy(), { timeout: 5000 });
+    await until(() => expect((composer as unknown as { popOut?: unknown }).popOut).toBeTruthy(), 5000);
     const target = (composer as unknown as { popOut: () => { handOver: (state: object) => Promise<boolean> } }).popOut();
     const state = { mode: 'reply', subject: 'Back', draftId: 'd9', draftLocalAccountId: 'carol' };
-    await act(async () => {
-      await expect(target.handOver(state)).resolves.toBe(true);
-    });
+    await expect(untilDone(target.handOver(state))).resolves.toBe(true);
     expect(heard.map((message) => message.type)).toContain('composer-return-commit');
     const sent = heard.find((message) => message.type === 'composer-return') as Extract<PopoutMessage, { type: 'composer-return' }>;
     expect(sent.payload).toMatchObject({ mode: 'reply', initialData: state });
@@ -470,11 +489,9 @@ describe('back into the main window', () => {
     window.bulwarkDesktop = { version: 1, platform: 'win32', windows: { focus } } as never;
     const main = mainWindowAnswers('busy');
     await openComposer();
-    await waitFor(() => expect((composer as unknown as { popOut?: unknown }).popOut).toBeTruthy(), { timeout: 5000 });
+    await until(() => expect((composer as unknown as { popOut?: unknown }).popOut).toBeTruthy(), 5000);
     const target = (composer as unknown as { popOut: () => { handOver: (state: object) => Promise<boolean>; notShownMessage: () => string } }).popOut();
-    await act(async () => {
-      await expect(target.handOver({ mode: 'compose' })).resolves.toBe(false);
-    });
+    await expect(untilDone(target.handOver({ mode: 'compose' }))).resolves.toBe(false);
     expect(target.notShownMessage()).toBe('back_busy');
     expect(focus).not.toHaveBeenCalled();
     main.close();
@@ -503,7 +520,7 @@ describe('a new message, with nothing handed over', () => {
 
   it('with no plugin listening, opens empty', async () => {
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+    await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
     expect((composer as unknown as Prefill).prefill ?? null).toBeNull();
   });
 
@@ -514,7 +531,7 @@ describe('a new message, with nothing handed over', () => {
       return { ...(options as object), to: ['from-plugin@example.org'], subject: 'From a plugin' };
     });
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+    await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
     expect((composer as unknown as Prefill).prefill).toEqual({ to: ['from-plugin@example.org'], subject: 'From a plugin' });
     expect(seen).toHaveLength(1);
   });
@@ -524,7 +541,7 @@ describe('a new message, with nothing handed over', () => {
     window.bulwarkDesktop = { version: 1, platform: 'win32', windows: { closeSelf } } as never;
     listen(() => false);
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(closeSelf).toHaveBeenCalled());
+    await until(() => expect(closeSelf).toHaveBeenCalled());
     expect(screen.queryByTestId('composer')).toBeNull();
   });
 
@@ -538,7 +555,7 @@ describe('a new message, with nothing handed over', () => {
     const closeSelf = vi.fn();
     window.bulwarkDesktop = { version: 1, platform: 'win32', windows: { closeSelf } } as never;
     await act(async () => started());
-    await waitFor(() => expect(closeSelf).toHaveBeenCalled());
+    await until(() => expect(closeSelf).toHaveBeenCalled());
     expect(screen.queryByTestId('composer')).toBeNull();
   });
 
@@ -548,7 +565,7 @@ describe('a new message, with nothing handed over', () => {
     const handoff = createComposeHandoff()!;
     void handoff.complete(PAYLOAD);
     openAt(handoff.id);
-    await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+    await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
     expect(hook).not.toHaveBeenCalled();
   });
 });
@@ -571,7 +588,7 @@ describe('after this page crashed', () => {
   it('each save puts the draft, its login and its account in the address, on a window that started empty', async () => {
     window.history.replaceState(null, '', '/en/popout/compose');
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy());
+    await until(() => expect(screen.getByTestId('composer')).toBeTruthy());
     const own = (composer as unknown as { ownWindow: { onDraftSaved: (id: string, where: object) => void } }).ownWindow;
     act(() => own.onDraftSaved('d1', { localAccountId: LOGIN, accountId: 'shared' }));
     expect([search().get('draft'), search().get('account'), search().get('owner')]).toEqual(['d1', LOGIN, 'shared']);
@@ -585,7 +602,7 @@ describe('after this page crashed', () => {
     useAuthStore.setState({ getClientForAccount: (id: string) => (id === LOGIN ? client : undefined) } as never);
     window.history.replaceState(null, '', `/en/popout/compose?draft=d7&account=${encodeURIComponent(LOGIN)}`);
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Saved before the crash'));
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Saved before the crash'));
     expect(getEmail).toHaveBeenCalledWith('d7', undefined);
   });
 
@@ -595,7 +612,7 @@ describe('after this page crashed', () => {
     useAuthStore.setState({ getClientForAccount: (id: string) => (id === LOGIN ? client : undefined) } as never);
     window.history.replaceState(null, '', `/en/popout/compose?handoff=gone&draft=d7&account=${encodeURIComponent(LOGIN)}`);
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Saved before the crash'));
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Saved before the crash'));
   });
 
   it('an ordinary reload goes on from what it remembered as it unloaded, which is newer than the draft', async () => {
@@ -606,7 +623,7 @@ describe('after this page crashed', () => {
     window.history.replaceState(null, '', `/en/popout/compose?handoff=h1&draft=d7&account=${encodeURIComponent(LOGIN)}`);
     render(<PopoutComposeApp />);
     // A reload first hears what became of the text it handed over on the way out.
-    await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Typed since the save'), { timeout: 5000 });
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Typed since the save'), 5000);
     expect(getEmail).not.toHaveBeenCalled();
   });
 
@@ -614,7 +631,7 @@ describe('after this page crashed', () => {
     rememberComposePayload('h2', { mode: 'compose', initialData: { subject: 'Older' } as never });
     window.history.replaceState(null, '', '/en/popout/compose?handoff=h2');
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer')).toBeTruthy(), { timeout: 5000 });
+    await until(() => expect(screen.getByTestId('composer')).toBeTruthy(), 5000);
     act(() => (composer as unknown as { ownWindow: { onDraftSaved: (id: string, where: object) => void } }).ownWindow.onDraftSaved('d3', {}));
     expect(rememberedComposePayload('h2')).toBeNull();
   });
@@ -668,9 +685,11 @@ describe('a send held for undo', () => {
     sendAt = new Date(Date.now() + seconds * 1000).toISOString();
     window.history.replaceState(null, '', '/en/popout/compose?draft=d0&account=alice');
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Before sending'));
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Before sending'));
     const props = composer as unknown as Sending;
-    await act(async () => { await props.onSend(DATA); });
+    let sending: Promise<unknown> = Promise.resolve();
+    act(() => { sending = props.onSend(DATA); });
+    await untilDone(sending);
     act(() => props.onClose());
   }
 
@@ -701,11 +720,12 @@ describe('a send held for undo', () => {
     sendAt = new Date(Date.now() + 5000).toISOString();
     window.history.replaceState(null, '', '/en/popout/compose?draft=d0&account=alice');
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Before sending'));
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Before sending'));
     let done: Promise<unknown> = Promise.resolve();
     act(() => { done = (composer as unknown as Sending).onSend(DATA); });
     expect(screen.getByTestId('popout-sending').textContent).toMatch(/sending$/);
-    await act(async () => { answer(); await done; });
+    act(() => answer());
+    await untilDone(done);
   });
 
   it('shows the composer again with its text when the send fails', async () => {
@@ -713,7 +733,7 @@ describe('a send held for undo', () => {
     sendAt = new Date(Date.now() + 5000).toISOString();
     window.history.replaceState(null, '', '/en/popout/compose?draft=d0&account=alice');
     render(<PopoutComposeApp />);
-    await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Before sending'));
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Before sending'));
     await act(async () => {
       await expect((composer as unknown as Sending).onSend(DATA)).rejects.toThrow('refused');
     });
@@ -725,17 +745,149 @@ describe('a send held for undo', () => {
     await sendFromWindow(1.2);
     expect(closeSelf).not.toHaveBeenCalled();
     // As the main window's toast: "Sent" once Undo is over (compose-24).
-    await waitFor(() => expect(screen.getByTestId('popout-sending').textContent).toMatch(/(^|\.)sent$/), { timeout: 3000 });
-    await waitFor(() => expect(closeSelf).toHaveBeenCalled(), { timeout: 4000 });
+    await until(() => expect(screen.getByTestId('popout-sending').textContent).toMatch(/(^|\.)sent$/), 3000);
+    await until(() => expect(closeSelf).toHaveBeenCalled(), 4000);
   });
 
   it('Undo takes the send back and opens the message again in this window', async () => {
     await sendFromWindow(30);
     fireEvent.click(screen.getByRole('button', { name: 'undo_send' }));
-    await waitFor(() => expect(cancelUndoSend).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ submissionId: 'sub1', localAccountId: 'alice' })));
-    await waitFor(() => expect(screen.getByTestId('composer').textContent).toBe('Back again'));
+    await until(() => expect(cancelUndoSend).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ submissionId: 'sub1', localAccountId: 'alice' })));
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Back again'));
     expect(closeSelf).not.toHaveBeenCalled();
     expect(new URLSearchParams(window.location.search).get('draft')).toBe('e1');
+  });
+
+  // The mail page flags the answered message only once the reply has gone (mail-p2-8).
+  describe('a reply sent from the window', () => {
+    let markEmailKeyword: ReturnType<typeof vi.fn>;
+    async function replyFromWindow(seconds: number, mark: () => Promise<void> = async () => {}) {
+      sendAt = new Date(Date.now() + seconds * 1000).toISOString();
+      markEmailKeyword = vi.fn(mark);
+      useEmailStore.setState({ markEmailKeyword } as never);
+      // A reload's payload: the window takes it up without the opening window.
+      rememberComposePayload('reply-1', { mode: 'reply', sourceEmailId: 'orig-1', initialData: { subject: 'Re: Hi', mode: 'reply' } as never });
+      openAt('reply-1');
+      await until(() => expect(screen.getByTestId('composer').textContent).toBe('Re: Hi'), 4000);
+      const props = composer as unknown as Sending;
+      let sending: Promise<unknown> = Promise.resolve();
+      act(() => { sending = props.onSend(DATA); });
+      await untilDone(sending);
+      act(() => props.onClose());
+    }
+
+    it('hands the original and its keyword to the main window before the pop-out can close', async () => {
+      const main = openPopoutChannel(message => {
+        if (message.type === 'sent') main?.post({ type: 'sent-ack', requestId: message.requestId, flagged: true });
+      });
+      try {
+        await replyFromWindow(30);
+        const sent = heard.find(message => message.type === 'sent');
+        expect(sent?.notice).toMatchObject({
+          heldSubmissionId: 'sub1', releasesAt: sendAt, sourceEmailId: 'orig-1', keyword: '$answered',
+        });
+        expect(markEmailKeyword).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: 'undo_send' }));
+        await until(() => expect(heard).toContainEqual(expect.objectContaining({
+          type: 'mail-changed', cancelledSubmissionId: 'sub1', accountId: 'alice',
+        })));
+      } finally {
+        main?.close();
+      }
+    });
+
+    it('ends the countdown without announcing Sent when cancellation succeeded but Drafts did not answer', async () => {
+      cancelUndoSend.mockRejectedValue(new SendCancelledCleanupError('restore', new Error('no answer')));
+      await replyFromWindow(30);
+      const later = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(sendAt) + 6000);
+      try {
+        fireEvent.click(screen.getByRole('button', { name: 'undo_send' }));
+        await advance(1200);
+        expect(markEmailKeyword).not.toHaveBeenCalled();
+        expect(screen.queryByText('sent')).toBeNull();
+        expect(heard).toContainEqual(expect.objectContaining({ cancelledSubmissionId: 'sub1' }));
+      } finally {
+        later.mockRestore();
+      }
+    });
+
+    it('closes even when the keyword write in a standalone window hangs', async () => {
+      await replyFromWindow(1.2, () => new Promise(() => {}));
+      await until(() => expect(closeSelf).toHaveBeenCalled(), 5000);
+      expect(markEmailKeyword).toHaveBeenCalledTimes(1);
+    });
+
+    // review-composer-2 finding 3.
+    it('writes the flag itself when the main window that answered could not take it on', async () => {
+      const main = openPopoutChannel(message => {
+        if (message.type === 'sent') main?.post({ type: 'sent-ack', requestId: message.requestId, flagged: false });
+      });
+      try {
+        await replyFromWindow(3.5);
+        expect(markEmailKeyword).not.toHaveBeenCalled();
+        await until(() => expect(markEmailKeyword).toHaveBeenCalledWith(expect.anything(), 'orig-1', '$answered', undefined), 7000);
+      } finally {
+        main?.close();
+      }
+    });
+
+    // #2130: a main window that answered after 500 ms took the flag on too,
+    // and both wrote it.
+    it('leaves the flag to a main window that answers late, while the send is still held', async () => {
+      const main = openPopoutChannel(message => {
+        if (message.type === 'sent') {
+          setTimeout(() => main?.post({ type: 'sent-ack', requestId: message.requestId, flagged: true }), 700);
+        }
+      });
+      try {
+        await replyFromWindow(5);
+        await until(() => expect(closeSelf).toHaveBeenCalled(), 9000);
+        expect(markEmailKeyword).not.toHaveBeenCalled();
+      } finally {
+        main?.close();
+      }
+    });
+
+    // #2130: the write started only as the window was about to go, which
+    // kept it open up to two seconds longer than one without a flag to write.
+    it('writes the flag in a standalone window as soon as Undo is over', async () => {
+      await replyFromWindow(3);
+      await until(() => expect(screen.getByTestId('popout-sending').textContent).toMatch(/(^|\.)sent$/), 5000);
+      expect(markEmailKeyword).toHaveBeenCalledTimes(1);
+      expect(closeSelf).not.toHaveBeenCalled();
+    });
+
+    // review-composer-2 finding 8: closing stops the write.
+    it('stays open in a standalone window until the keyword write finished', async () => {
+      let finish!: () => void;
+      await replyFromWindow(1.2, () => new Promise<void>(resolve => { finish = resolve; }));
+      await until(() => expect(markEmailKeyword).toHaveBeenCalledTimes(1), 7000);
+      // Past the moment a window with nothing to write goes.
+      await advance(1500);
+      expect(closeSelf).not.toHaveBeenCalled();
+      await act(async () => { finish(); });
+      await until(() => expect(closeSelf).toHaveBeenCalled(), 3000);
+    });
+
+    it('flags the original as answered only once the undo time is over', async () => {
+      await replyFromWindow(3.5);
+      expect(markEmailKeyword).not.toHaveBeenCalled();
+      await until(() => expect(closeSelf).toHaveBeenCalled(), 7000);
+      expect(markEmailKeyword).toHaveBeenCalledWith(expect.anything(), 'orig-1', '$answered', undefined);
+    });
+
+    it('leaves the original unflagged when the send is undone', async () => {
+      await replyFromWindow(30);
+      fireEvent.click(screen.getByRole('button', { name: 'undo_send' }));
+      await until(() => expect(cancelUndoSend).toHaveBeenCalled());
+      await settle();
+      expect(markEmailKeyword).not.toHaveBeenCalled();
+    });
+
+    it('flags it at once for a message scheduled for later', async () => {
+      await replyFromWindow(3600);
+      await until(() => expect(markEmailKeyword).toHaveBeenCalledWith(expect.anything(), 'orig-1', '$answered', undefined));
+    });
   });
 
   it('a message scheduled for later still goes to the main window, and the window closes', async () => {
@@ -745,5 +897,21 @@ describe('a send held for undo', () => {
     expect(closeSelf).toHaveBeenCalled();
     const sent = heard.find((message) => message.type === 'sent') as Extract<PopoutMessage, { type: 'sent' }> | undefined;
     expect(sent?.notice.pendingUndoSend?.submissionId).toBe('sub1');
+  });
+
+  // The From address belongs to a login without a client here: nothing may
+  // leave through the window's login, and the composer keeps the message.
+  it.each([undefined, new Date(Date.now() + 3_600_000).toISOString()])('sends nothing from the identity of a login that has no client (send later: %s)', async (delayedUntil) => {
+    sendAt = new Date(Date.now() + 5000).toISOString();
+    window.history.replaceState(null, '', '/en/popout/compose?draft=d0&account=alice');
+    render(<PopoutComposeApp />);
+    await until(() => expect(screen.getByTestId('composer').textContent).toBe('Before sending'));
+    let outcome: unknown;
+    await act(async () => { outcome = await (composer as unknown as Sending).onSend({ ...DATA, localAccountId: 'gone', delayedUntil }); });
+    expect(outcome).toBe(false);
+    expect(useEmailStore.getState().sendEmail).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('popout-sending')).toBeNull();
+    expect(screen.getByTestId('composer').closest('.hidden')).toBeNull();
+    expect(closeSelf).not.toHaveBeenCalled();
   });
 });

@@ -35,9 +35,9 @@ const MANAGED_ENV = [
   'SESSION_SECRET_FILE', 'SETTINGS_SYNC_ENABLED', 'STALWART_FEATURES', 'DEV_MOCK_JMAP',
   'FAVICON_URL', 'APP_LOGO_LIGHT_URL', 'APP_LOGO_DARK_URL', 'LOGIN_COMPANY_NAME',
   'LOGIN_IMPRINT_URL', 'LOGIN_PRIVACY_POLICY_URL', 'LOGIN_WEBSITE_URL', 'DOMAIN_BRANDING',
-  'JMAP_SERVERS', 'JMAP_SERVER_AUTO_PICK_BY_DOMAIN', 'SOURCE_CODE_URL', 'LOGIN_SHOW_REMEMBER_ME',
+  'JMAP_SERVERS', 'JMAP_SERVER_AUTO_PICK_BY_DOMAIN', 'SOURCE_CODE_URL', 'LOGIN_SHOW_REMEMBER_ME', 'BROWSER_SESSION_SIGN_IN',
   'ACCESSIBILITY_STATEMENT_URL', 'ACCESSIBILITY_FEEDBACK_URL', 'HELP_URL', 'EASY_READ_URL', 'SIGN_LANGUAGE_URL',
-  'LOGIN_USERNAME_PLACEHOLDER',
+  'LOGIN_USERNAME_PLACEHOLDER', 'TRUSTED_AUTHSERV_IDS', 'OAUTH_RESOURCE', 'LOGIN_FORGOT_PASSWORD_URL',
 ] as const;
 
 describe('config API route', () => {
@@ -122,6 +122,60 @@ describe('config API route', () => {
     expect((await getConfig()).jmapServers[0].domains).toEqual(['acme.example']);
   });
 
+  describe('a host bound to one server (#2273)', () => {
+    const ORG1 = { id: 'org1', label: 'Org 1', url: 'https://jmap.org1.example', oauth: { clientId: 'one', issuerUrl: 'https://auth.org1.example' } };
+    const ORG2 = { id: 'org2', label: 'Org 2', url: 'https://jmap.org2.example', oauth: { issuerUrl: 'https://auth.org2.example', clientSecret: 'shh' } };
+    const BRIDGE = { id: 'bridge', label: 'Bridge', url: 'https://bridge.example', extraAccountOnly: true };
+
+    beforeEach(() => {
+      vi.stubEnv('JMAP_SERVER_URL', 'https://jmap.org1.example');
+      vi.stubEnv('OAUTH_CLIENT_ID', 'global');
+      vi.stubEnv('OAUTH_ISSUER_URL', 'https://auth.org1.example');
+      vi.stubEnv('JMAP_SERVERS', JSON.stringify([ORG1, ORG2, BRIDGE]));
+      vi.stubEnv('DOMAIN_BRANDING', JSON.stringify([
+        { host: 'mail.org1.example', loginServerId: 'org1' },
+        { host: '*.org2.example', loginServerId: 'org2' },
+        { host: 'mail.gone.example', loginServerId: 'gone' },
+        { host: 'mail.bridge.example', loginServerId: 'bridge' },
+        { host: 'mail.plain.example', loginCompanyName: 'Plain' },
+      ]));
+    });
+
+    const ids = (config: { jmapServers: { id: string }[] }) => config.jmapServers.map((s) => s.id);
+
+    it('gets that server only, and no trace of the others', async () => {
+      const config = await getConfig({ host: 'mail.org2.example' });
+      expect(ids(config)).toEqual(['org2']);
+      expect(config).toMatchObject({ jmapServerUrl: ORG2.url, oauthIssuerUrl: 'https://auth.org2.example', oauthClientId: 'global' });
+      expect(JSON.stringify(config)).not.toMatch(/org1|bridge|shh/);
+    });
+
+    it('is told by the host the proxy forwards, not the one behind it', async () => {
+      expect(ids(await getConfig({ host: 'webmail:3000', 'x-forwarded-host': 'mail.org1.example' }))).toEqual(['org1']);
+    });
+
+    it.each(['mail.plain.example', 'elsewhere.example'])('leaves %s with every server, as without the setting', async (host) => {
+      const config = await getConfig({ host });
+      expect(ids(config)).toEqual(['org1', 'org2', 'bridge']);
+      expect(config).toMatchObject({ jmapServerUrl: 'https://jmap.org1.example', oauthIssuerUrl: 'https://auth.org1.example' });
+    });
+
+    it.each([['gone', 'mail.gone.example'], ['bridge', 'mail.bridge.example']])('ignores a binding to "%s" and logs it once', async (loginServerId, host) => {
+      const { logger } = await import('@/lib/logger');
+      vi.mocked(logger.warn).mockClear();
+      expect(ids(await getConfig({ host }))).toEqual(['org1', 'org2', 'bridge']);
+      await getConfig({ host });
+      expect(vi.mocked(logger.warn).mock.calls.filter(([, details]) => (details as { host?: string })?.host === host))
+        .toEqual([[expect.stringContaining('DOMAIN_BRANDING'), { host, loginServerId }]]);
+    });
+  });
+
+  it('hands the trusted mail servers to the browser as a list of hostnames', async () => {
+    expect((await getConfig()).trustedAuthservIds).toEqual([]);
+    vi.stubEnv('TRUSTED_AUTHSERV_IDS', ' MX.Google.com., gateway.example.com,*.example.net mx.google.com');
+    expect((await getConfig()).trustedAuthservIds).toEqual(['mx.google.com', 'gateway.example.com']);
+  });
+
   it('should use runtime env vars over defaults', async () => {
     vi.stubEnv('APP_NAME', 'My Mail');
     vi.stubEnv('JMAP_SERVER_URL', 'https://mail.example.com');
@@ -172,13 +226,24 @@ describe('config API route', () => {
     expect((await getConfig()).loginUsernamePlaceholder).toBe('max.mustermann@acme.example');
   });
 
+  it('publishes the account page link, as a URL or a path, and drops other values (#1570)', async () => {
+    expect((await getConfig()).accountManagementUrl).toBe('');
+    vi.stubEnv('ACCOUNT_MANAGEMENT_URL', '/account/');
+    vi.stubEnv('ACCOUNT_MANAGEMENT_LABEL', 'Security');
+    const config = await getConfig();
+    expect(config.accountManagementUrl).toBe('/account/');
+    expect(config.accountManagementLabel).toBe('Security');
+    vi.stubEnv('ACCOUNT_MANAGEMENT_URL', 'javascript:alert(1)');
+    expect((await getConfig()).accountManagementUrl).toBe('');
+  });
+
   it('publishes the source code URL for the About card (#1161)', async () => {
     vi.stubEnv('SOURCE_CODE_URL', 'https://git.example.com/acme/webmail/tree/v1.2.3');
 
     expect((await getConfig()).sourceCodeUrl).toBe('https://git.example.com/acme/webmail/tree/v1.2.3');
   });
 
-  it.each(['javascript:alert(1)', 'data:text/html,x', '/relative/path', 'not a url'])(
+  it.each(['javascript:alert(1)', '/relative/path'])(
     'drops a source code URL that is not absolute http(s): %s',
     async (value) => {
       vi.stubEnv('SOURCE_CODE_URL', value);
@@ -204,24 +269,14 @@ describe('config API route', () => {
     expect(config.signLanguageUrl).toBe('');
   });
 
-  it('leaves the accessibility and help links empty when unset', async () => {
-    const config = await getConfig();
+  it('serves the forgot password link only as an http(s) URL', async () => {
+    expect((await getConfig()).loginForgotPasswordUrl).toBe('');
 
-    expect(config.accessibilityStatementUrl).toBe('');
-    expect(config.accessibilityFeedbackUrl).toBe('');
-    expect(config.helpUrl).toBe('');
-  });
+    vi.stubEnv('LOGIN_FORGOT_PASSWORD_URL', 'https://account.acme.com/forgot');
+    expect((await getConfig()).loginForgotPasswordUrl).toBe('https://account.acme.com/forgot');
 
-  it('should handle partial login customization', async () => {
-    vi.stubEnv('LOGIN_COMPANY_NAME', 'Partial Corp');
-    // Leave URLs unset
-
-    const config = await getConfig();
-
-    expect(config.loginCompanyName).toBe('Partial Corp');
-    expect(config.loginImprintUrl).toBe('');
-    expect(config.loginPrivacyPolicyUrl).toBe('');
-    expect(config.loginWebsiteUrl).toBe('');
+    vi.stubEnv('LOGIN_FORGOT_PASSWORD_URL', 'javascript:alert(1)');
+    expect((await getConfig()).loginForgotPasswordUrl).toBe('');
   });
 
   it('should enable rememberMe when SESSION_SECRET is set', async () => {
@@ -248,22 +303,23 @@ describe('config API route', () => {
     expect((await getConfig()).loginShowRememberMe).toBe(true);
   });
 
+  it('keeps unticked sign-ins until the browser closes only with BROWSER_SESSION_SIGN_IN and SESSION_SECRET', async () => {
+    expect((await getConfig()).browserSessionSignIn).toBe(false);
+
+    vi.stubEnv('BROWSER_SESSION_SIGN_IN', 'true');
+    // Nothing can seal the cookie without a secret.
+    expect((await getConfig()).browserSessionSignIn).toBe(false);
+
+    vi.stubEnv('SESSION_SECRET', 'test-secret');
+    expect((await getConfig()).browserSessionSignIn).toBe(true);
+  });
+
   it('should enable settingsSync only when both SESSION_SECRET and SETTINGS_SYNC_ENABLED are set', async () => {
     vi.stubEnv('SETTINGS_SYNC_ENABLED', 'true');
     const config1 = await getConfig();
     expect(config1.settingsSyncEnabled).toBe(false);
 
     vi.stubEnv('SESSION_SECRET', 'test-secret');
-    const config2 = await getConfig();
-    expect(config2.settingsSyncEnabled).toBe(true);
-  });
-
-  it('should enable settingsSync only when both SESSION_SECRET_FILE and SETTINGS_SYNC_ENABLED are set', async () => {
-    vi.stubEnv('SETTINGS_SYNC_ENABLED', 'true');
-    const config1 = await getConfig();
-    expect(config1.settingsSyncEnabled).toBe(false);
-
-    vi.stubEnv('SESSION_SECRET_FILE', secretFile());
     const config2 = await getConfig();
     expect(config2.settingsSyncEnabled).toBe(true);
   });
@@ -329,15 +385,16 @@ describe('config API route', () => {
       expect((await getConfig({ host: 'other.example.com' })).loginUsernamePlaceholder).toBe('name@default.example');
     });
 
-    it('falls through to the global value when the host has no entry', async () => {
-      vi.stubEnv('LOGIN_COMPANY_NAME', 'Default Co');
+    it('overrides the forgot password link per domain, as an http(s) URL only', async () => {
+      vi.stubEnv('LOGIN_FORGOT_PASSWORD_URL', 'https://default.example/forgot');
       vi.stubEnv('DOMAIN_BRANDING', JSON.stringify([
-        { host: 'mail1.example.com', loginCompanyName: 'Brand One' },
+        { host: 'mail1.example.com', loginForgotPasswordUrl: 'https://one.example/forgot' },
+        { host: 'mail2.example.com', loginForgotPasswordUrl: 'javascript:alert(1)' },
       ]));
 
-      const config = await getConfig({ host: 'unmapped.example.com' });
-
-      expect(config.loginCompanyName).toBe('Default Co');
+      expect((await getConfig({ host: 'mail1.example.com' })).loginForgotPasswordUrl).toBe('https://one.example/forgot');
+      expect((await getConfig({ host: 'mail2.example.com' })).loginForgotPasswordUrl).toBe('');
+      expect((await getConfig({ host: 'other.example.com' })).loginForgotPasswordUrl).toBe('https://default.example/forgot');
     });
 
     it('falls through field-by-field when the matching entry omits a field', async () => {

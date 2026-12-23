@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { logger } from '@/lib/logger';
+import { loggableError } from '@/lib/oauth/answer-summary';
 import { resolveDesktopHandoffServer } from '@/lib/auth/desktop-handoff-server';
 import { loginClientAddress } from '@/lib/auth/client-address';
 import { isStoreUnavailable, storeUnavailableResponse } from '@/lib/auth/store-unavailable';
 import { LOGIN_BUDGET_RETRY_AFTER_SECONDS, reserveLoginAttempt } from '@/lib/auth/verify-budget';
 import { JmapAuthVerificationError, verifyJmapAuth } from '@/lib/auth/verify-jmap-auth';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
+import { readJsonBody } from '@/lib/api/json-body';
 
 // The desktop app's sign-in, in the browser, before the question: is this password right?
 // So a password manager never saves a wrong one, and the user isn't asked about a sign-in
@@ -21,7 +23,7 @@ export async function POST(request: NextRequest) {
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
   try {
-    const body = await request.json().catch(() => null);
+    const body = await readJsonBody(request);
     const { server_url: serverUrl, username, password } = body ?? {};
     if (
       typeof serverUrl !== 'string' || !serverUrl || serverUrl.length > 2048
@@ -55,7 +57,7 @@ export async function POST(request: NextRequest) {
     }
   } catch (error) {
     if (isStoreUnavailable(error)) return storeUnavailableResponse(NO_STORE);
-    logger.error('Desktop hand-off check error', { error: error instanceof Error ? error.message : 'Unknown error' });
+    logger.error('Desktop hand-off check error', { error: loggableError(error) });
     return answer('Internal server error', 500);
   }
 }

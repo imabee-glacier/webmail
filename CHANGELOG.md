@@ -1,5 +1,1355 @@
 # Changelog
 
+## 1.25.0 (2026-12-23)
+
+1.25.0 brings an installer. One command turns a fresh Debian or Ubuntu server into a running Bulwark with HTTPS, and from then on it updates itself: at night, with a backup first, without signing anyone out, and back to the old version by itself when a new one doesn't come up. It takes over an existing Docker Compose install with its data. There are also ready VM images and a one-line command for Proxmox VE.
+
+Folders with different names in each account can be combined into one view, replies can take the message's attachments along, and stars show and set the flag colours of Apple Mail. You choose which app opens at start and the order of the hover buttons. The whole admin console is translated into every language Bulwark has. Every date field follows your date format, and a lock or hide in the organisation policy now holds on every settings row.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@systemflair](https://github.com/systemflair)
+- Anonymous
+
+**Monthly**
+
+- [@hvdhelm](https://github.com/hvdhelm)
+- [@ehcoolguy](https://github.com/ehcoolguy)
+- [@jnk0](https://github.com/jnk0)
+- [@Balestrino](https://github.com/Balestrino)
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Installer and automatic updates
+
+- **Installer**: `curl -fsSL https://bulwarkmail.org/install.sh | sh` sets up Bulwark on Debian 12 or 13 and Ubuntu 22.04 or 24.04, on amd64 and arm64: Docker, the webmail, Caddy with a Let's Encrypt certificate, a firewall and the updater. It asks for the hostname and the JMAP URL, checks the machine first and lists every problem at once. `--no-caddy` keeps your own proxy in front
+- **Installer**: Run on a machine with a Docker Compose or `docker run` install, it takes that install over with its volumes and environment
+- **Updates**: The updater installs a new release in a nightly window, 48 hours after it came out. Security releases install at the next hourly check. It backs up the data, starts the new version next to the old one, switches over once it is ready and rolls back when it fails. Operating system security updates and the reboots they need are part of it
+- **Updates**: Admin > Updates shows what runs, what is available and when it installs, with the log of each run, and has Update now, Roll back, Restart and the settings for channel, window and security releases. On the server, the `bulwark` command does the same
+- **Updates**: Images and binaries are installed only after their signed build provenance was checked
+- **VM images**: Each release comes with a Debian 13 image with Bulwark set up: qcow2 for KVM and Proxmox VE (amd64 and arm64), OVA for VirtualBox and VMware, VHDX for Hyper-V. The OVA is untested in VMware (#2270)
+- **Proxmox VE**: `proxmox.sh` creates a VM from that image with one command in the node's shell
+
+Other installs (your own Docker setup, Kubernetes, Node.js) update the way they did before.
+
+### Changes
+
+- **Mail**: Under All accounts, All unread, All starred and All mail come before the merged folders (#2242, thanks @tioan)
+- **Mountain View**: Shared mailboxes are always in the sidebar instead of behind More (#2275, thanks @Davidvanni)
+- **Mail**: In the composer header, Discard sits next to Send, with the window button before it (#2278, thanks @einlichtvogel)
+- **Mail**: The filter rule editor says when the spam filter flagged mail the rule matches, and that the rule skips it unless "Also move messages marked as spam" is on (#2076)
+- **Calendar**: A ticket or event file that doesn't invite you is imported as your own event, so you can edit it and invite others (#2246, thanks @sanitz)
+- **App**: After an update, an open tab offers the reload as soon as the server answers with the new version
+
+### Features
+
+- **Mail**: Custom unified folders combine folders with different names from several accounts in one view of the unified mailbox. Make a view with the same name in each account; the messages stay where they are (#2272, thanks @Balestrino)
+- **Mail**: "Reply with attachments" and "Reply all with attachments" in a message's menu start the reply with its files attached (#2264, thanks @Davidvanni)
+- **Mail**: Stars show the flag colours of Apple Mail and other apps that use the same keywords, and "Star color" in a starred message's menu sets one of seven (#2083, thanks @KhadeerBasha1232 and @tioan)
+- **Mail**: The hover buttons of a message row can be put in order in Settings > Message list, plugin and team mailbox buttons included (#2136, thanks @dealerweb and @tioan)
+- **Mail**: "Require secure delivery by default" in Settings > Composing turns on "Only deliver over a secure connection" for every message you write (#2265, thanks @madsmh)
+- **Mail**: Rules can be made from messages in shared mailboxes and are saved to that mailbox's filters. The Rules menu of a folder is also there for shared mailboxes and for the unified inbox and archive
+- **Mail**: The empty reading pane has a Compose button (#2281, thanks @einlichtvogel)
+- **Filters**: A rule moves to the top or bottom in one step (#2132, thanks @KhadeerBasha1232 and @IntExCZ)
+- **Calendar**: "Birthday address books" in Settings > Calendar picks the address books the birthday calendar uses (#2241, thanks @sanitz)
+- **Contacts**: "Copy to new contact" opens a new contact filled in from an existing one (#2066, thanks @KhadeerBasha1232 and @andifromtheblock)
+- **Files**: "Show hidden files" in the toolbar shows or hides files whose name starts with a dot (#2150, thanks @rohitrhmn1)
+- **Settings**: "Open at start" picks the app Bulwark opens with: Mail, Calendar, Contacts or Tasks (#2164, thanks @KhadeerBasha1232 and @sferay)
+- **Accounts**: Your avatar shows the photo from your identity provider when you sign in through SSO (#2118, thanks @KhadeerBasha1232 and @Kalitsune)
+- **App**: A thin bar at the top shows that a page is loading when it takes longer than 300 ms (#2196, thanks @KhadeerBasha1232 and @HenockMkb)
+- **Sync**: The date format and Do not disturb are included in the settings shared with the mobile app
+
+### For administrators
+
+- **Admin**: The admin console is translated into every language of the webmail (#2078, #2235, thanks @dealerweb and @Mohammod-Tasin)
+- **Sign-in**: `loginServerId` in a `DOMAIN_BRANDING` entry, or "Sign-in server" on the Branding page, binds a web address to one mail server. With `AUTO_SSO_ENABLED` the address goes straight to that server's identity provider (#2273, thanks @PawsFunctions)
+- **Policy**: A setting locked or hidden in `policy.json` is locked or hidden on every settings row, also in the menus outside Settings (#2231, #2230, thanks @dealerweb)
+- **Policy**: `startApp` and `requireTlsDefault` can be set and locked, and `hoverActions` takes plugin and team buttons
+- **Mail**: Stalwart's spam score and AI verdict can be shown in the message details again, with "Show Stalwart's spam score" in the admin settings or `STALWART_SPAM_HEADERS=true`. It is off by default because someone with an account on the same server can forge these headers (#2260, thanks @SignalTraceLab)
+- **Start-up**: When `config.json`, `policy.json` or `admin.json` exists but can't be read, Bulwark answers 503 and names the file in the log instead of starting the setup wizard (#2268)
+- **Shared volume**: Two containers on one data volume no longer overwrite each other's changes, and see each other's admin password changes and sign-outs (#2256)
+- **Desktop app**: The policy templates include how long the permission to decrypt mail may last (bulwarkmail/desktop#20, thanks @l21n)
+
+### For plugin authors
+
+- **Permissions**: `media:microphone`, `media:camera` and `media:screen` let a privileged plugin use the microphone, the camera and screen sharing in its own frames, and `ui:fullscreen` lets any plugin fill the screen. The user is asked for the media permissions even when an admin installed the plugin, and can take each one back (#2274, thanks @ngres)
+- **Send checks**: `onBeforeEmailSend` can return `{ subject }` to send the message with another subject when it says `canReplaceSubject: true`. The other checks then run again (#2107, thanks @MAmmaadTehseen and @permanetjv)
+- **Compose**: Blank lines in the text of `compose.reply` start a new paragraph (#2228, thanks @rev2ret and @HIY-BLN)
+
+### Fixes
+
+- **Mail**: Reply answers the message it was pressed on, with that message's Reply-To and full text, also when the message was still loading or another one was opened meanwhile (#2271, thanks @proxforge)
+- **Mail**: The quoted original stays readable in the composer in a dark theme (#2232, thanks @AlphaJack)
+- **Mail**: Tab on a suggested recipient keeps the focus in the field, so the next one can be typed (#2282, thanks @mmomjian)
+- **Mail**: Headings 3 to 6 and the style of lists survive when a draft from another app is opened (#2249, thanks @jowitte)
+- **Mail**: The list keeps its scroll position when a message is opened and closed in the Focused list layout (#2259, thanks @Davidvanni)
+- **Mail**: "Select all conversations" names and counts the open folder also in another login's account (#2280, thanks @mentax007)
+- **Mail**: Unsubscribing by mail is sent from the alias the newsletter came to (bulwarkmail/desktop#28, thanks @vDorst)
+- **Mail**: Previews in the message list no longer show HTML comments and tags (#2236)
+- **Mail**: The "continue draft" bar goes away once its draft is deleted (#2279, thanks @einlichtvogel)
+- **Mail**: A new message no longer starts with the tags of the message open beside it
+- **Mail**: Search on this device finds Russian words whether they are written with е or ё (#2247, thanks @vadss)
+- **Mail**: A shared mailbox shows its icon also when the server names its account without an address
+- **Filters**: A rule that only stops further rules stays that way when it is edited (#2245, thanks @remipcomaite)
+- **Filters**: On a server moved from Stalwart 0.16 to 1.x, saving the filters brings back an auto-reply that had stopped because the server renamed its vacation script (#2291, thanks @shukiv)
+- **Pro**: A reload keeps the message in the Mail tab instead of opening a new tab (#2239, thanks @rev2ret and @fpauser)
+- **Calendar**: A single event given in UTC is imported in your time zone (#2248, thanks @sanitz)
+- **Calendar**: Meeting polls and booking pages can be made when you signed in through SSO or without "Remember me"
+- **Settings**: Every date field uses the date format from Settings instead of the browser's, and a date that can't be read stops the save instead of being dropped (#2167, thanks @l4kr)
+- **Admin**: The data loss prevention section is in the admin navigation and its search (thanks @dealerweb)
+- **Languages**: Norwegian Bokmål and Nynorsk are corrected, and texts left in English are translated (#2253, thanks @gaupe75)
+
+## 1.24.0 (2026-12-19)
+
+1.24.0 makes plugins part of the app. Their notices, sidebar rows, detail rows, badges and event buttons are drawn by Bulwark itself, show with the page instead of after it, and follow the theme, text size and right-to-left layouts. Plugin buttons that don't fit a toolbar go into its own More menu. On a phone every plugin can be reached: panels open over the whole screen, dialogs fill it or come up as sheets, and plugin actions sit in the menus. Each plugin has its own page in Settings > Add-ons, with a settings form drawn like the app's. All official plugins have new versions for 1.24.
+
+The mail sidebar has a new look, and small questions such as a link, a folder to move to or a send time open as popovers at the button that asked instead of dialogs in the middle of the screen. Remote pictures can load through a remote content proxy you already run. The calendar gets Team week and Team month views that show who is away on each day. A reload draws the rail, the folder column, the list and the message where they were, and a linked message opens in its own folder without passing through the Inbox.
+
+1.24.0 fixes a security issue in filter rules made from a received message (GHSA-r8v3-4qf2-r9vw), which affects 1.22.0 to 1.23.0. Translation no longer goes to the public MyMemory service: servers that translated without `LIBRETRANSLATE_URL` have no translation after the update until the administrator sets up LibreTranslate.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@systemflair](https://github.com/systemflair)
+- Anonymous
+
+**Monthly**
+
+- [@hvdhelm](https://github.com/hvdhelm)
+- [@ehcoolguy](https://github.com/ehcoolguy)
+- [@jnk0](https://github.com/jnk0)
+- [@Balestrino](https://github.com/Balestrino)
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Breaking Changes
+
+- **Translation**: The webmail no longer sends message text to the public MyMemory service. Plugins translate only through your own LibreTranslate (`LIBRETRANSLATE_URL`); without it, translation is off and the Translate plugin tells users to ask their administrator. Installs that relied on the old default need to set up LibreTranslate to keep translating. `TRANSLATION_PROVIDER=mymemory` now turns translation off
+- **Plugins**: The new versions of the official plugins need Bulwark 1.24. Update Bulwark first, then the plugins
+
+### Security
+
+- **Filters**: A crafted mail subject could become live Sieve code after **Create rule**, discarding or redirecting all incoming mail. A filter rule made from a received message could change other parts of the user's server-side filter script the next time the filters were saved. Values are now written on one line, and the script's marked sections are only read where they stand as comments of the script itself. Affects 1.22.0 to 1.23.0 (GHSA-r8v3-4qf2-r9vw)
+- **Mail**: Spam and AI verdict headers count only when they stand above the receiving server's own Received line. A sender could put a green AI verdict on their own mail with an `X-Spam-LLM` or `X-Spam-AI` header (#2144, thanks @rev2ret)
+- **Docker**: The images are built on Node.js 26.15.1, which fixes a memory corruption in `JSON.parse` (CVE-2026-143945)
+- **Plugins**: A pattern in a plugin's settings runs in linear time, so no value can stall the server or the browser. Patterns with backreferences or lookaround are refused at install
+- **Plugins**: A plugin can copy to the clipboard or open a calendar event only right after the user acted on that plugin
+- **Plugins**: Plugin notices above a message carry the plugin's name, and those that state a verdict carry a plugin mark, so they can't pass for the reader's own security notices
+- **Plugins**: Sign-out forgets the sender pictures, notices and detail rows plugins gave for that account, and a device wipe leaves no plugin data behind
+- **Plugins**: A user's `secret` plugin settings stay in the browser they were typed in and are no longer synced
+- **Plugins**: Links in a plugin's detail rows and settings help go through the link checks also on a middle click and from the browser's menu
+- **Plugins**: Withdrawing an approval request takes only the caller's part of a request several users made
+- **Plugins**: One failed read of the plugin registry no longer removes the admin's plugins from every browser
+- **Dependencies**: vite and semver are updated for their security advisories
+
+### Changes
+
+- **Mail**: The mail sidebar has a new look: folders are rounded rows with the open one tinted, unread counts are small badges, and section headings are quieter with their buttons showing on hover
+- **Mail**: Inserting a link or a picture, Move to, renaming an attachment, Send later, a quick rule, the template picker, Copy to calendar, the question which events of a series to change and the address book picker open as popovers at the button that asked, instead of dialogs in the middle of the screen
+- **Mail**: Unified Inbox and the other unified views hold the accounts of every signed-in login by default, not only the active one's (#2179)
+- **Mail**: The hover buttons of a message row no longer cover its date and the other details on the row (#2181, thanks @mmomjian)
+- **Team mailboxes**: Assign opens as a popover at its button and assigns on the click, and the team filters show in the unified mailbox too
+- **Plugins**: Plugin buttons that don't fit the top bar, the reader toolbar, the selection bar or the composer go into that bar's own menu, as a section named after the plugin at its end. The separate puzzle button for plugin actions is gone
+- **Plugins**: Plugin buttons, sidebar sections and list badges show with the page on the next load, before the plugins have started, and a plugin's frames keep their place while they load, so the page no longer jumps when plugins come up
+- **Plugins**: Each plugin has its own page in Settings > Add-ons: its settings drawn like the rest of Settings, its connected accounts with Disconnect, and Details with its version, permissions, Reset settings and Remove. Lists of domains or addresses are entered as tags, and a value that doesn't fit says what to change
+- **Plugins**: On a phone, plugin panels open over the whole screen with a back arrow and the plugin's name, plugin dialogs fill the screen with their buttons at the bottom, and short questions are sheets from the bottom. Panels next to a message open from its More panel, composer panels from Options, and the side panel and rail entries from the phone header's ⋮
+- **Plugins**: On a touch screen, selecting text in a message shows a Selection actions button for the plugins' entries
+- **Plugins**: Plugin pages that don't fit the phone's tab bar go into a More entry there
+- **Plugins**: A plugin's part that can't be shown leaves one grey line, "<Plugin> could not be shown", with Retry, instead of an empty space
+- **Plugins**: A plugin update keeps the plugin on and asks only for the permissions it adds
+- **Plugins**: Turning a plugin off keeps what users stored in it and the accounts they connected; turning it on again brings it back as they left it
+- **Plugins**: Disconnect in Settings > Add-ons lets the plugin revoke its access on the service first
+- **Plugins**: List filters of plugins look like the team mailbox filters, and scroll sideways on a phone
+- **Plugins**: Sender pictures from plugins such as Gravatar show in every avatar, and from the first render of the next page load
+- **Category tabs**: The tab row has scroll buttons when the tabs don't fit, and keeps the picked tab in view
+- **Settings**: Settings > Filters lists filter rules left by a plugin that isn't installed, as "Rules from" and its id, and lets you remove them
+
+### Features
+
+- **Mail**: With `REMOTE_CONTENT_PROXY_URL` and `REMOTE_CONTENT_PROXY_KEY` (or `REMOTE_CONTENT_PROXY_KEY_FILE`) set, "Remote pictures through this server" asks your own remote content proxy for each picture instead of fetching it itself, so pictures share that proxy's cache and way out with the other mail clients behind it. The session check, the size cap and the picture check apply as before (#1021, thanks @loxK)
+- **Mail**: A shared account can have its own icon or picture: right-click it in the sidebar and choose "Change icon or image…". It is saved as a contact in a shared address book, so everyone who has that book sees it; without a writable shared book it goes to your own and only you see it
+- **Mail**: A mail with a Bulwark licence file attached offers "Activate licence" above the message to an admin, and "Replace licence" where one is installed. Everyone else is pointed to the admin sign-in
+- **Mail**: A single message of a conversation can be exported as .eml from its menu and dragged out as a file (#2199, thanks @magnetic6)
+- **Mail**: "Attachment buttons" in Settings > Reading > Attachments chooses which of Download, Save to Files, Rename and Copy as file an attachment above the message shows. A click on the tile still opens the file (#2170, thanks @jannis6023)
+- **Mail**: A download that takes longer than a second shows a toast with the file name, the percentage and Cancel (#2160, thanks @vj1235432)
+- **Mail**: `d` deletes the open or selected message, and Space pages through the reading pane (#2154, thanks @joebitcoinorg and @rev2ret)
+- **Calendar**: Team week and Team month show the people or contact group you add as rows and mark for each day who is away, partly busy or tentative, with a count of the people away (#1878, thanks @w9n and @RobinSchuerer)
+- **Calendar**: Private and hidden events carry a mark in the agenda and on event cards (#2195, thanks @KhadeerBasha1232)
+- **Calendar**: "New task" from a right-click on a day fills in that day as the due date (#2190, thanks @sanitz)
+- **Calendar**: The event editor says "This event is in the past: attendees will not be notified." where that is the case (#2073, thanks @chutescarabee7)
+- **Calendar, Contacts**: A shared address book or calendar you can write to can be the default for new contacts and events (#2109, thanks @HIY-BLN)
+- **Plugins**: Kit 4 gives plugins menus, date and time fields, tag fields, colour swatches, a chat box, Markdown, skeletons and error states, all with 44 px touch targets, following the list density and text size
+
+### For plugin authors
+
+- **Host-drawn surfaces**: `onReaderNotices` and `api.ui.setReaderNotices` (notices above a message), `api.ui.setSidebarSection` (a sidebar section as rows, with calendar colour dots, group headings and header buttons), `onEmailDetailRows` (rows in the message details), `api.ui.setKeywordBadges` (list badges per keyword), and `setActions` on `calendar-event-actions` and `calendar-event-detail` (event buttons, with `hasMeetingLink` and `notMeetingLink`). No new permission
+- **API**: `api.translate` (`text`, `languages`, `detect`) behind the new `translate` permission, with typed errors such as `not_configured`; message views carry `language` and `detectedLanguage`
+- **API**: `api.storage.onChange`, `api.config.onChange`, `api.ui.setOfferedSlots`, `api.ui.setActionState`, `api.email.getHeaders`, `api.ui.openEvent`, `api.ui.copyText`, and `items`, `detail`, `checkbox` and `link` on `confirm` and `alert`, `validate` on `prompt`
+- **Hooks**: `onUninstall`, `onDisconnect` and `onMailAccountsChange`; `composerId` in `onComposeSend` and `onBeforeDraftAutoSave`; shortcuts and command palette entries get the view, the composer and the open message
+- **Hooks**: `onBeforeEmailDelete` is called once per Delete with all its messages, and the user sees a line when a plugin stops the action (#2177)
+- **Actions**: `primary` marks the main action, which folds last; `static` lets the host draw an action before the plugin starts; `disabled` on composer actions
+- **Frames**: `placeholderHeight` reserves a frame's height the first time; the panel slots and `app-page` get `deviceType` and `hostShowsTitle`; every `shouldShow` gets `deviceType`
+- **Phones**: `openPanel` opens a full-screen view on a phone instead of answering `null`. There it, `togglePanel` and `openDialog` without `anchor` need a user action on the plugin in the last 5 seconds, and reject with `user_action_required` otherwise
+- **Settings**: `settingsSchema` takes `secret` and `list` fields and `{ value, label }` options; every field takes `placeholder`, `unit`, `step`, `group`, `visibleWhen`, `help`, `pattern`, `error` and `required`
+- **Folders**: A managed plugin can give its custom mail folder labels in the user's language (#2207, thanks @zbyte)
+- **Deprecated**: the frame slots `toolbar-actions`, `context-menu-email`, `composer-toolbar`, `attachment-actions` and `composer-attachment-source`, the kit's `Card`, the pill look of `Badge` and `InfoBar`'s `eyebrow`, and `/api/translate` through `apiPostPaths`. All still work. The plugin guide on the website lists what replaces each
+
+### For administrators
+
+- **Scheduling**: Meeting polls and booking pages have switches under Admin > Settings > Scheduling, which win over `MEETING_POLLS_ENABLED` and `BOOKING_PAGES_ENABLED`. While they are off, the calendar shows admins "Turn on meeting polls" and "Turn on booking pages"
+- **Compose**: The +tag on the From address in the composer can be turned off in the admin dashboard or with `SUB_ADDRESSING_ENABLED=false` (#2058, thanks @mttfire21)
+- **Translation**: `TRANSLATION_PROVIDER` takes `libretranslate` (the default) or `off`. Each user can translate 30 times a minute and 300 times an hour
+- **Plugins**: The plugin's page in the admin console draws its settings in groups, with fields that show only when needed and a check on each value; Save names a required field left empty, and saved secrets are masked (#2052)
+- **Plugins**: Removing a plugin deletes the accounts all users connected for it, on the server at once. Turning it off keeps them
+- **Plugins**: A user who removes their own plugin before an admin decided on it withdraws the approval request
+- **Plugins**: A device wipe removes every plugin from that browser. Plugins you installed come back at the next sign-in
+
+### Performance
+
+- **Start-up**: The first requests to the mail server are sent together and none twice, and calendars, contacts, files and other parts that the mail view doesn't need load when they are first used
+- **Start-up**: Fonts that were never used are no longer preloaded, and styles the first screen doesn't need load after it
+- **Mail**: Going back to a folder that hasn't changed asks the server nothing, an opened message's body is kept for the next time, and sending or switching to an account already loaded makes fewer requests
+- **Calendar**: The calendars and events of shared accounts load a few at a time instead of one after the other (#2203, thanks @vj1235432)
+- **Server**: Chromium reuses the CORS preflight for JMAP calls (#2166, thanks @vj1235432)
+
+### Fixes
+
+- **Loading**: A reload draws the navigation rail with its logo, admin entry and storage ring, the folder column with your own folders, and the list and message at their last sizes, so nothing moves when the data arrives
+- **Loading**: A reloaded message link opens in the message's own folder and account, without showing your own Inbox first, and the reading pane holds the message's place instead of staying blank
+- **Loading**: Team mailbox filters, Assign and Done, the note field, the reply box, sender pictures, attachment rows in the list and shared account pictures keep their place while a message loads
+- **Mail**: Out of office shows as on only within its period and as the server runs it, turning it off from the sidebar ends its forwarding too, and its recipients survive a save that is still under way (#2219, thanks @dealerweb)
+- **Mail**: Report spam in the reader toolbar of an open conversation moves the whole conversation (#2178)
+- **Mail**: Deleting from a search across all folders no longer depends on the folder browsed before the search (#2175)
+- **Mail**: The delete question and its toast count what is deleted, and a delete across two accounts whose second part fails keeps Undo for the first (#2174, #2173)
+- **Mail**: The Empty Trash question counts the messages of the account on screen (#2214, thanks @mentax007)
+- **Mail**: Confirm questions no longer show blank in the first second after the mail view opens (#2176)
+- **Mail**: Sending a reply from a draft or a delayed message marks the original as answered (#985)
+- **Mail**: A reply to a message you sent yourself from a shared mailbox takes its sender and recipients from that mailbox (#2194, thanks @RichardHeilmann)
+- **Mail**: A folder rule made from a message also catches mail the spam filter flagged but the server still delivers to the Inbox (#2076)
+- **Mail**: Where a newsletter offers unsubscribing by mail and by a one-click link, Unsubscribe uses the mail with its confirmation, since opening the one-click link in a tab often fails (#2211, thanks @tobymarks)
+- **Mail**: Large messages and attachments are fetched when you drag them, not on hover (#2165, thanks @vj1235432)
+- **Mail**: A folder list whose last state belongs to another account is loaded anew instead of caught up (#2172, thanks @Mohammod-Tasin)
+- **Mail**: The mail frame is sized to content that is positioned outside the text flow (#2197, thanks @eslevitt)
+- **Mail**: Dark mode leaves transparent photos and illustrations in mail as they are, and the text keeps its colour when you come back from the calendar (#2213, thanks @luca-wsb)
+- **Mail**: The reading place is kept also where the phone reader scrolls with the page
+- **Mountain View**: The top bar no longer shows your own address in the unified mailbox and in shared mailboxes (#2182, thanks @andreigae)
+- **Pro**: Closing the active tab goes to the tab used last (#2159, thanks @rev2ret)
+- **Calendar**: A meeting made in someone else's shared calendar is organised by that calendar's owner, so invitations go out (#2158, thanks @chutescarabee7 and @rev2ret)
+- **Calendar**: Changes in the calendars of shared accounts reach the open calendar (#2209, thanks @chutescarabee7 and @lumpenop)
+- **Calendar**: Subscribed ICS calendars read event times with a `Z` as UTC (bulwarkmail/desktop#14, thanks @myriad007)
+- **Tasks**: Tasks without progress show under Pending (#2193, thanks @piepmax)
+- **Tasks**: The open task panel follows a change made to the task in the list (#2189, thanks @sanitz)
+- **Desktop app**: On macOS the window buttons have their own strip and no longer lie over the app rail and the folder column (bulwarkmail/desktop#19, thanks @systemflair)
+- **Admin**: The navigation rail is whole again in the admin dashboard, and going back to mail no longer shows a black screen
+- **Admin**: Saving admin changes on Windows retries while another process holds the file, and the policy simulator no longer stretches the page (thanks @dealerweb)
+- **Settings**: The page lists of Settings and the admin dashboard show their scrollbar only on hover (#2200, thanks @KhadeerBasha1232)
+- **Plugins**: A plugin's translated name shows in its dialogs, frames and notices (#2157, thanks @Mohammod-Tasin)
+- **Plugins**: A plugin that sends raw mail from another account's message reaches the right account (bulwarkmail/plugins#67, thanks @OMFA0)
+- **Start-up**: The directory and filter loads at start-up no longer count as user requests (#2180)
+
+## 1.23.0 (2026-12-15)
+
+[![Support plans for Bulwark are on the way.](https://img.rath.li/bulwarkmail/webmail/release-1.23.0/support-plans-97bed00d.png)](https://bulwarkmail.org/support#sign-up)
+
+Support subscriptions for Bulwark are planned: early security notices, an LTS release line and answers to your support requests. Nothing is on sale yet. [Sign up](https://bulwarkmail.org/support#sign-up), tell us how many users you have and what you need, and we write to you when it starts. Bulwark stays free software, and nothing changes without a licence.
+
+1.23.0 needs Stalwart 1.0.3 or newer. Stalwart 0.16 is no longer supported: instances on 0.16 stay on 1.22.2 until the mail server is upgraded. Updating Bulwark is supported from 1.10.0 on. Plugin bundles, extension directory signatures, app lock and support licences now use post-quantum hybrid signatures and keys.
+
+1.23.0 also reworks the everyday screens. The composer puts Send on top and its tools under the subject, with formatting behind one button and a small bar over selected text. The account menu offers "All accounts", Compose heads the app rail, a reply takes the reading pane, and the command palette leads with what you do most. Filter rules read as sentences, contacts and files are selected with one checkbox per row, the event editor opens on a short form, and phones get a calendar with a week strip over one list. The calendar adds booking pages, meeting polls, rooms and event categories. Admins can sign in to the dashboard with SSO or through a group at the identity provider and turn the shared admin password off, see and end admin sessions, search and export the audit log, and preview policy changes before saving them. The setup wizard has three steps, and the new Licence page takes a support licence. Onyx is a new theme, Undo toasts gather into one deck, and Bulwark is now available in Slovenian.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- Anonymous
+
+**Monthly**
+
+- [@hvdhelm](https://github.com/hvdhelm)
+- [@ehcoolguy](https://github.com/ehcoolguy)
+- [@jnk0](https://github.com/jnk0)
+- [@Balestrino](https://github.com/Balestrino)
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Breaking Changes
+
+- **Stalwart**: Bulwark needs Stalwart 1.0.3 or newer, and Stalwart 0.16 is no longer supported. Stay on Bulwark 1.22.2 until the mail server runs 1.0.3 or later. On an older server every sign-in path says "Bulwark needs Stalwart 1.0.3 or later. Update Stalwart, or use Bulwark 1.22 until then.": the password and two-step sign-in, OAuth and SSO, Lite, the desktop sign-in, pairing a phone and restoring accounts from a backup
+- **Admin**: "Auto-configure OAuth" in Admin > Authentication says so when it meets a Stalwart older than 1.0.3, instead of failing
+- **Updating**: Updating is supported from 1.10.0 on. Settings a browser kept from before 1.10.0 start over from the defaults instead of being converted, and sign-ins, pairing proofs and document editor tokens from before 1.10.0 are no longer read, so those users sign in again. Files and tags that older versions stored on the mail server are still converted
+
+### Post-quantum signatures
+
+- **Extension directory**: Bulwark checks the extension directory's hybrid signatures (ML-DSA-65 with Ed25519) and refuses an answer that drops back to Ed25519 alone. For a self-hosted directory that signs with Ed25519 only, the Marketplace page warns and offers "Require post-quantum signatures", which refuses that directory's extensions. It is off by default and turns on by itself on 1 January 2030; `EXTENSION_DIRECTORY_REQUIRE_POST_QUANTUM` sets it too. Add the directory's post-quantum root key to `EXTENSION_DIRECTORY_ROOT_KEYS` as `mldsa65-ed25519:<key>`. The Marketplace page also shows a directory that doesn't sign at all and a signing setting it can't read
+- **Plugins**: The server signs each plugin bundle with ML-DSA-65 and Ed25519 when it is installed or updated, and the signature covers the plugin's id, version, tier and permissions. Browsers take what a plugin may do only from that signature, and a server with a signing key no longer loads an unsigned bundle. Plugins installed before are signed once at the first start of this version
+- **Plugins**: The Plugins page in the admin shows when plugins are signed with Ed25519 alone, for example on a read-only config without a post-quantum key, and lists refused plugins with what they were signed as and "Sign as installed". Users see in Settings why a plugin doesn't run. With several instances, write one key file with `scripts/plugin-signing-pq-key.mjs` and point `PLUGIN_SIGNING_PQ_KEY_FILE` at it on every instance
+- **App lock**: What app lock keeps while the app is locked is sealed with a post-quantum hybrid key (ML-KEM-768 with X25519), also when the app locks offline. When part of the app can't load, items are locked with the older encryption and the app says so once they open again
+- **Pop-out windows**: A sign-in handed to a pop-out or another window is sealed with the same hybrid key, and with P-256 only when the post-quantum code can't load
+- **Licence**: The Licence page reads post-quantum licence files (BWL2) next to the older ones, and keeps an installed post-quantum licence when a sync offers one signed with Ed25519 only
+
+### Security
+
+- **Plugins**: With several logins in one browser, a plugin's requests through the plugin proxy and its saved credentials belong to the login on screen. They went to the first signed-in login, so a credential connected from the second login was stored for the first, and a plugin could name the login itself (GHSA-r95c-92m9-gxcj, thanks @cameronchittick)
+- **Sign-in**: A server kept for extra accounts is refused on every route that signs the browser in while no other server is signed in: the password and TOTP login, single sign-on, the sign-in of the installed web app and the desktop app, and the session context. An extra account that is already signed in keeps renewing (GHSA-qxv2-q3jg-79ww, thanks @DenDizirik)
+- **Mobile app**: The phone app no longer gets a server kept for extra accounts, in the sign-in hand-off or by pairing, since the webmail can't see what else the phone is signed in to. A phone that renews its sign-in to such a server through the webmail is signed out of that account at the next renewal (GHSA-qxv2-q3jg-79ww)
+- **Mail**: A link to a part of a message in conversation view goes through the attachment check, as it does in the reader (GHSA-xvjh-v9c6-qcvc)
+- **Login page**: Bulwark no longer tells visitors who aren't signed in which version it runs. The login page has no version line or update notice, the update status answers a signed-out visitor with nothing, the connector probe (`/api/connector/capabilities`, Lite's `connector.json`) leaves the version out, and the admin sidebar shows it only after sign-in. `LOGIN_SHOW_VERSION` and the "Show version" setting in Admin > Server are gone; a value still set is ignored
+
+### Changes
+
+- **Compose**: Compose heads the navigation rail on every page, except under Mountain View, which keeps its own. On a phone and in Pro panes it floats over the message list, so the phone's tab bar has room for every app. The "Compose button" setting in Settings > Appearance is gone
+- **Compose**: The composer has Discard and Send in its top row and Attach, Templates, Options and Tags in a row under the subject, named where the words fit. The formatting toolbar folds away behind "Formatting"; with a mouse, a small bar over selected text offers bold, italic, underline, the lists and a link. Opened once, the toolbar stays open on that device, and Alt+F10 opens it from the text. On a phone the toolbar keeps to one row and the To row is one line high while its addresses fit
+- **Mail**: With "Replies under the message" on, a reply or forward takes the reading pane under the toolbar and subject, and the message folds to one line with who wrote it, its first words and when. That line opens the message again and folds the reply to a bar at the foot of the pane. Before, the two shared the pane behind a divider
+- **Mail**: On a phone the messages of a conversation show as rows instead of cards, the reply buttons stay on one row, and search is one row instead of a title over a second search bar
+- **Mail**: Delete destroys only the messages that are themselves in Trash or Junk and moves the rest to Trash with Undo. A message that is also kept in another folder is taken out of Trash instead of destroyed. The question before deleting a conversation row asks about that conversation and says how many messages "Delete forever" takes
+- **Mail**: Archive, spam, pin, tag, move, delete and the cursor keys act on every message a conversation row holds, in folders and in search results. Drafts stay out of these actions, Sent copies stay in Sent on Archive, and the app says why when nothing is left to act on
+- **Mail**: Notices in the reader, such as blocked pictures or a sent read receipt, and a plugin's info bar show as one row with a plain icon
+- **Mail**: A shared folder has a readable address, such as /mail/folder/inbox?owner=<account>
+- **Mail**: The open message stays on screen while the next one loads, instead of a placeholder
+- **Command palette**: Ctrl+K lists the actions first (in Mail, Compose and Search lead), then the apps, then the folders. Each folder shows the folder or account it sits in and can be found by either
+- **Settings**: "Addresses and signatures" in Settings > Account lists the addresses you send from, and each is edited in one place: its name, signature, "Use for new mail", reply-to address, "Always Bcc", whether it is the default, and delete. The "Edit addressesâ€¦" dialog and the signature editors in Settings > Composing are gone
+- **Settings**: Encryption at rest turns on as Enabled, without the AES-128 and AES-256 choice that Stalwart 1.0.3 no longer has
+- **Filters**: Each rule reads as one sentence with its own switch, such as "From lufthansa.com or bahn.de â†’ Move to folder Travel". A new rule starts from what should happen ("Move mail into a folder", "Tag mail about a topic", "Forward mail to another address" and more) and then asks which mail, with rarely used settings under "More options". Rules made in another app are marked as such, and filters kept as a script show read-only with "Show script". The "Expanded view" setting and the rule templates are gone
+- **Calendar**: The event editor opens on a short form with example text in its fields. Show as, status, visibility, colour and files sit under "More options", which opens by itself for an event that uses one of them. "Find a time" under the people opens everyone's free time there, in place of Suggest times and "Availabilityâ€¦"
+- **Calendar**: On a phone the calendar opens on a week strip over one continuous list of days, with a line for now. The views are in the menu under the title, the header is one row, a swipe pages through the weeks, and each phone keeps the view last picked on it
+- **Contacts**: Contacts are selected with one checkbox per row, or a long press on a phone. The detail pane then shows who is selected, with Send email and every other action for all of them. A new contact opens on name, email and phone, with the other fields one click away and "Save to" beside Save
+- **Files**: Upload sits in the Files header with New beside it, and the details pane shows what is selected and what can be done with it in words, instead of a row of icons in the header. Empty trash shows only while the trash holds something
+- **Folders**: For new users the folder list shows only unread counts; "Show total message count" in Settings > Appearance adds the totals
+- **Sign-in**: Saved accounts on the sign-in page show as rows, and its warnings are plain text instead of yellow
+- **Interface**: Lists, settings, the admin console and the setup wizard use plain rows and lines where they had boxes, cards and pills, and say things once: an empty folder, no search results, the message details. Each app, folder and action has one icon wherever it shows; contacts are two people and a contact group three
+- **Admin**: The overview page is gone. The admin sidebar shows each page's state, such as "Up to date", plugins waiting for approval or the days left on a licence, and /admin and old links to the overview open the page that needs attention, which says why under its title. The storage line moved to Monitoring
+- **Admin**: "Auto-configure OAuth" gives the webmail's sign-ins mail, contacts, calendars, files, security and settings. "Allow full access" adds everything the account can do, which Stalwart superusers need to open the admin dashboard through SSO. Signing out keeps the consent given at the identity provider (#1611, thanks @tvaril)
+- **Setup**: The setup wizard has three steps: Mail server, Sign-in and Admin password. The session secret, settings sync, usage stats, logging, branding and the config lock sit under "More settings" on the last step, with their defaults spelled out. The connection test says why it failed and what to fix, the single sign-on step lists the redirect URIs to register with a Copy button, a token that doesn't match says to copy it again, and finishing signs the admin in
+- **Docker**: The image has a `/app/data/license` folder, and the repository's `docker-compose.yml` mounts it as the volume `bulwark-license`. If your compose file mounts the data folders one by one and you install a licence, add a volume for this one too, or the licence is gone when the container is recreated
+
+### Features
+
+- **Mail**: With the unified mailbox spanning accounts and more than one account signed in, "All accounts" heads the account menu. It lists the folders of every account as one in the sidebar, in place of the account's own, and picking an account goes back to its folders
+- **Mail**: Alt+1 to Alt+9 switch to the accounts in the account list (#2021, thanks @jowitte)
+- **Mail**: Undo toasts gather into one deck. Hover it, tap it on a phone, or reach it with Alt+Shift+N and Shift+Tab, and it fans out so any of the last 10 actions can be undone on its own; Ctrl+Z still undoes the newest first (#1865, thanks @l4kr)
+- **Mail**: "Always collapse quoted text" in Settings > Reading hides quoted text behind â€¢â€¢â€¢ also when a reply or signature follows it
+- **Mail**: "Show the whole conversation" in Settings > Reading, turned off, opens only the message you click, without the rest of its conversation
+- **Mail**: A message you answered says so above it: "You replied to this message on <date>" or "You forwarded this message on <date>" (#2081, thanks @chutescarabee7)
+- **Mail**: "Move conversation toâ€¦" in the reader's More menu moves the whole conversation
+- **Mail**: "Rename favouriteâ€¦" gives a favourite its own name while the folder keeps its own, and the Scheduled view can be a favourite (#2027, thanks @douglumpkin)
+- **Mail**: Message headers show the name saved in your contacts for an address that comes without one (#2016, thanks @ibayue)
+- **Mail**: On a phone the sender header has the name with a short date, the address under it, To and CC with two recipients and a count of the rest, and the unsubscribe offer as a quiet line. The details open from the chevron (#2017, thanks @ibayue)
+- **Mountain View**: "Print all" beside the subject prints the whole conversation, folded messages included (#2029, thanks @pcatapan)
+- **Mountain View**: The top bar names the active account when more than one is signed in
+- **Compose**: "Signature" in the composer's tools puts your signature into a message that has none, for example with automatic signatures off or after you deleted it
+- **Compose**: A recipient at a misspelt provider domain, such as gmial.com, gets "Did you mean â€¦?" with the right address
+- **Compose**: An attachment dragged from another Bulwark window is attached to the message (#2089, thanks @creyD)
+- **Compose**: A template in a shared mailbox can send from each member's own address, from the mailbox, or from a fixed address (#2069, thanks @creyD)
+- **Compose**: "Collect addresses you write to" in Settings keeps people you send mail to, who are in none of your address books, in a "Collected Addresses" book on the server and suggests them. It is off until turned on (#2084, thanks @Davidvanni)
+- **Compose**: The composer flags external recipients and a missing classification label, checks the message against the organisation's data protection rules before sending, and asks for encryption when the picked label requires it
+- **Navigation rail**: Entries that don't fit the rail's height go into a More entry at its end, with their counts. More shows a dot while one of them has something new (#1932, thanks @HOLOEYE-JZ)
+- **Calendar**: Events show and edit their categories (#1820, thanks @Cafun)
+- **Calendar**: "Map service for addresses" in the calendar settings picks the service an event's address opens in (#1972, thanks @motofix)
+- **Calendar**: Dragging across days in the week view's all-day row creates a multi-day event (#2038, thanks @chutescarabee7)
+- **Calendar**: A free strip beside events keeps an occupied slot clickable for a new event (#2011, thanks @chutescarabee7)
+- **Calendar**: "Rooms and resources" in the event editor finds rooms and equipment and invites them
+- **Calendar**: "Booking pages" publish times others can book, with the requests to review in the calendar, and "Meeting polls" let guests vote on times and open the chosen one as an event. Guest pages are in the guest's language and are not part of Lite
+- **Tasks**: Editing or deleting a repeating task asks whether it applies to "This task only", "This and following tasks" or "All tasks", as events do (#1978, thanks @sanitz)
+- **Tasks**: The task editor lists a task's links, and a task a plugin made from a message opens that message
+- **Contacts**: Recent emails on a contact's card include mail in the shared mailboxes your unified mailbox includes, marked with their account (#1996, thanks @andreigae)
+- **Contacts**: Departments can be browsed and shared work profiles searched in Contacts
+- **Themes**: Onyx is a new built-in theme in neutral black and graphite, with unread mail raised above read mail
+- **Themes**: Folder rows say how deep they sit, so a theme can style them by level (#2050, thanks @cameronchittick)
+- **Admin**: "Sign in with SSO" on the admin sign-in page signs in through the identity provider with a mail account that may open the dashboard. "Admin password sign-in" in Admin > Authentication, or `ADMIN_PASSWORD_LOGIN=false`, turns the shared admin password off and ends the sessions it opened. It can be turned off only from a session a mail account opened, and `ADMIN_PASSWORD_LOGIN=true` in the environment always brings it back
+- **Admin**: Members of the groups listed under "Admin groups" in Admin > Authentication, or in `ADMIN_GROUPS`, open the dashboard as Stalwart admins do. The groups come from the provider's `groups` claim (another one with `ADMIN_GROUPS_CLAIM`), whose scope has to be in `OAUTH_EXTRA_SCOPES`. The page shows which groups the provider reports for your own account
+- **Admin**: The audit log names the mail account that opened each admin session and what let it in, and writes actions and their details in words
+- **Admin**: The audit log can be searched and filtered by admin, action and outcome, and the filtered entries downloaded as CSV or JSON. Each download is logged
+- **Admin**: "Administrator sessions" lists the open dashboard sessions and signs out the ones you select. Mail and identity provider sessions stay open
+- **Admin**: Accounts and groups can get delegated access to the audit log and the dashboard sessions, with custom roles, access hours, a delegated access report to export and "Review delegated access" before grants are removed. "Your permissions across this installation" shows what the signed-in admin may do
+- **Admin**: Under "Features and settings" the saved and the proposed policy can be compared for a user, domain or group, "Policy history" loads an earlier version into the editor, and "Estimate affected accounts" says how many accounts of a sample list a change reaches
+- **Admin**: "Discovery cases" keeps cases with custodians and drafts of preservation requests, and "Retention preview" shows retention conflicts on metadata you supply, without changing any mail
+- **Admin**: The Licence page installs a support licence from a licence file or an activation code and shows who it is for, until when, and how many active users this server counts. With a licence installed, the server checks in with the licence server once a day to pick up a renewed licence and report the active users and the version; `BULWARK_LICENSE_SYNC=off` stops that, and `LICENSE_DATA_DIR` sets where the licence is kept (`./data/license` by default). Every feature works without a licence
+- **Admin**: "Fonts" in Admin > Branding lists font files on your site that themes can name by family, also with `THEME_FONTS` (#1277, thanks @chodid and @RobinSchuerer)
+- **Admin**: The organisation signature can ask users for a title before and after their name, and `{full_name}` puts both around the name (#1982, thanks @rsmehlik)
+- **Admin**: The admin console's navigation and frame are in the admin's language (#1957, thanks @HenockMkb and @RobinSchuerer)
+- **Desktop app**: Settings says when an update wasn't installed because its signature couldn't be verified, and the running version keeps working
+- **Embedding**: Bulwark in a frame tells the parent page which page it shows and the inbox's unread count, with the `navigation` and `unread` messages (#2035, thanks @hawk-am)
+- **Translations**: Slovenian (#2039, thanks @thehijacker)
+- **Plugins**: Plugins can search mail with totals, read state, tags and a count mode (`api.email.query`), read the message list on screen (`api.email.getListView`), take back a task they deleted (`tasks.undoDelete`), open a task from any page, and check for an open admin session and open their own admin page (`api.admin.hasSession`, `api.admin.openConfigPage`)
+- **Plugins**: A plugin that added an address to the account on the mail server can reload the sender addresses (`api.identities.refresh()`, with `identity:read`), so the composer offers the new address right away. A plugin's entry in Settings shows its name in the app's language when the plugin's `locales` translate it
+- **Plugins**: Plugins can add results to the Files search bar (#2059, thanks @cameronchittick)
+
+### Fixes
+
+- **Sign-in**: Safari signs out too after the mail server refuses the password, and the app waits before asking again when the mail server answers 429 (#1966, thanks @ghozty)
+- **Sign-in**: With only SSO on the login page, "Sign in again" on an account that signed in with a password opens the password form with its name filled in and the cursor in the password field, where password sign-in is still allowed (#2019, thanks @ibayue)
+- **Sign-in**: After a sign-out at the session's maximum hours, SSO signs straight back in, and an embedding page learns why the session ended (#2015, thanks @musu)
+- **Sign-in**: An OAuth sign-in survives a reload while its token renewal is rate limited, "Remember me" follows the account signed in through the identity provider, and switching to an account that can't connect stays on the current one
+- **Mobile app**: Paired iPhones keep showing the sender and preview in notifications after their access token renews (#2002, thanks @l4kr)
+- **Mobile app**: A paired phone that lost a token renewal gets the new tokens once more for two minutes (#1960, thanks @zaakiy)
+- **Server**: The login page loads when the telemetry folder isn't writable, for example on a volume owned by another user
+- **Server**: Requests to the mail server keep to its limit of parallel requests, and what you wait for goes ahead of background work and downloads. A request the server refused for that limit is sent again instead of being lost
+- **Connection**: A request that never reached the server says the server isn't answering, in your language, and a lost connection shows within 30 seconds
+- **Mail**: The message list shows readable text for HTML mail previews, also in folded messages of a conversation (#1991, thanks @bvdcode)
+- **Mail**: Ctrl/Cmd+A selects all messages only from the message list; in the reading pane and in fields it selects text (#1993, thanks @felixzieger and @kolinabir)
+- **Mail**: The message list loads the next page when deleting or moving messages one at a time leaves it empty (#2036, thanks @dealerweb)
+- **Mail**: The open folder loads again after a rate-limit pause, and a list that fails to load offers Retry (#2104, thanks @rev2ret)
+- **Mail**: The Move list closes when the pointer rests on another menu entry while its filter is empty (#2024, thanks @dealerweb)
+- **Mail**: Unstarring a conversation row takes the star off every message in it (#1985, thanks @chutescarabee7)
+- **Mail**: Deleting a single message from its menu in a conversation keeps the rest of the conversation open (#2124, thanks @fm)
+- **Mail**: Replying marks the conversation's earlier unread messages read too (#2005, thanks @chutescarabee7)
+- **Mail**: The r shortcut opens an existing reply draft, as the Reply button does, and on an open draft it edits the draft (#2022, #2080, thanks @jowitte and @ktwu1997)
+- **Mail**: Next and Previous in the reader step through the rows the list shows, as j and k do (#1904, thanks @mmomjian)
+- **Mail**: A tag set from the reader sticks on a message that isn't in the loaded list (#2092, thanks @beja19)
+- **Mail**: Every inline image shows in a message with more of them than the server takes requests at once (#2071, thanks @LMStone510)
+- **Mail**: The AI verdict from Stalwart's `X-Spam-AI` header shows (#2106, thanks @Kaan88)
+- **Mail**: Sender logos and icons are found for domains under multi-level public suffixes such as fr.eu.org (#2151, thanks @basilebargibant)
+- **Mail**: A folded quote in the reader hides its "On â€¦ wrote:" line too (#2030, thanks @pcatapan)
+- **Mail**: Toasts stay where they are unless the quick reply box is in use, the same notice twice in a row shows once, and a toast you click keeps its countdown (#1976, #1977, thanks @l4kr)
+- **Mail**: The storage ring shows on servers that list only the quota types asked for, such as Stalwart 1.2.3 (#1999, thanks @ghozty)
+- **Mail**: Push keeps working in Firefox, and a stream that fails to open is tried again instead of leaving the app polling (#2003, thanks @chutescarabee7)
+- **Mail**: A message opened from a link or a notification keeps the folder that was open when its own folder can't be loaded. Before, the list of the folder that was open showed under the other folder's name
+- **Mail**: Switching accounts no longer leaves the previous account's list, counts, search, folders, sender addresses or reminders on the new one, also when their answers arrive late
+- **Mail**: Folder, tag and unread counts stay right when a batch moves, deletes, reports as spam or marks read several messages of one conversation
+- **Mail**: A move, delete, submission or dismissal the server refused, wholly or in part, shows as an error with the server's reason, instead of as done
+- **Mail**: Conversation view shows a winmail.dat or an attached message as the reader does, no longer clips a mail sized to the full height, and hides broken pictures
+- **Mail**: The reader tells a message that failed to load from one the server no longer has, and offers Retry or says you are offline. "Download all" shows as busy only on the message it was started on
+- **Mail**: Leaving a search with Escape or an emptied search box shows the folder again, Escape closes the filter panel first, and the search text comes back in the box
+- **Mail**: Dark mode no longer flashes a white page before it applies, and no longer asks a sender's server for a second copy of a picture
+- **Mail**: Moving a large selection to another account no longer loses its last messages as not sent
+- **Compose**: Send now keeps the delivery notification you asked for (#1987, thanks @EvgeniiMaslov)
+- **Compose**: A Windows path in the link dialog says it can't be a link instead of inserting a link without an address (#1989, thanks @chutescarabee7)
+- **Compose**: A table pasted from Excel keeps its row height (#2008, thanks @chutescarabee7)
+- **Compose**: A resized image keeps its size when its draft or signature is opened again, and inserting an image or link into a signature no longer saves the address before the image is in it (#2033, #2034, thanks @loxK)
+- **Compose**: A click on the signature puts the cursor at the end of your text, so the next key no longer replaces the signature
+- **Compose**: A quick reply that failed or was undone after you moved on to another message is kept as a draft reply
+- **Compose**: Keys typed in the composer stay when its own text arrives late (#2169, thanks @RobinSchuerer)
+- **Compose**: A send whose connection broke after the message left is reported as unconfirmed instead of failed, and a send that never reached the server waits in the outbox as not sent. A retry that finds the device offline no longer queues a second copy
+- **Compose**: Closing or discarding the composer while Send waits sends nothing, and edits made while Send waits go out with the message
+- **Compose**: A reply from a Pro tab or a pop-out marks the message as answered once, after Undo is over, and archives the original as the mail page does
+- **Compose**: Drafts keep tag and classification changes, a sender changed before closing, and attachments that finish uploading after the last save
+- **Compose**: The signature stays above the quote when a reply switches between rich text and plain text, and the text signature is used when the HTML one is blank
+- **Signatures**: A signature can be as long as the mail server allows, instead of 2047 bytes. When the server refuses one, the field says so (#2032, thanks @mttfire21)
+- **Mountain View**: Quick actions sit in the middle of the row at every density, and compact rows show a verification code before the subject (#2018, #2031, thanks @mmomjian)
+- **Mountain View**: A conversation opened again shows its newest message instead of a placeholder (#2010, thanks @chutescarabee7)
+- **Search on top**: The sidebar can be resized (#2007, thanks @andreigae)
+- **Pro**: The Pro interface no longer reloads every calendar while push is down (#2004, thanks @chutescarabee7)
+- **Calendar**: The event editor follows the date format and first day of the week from the settings (#1824, thanks @madsmh and @Sqhao-O)
+- **Calendar**: An event saved in a shared calendar keeps that calendar's colour, and saving an all-day event leaves the week view's hours where they were (#1970, thanks @chutescarabee7)
+- **Calendar**: An event's own colour shows in a shared calendar that has a local colour (#2072, thanks @chutescarabee7)
+- **Calendar**: An accepted invitation shows as answered when one of your group addresses is invited first (#1793, thanks @chutescarabee7)
+- **Calendar**: A weekly series that repeats every few weeks keeps its earlier weekdays in the right week (#2103, thanks @cleoanka)
+- **Calendar**: The saved event shows after the event editor closes (#2141, thanks @a-paul-paro)
+- **Calendar**: Exported events keep their attendees' roles and a valid link (#1986, thanks @chutescarabee7)
+- **Calendar**: Event ends and "1 day before" alerts stay right across clock changes, and every week of a series of multi-day timed events ends on time
+- **Calendar**: A webcal link offers your calendar accounts, a cancelled event no longer offers a reply, and the week starts on its first day again after the editor beside it closes
+- **Calendar**: With third-party traffic turned off by the admin, an address in the full event view no longer links to Google Maps
+- **Calendar**: The week view shows the whole week in a 1280 px window, and month view names the month next to its first day
+- **Tasks**: Timed tasks keep their time zone, so they no longer move by an hour on iPhones that sync over ActiveSync (#1974, thanks @piepmax)
+- **Tasks**: Timed tasks show and edit in their own time zone (#2120, thanks @piepmax)
+- **Tasks**: Date-only due dates show on their own day, and the task list opens and deletes the next open occurrence of a repeating task (#2138, #2135, thanks @sanitz)
+- **Tasks**: Setting a repeating task's due date from its menu asks which occurrences to change
+- **Contacts**: A contact group shows and mails members stored as addresses only, and lists every member when its cards carry an account or login prefix, as in the Pro interface and the desktop app (#1971, thanks @chutescarabee7; bulwarkmail/desktop#11, thanks @drpalmer68)
+- **Contacts**: Search finds contacts by department, job title and address (#2070, thanks @chutescarabee7 and @jmichelsen)
+- **Contacts**: Trusted Senders cards stay out of All, Uncategorized and the duplicates (#2108, thanks @HIY-BLN and @ktwu1997)
+- **Contacts**: Renaming a category changes it on every card the signed-in accounts reach and says which ones kept the old name
+- **Files**: Files changed elsewhere show as soon as the server reports them (#2087, thanks @DanArmendariz-CLOCworks)
+- **Files**: A renamed file shows under its new name in Recent
+- **Tags**: The tag picker offers no New tag while own tags are turned off (#2140, thanks @a-paul-paro)
+- **Settings**: With Calendar or Contacts turned off by the admin, Settings > Notifications no longer shows calendar notifications and the reader no longer offers the contact card (#1984, thanks @Kubilzade)
+- **Settings**: Settings > Notifications explains what to do when the browser can't reach its push service (#2082, thanks @jr551)
+- **Settings**: With "No third-party traffic" on, a cold start waits for the full policy before turning Web Push on or off (#2128, thanks @mapski and @pingshengyanyuren-a11y)
+- **Themes**: The theme you pick stays with your account, so the next person to sign in on the browser gets their own, and a theme's dark-mode rules apply from the first paint after a reload
+- **Settings sync**: The reading width syncs with the mobile app
+- **Accounts**: Switching accounts while the sender addresses reload in the background no longer gives the new account the old one's addresses
+- **Lite**: Message links in Lite for Stalwart open the message instead of the inbox (#2111, thanks @tionis)
+- **Admin**: The admin stays on the page they were on after changing the admin password
+- **Plugins**: Plugins hear that a message opened when the next one opens after a move, archive or delete (#1975, thanks @marcfischer)
+- **Plugins**: Plugins start after the app is reopened, also when the first request answers 401 (#2113, thanks @one57)
+- **Plugins**: WKD key lookups go through the server, so key servers without CORS headers work (#2110, thanks @paulhenry46)
+- **Plugins**: A plugin's dialog takes typing right after it opens (#2105, thanks @musu)
+- **Plugins**: Plugin pages show in the rail from the first paint, the phone tab bar scrolls to the current one, and a message opens from a plugin page with several logins signed in (#2053, #2057, #2054, thanks @cameronchittick)
+- **Accessibility**: Contacts and Calendar sidebar sections and row menus say whether they are open (#2049, thanks @cameronchittick)
+- **Translations**: The Simplified Chinese strings still in English are translated (#2088, thanks @awe0io)
+- **Addresses**: A domain with an `xn--` label that isn't valid Punycode is refused on every Node version (#2085, thanks @a-paul-paro)
+- **German**: The web app sign-in and the folder name prompts use the formal address
+
+## 1.22.2 (2026-12-02)
+
+1.22.2 lets you pin folders as favourites, save searches from advanced search and save a message as a template. SSO now works from a web app on the iPhone Home Screen, and a tab left open after a password change no longer gets its address banned by the mail server. Accounts get colours that don't clash, the bell's entries open what they are about, and sidebar apps show when they are signed out. Lite shows the operator's sidebar apps and syncs settings with the mobile app.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@svenblum](https://github.com/svenblum)
+- Anonymous
+
+**Monthly**
+
+- [@hvdhelm](https://github.com/hvdhelm)
+- [@ehcoolguy](https://github.com/ehcoolguy)
+- [@jnk0](https://github.com/jnk0)
+- [@Balestrino](https://github.com/Balestrino)
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@spss20](https://github.com/spss20)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Features
+
+- **Mail**: "Add to Favourites" in a folder's menu pins the folder under Favourites at the top of the folder list, without moving it (#1965, thanks @chutescarabee7)
+- **Mail**: "Save search" in advanced search keeps a search under Saved searches, where it can be renamed, updated and deleted. Saved searches sync per account (#1827, thanks @StefanSa)
+- **Mail**: "Save as template…" in a message's menus saves the message as a template (#1908, thanks @motofix)
+- **Mail**: A closed folder opens when dragged mail rests on it, so a subfolder can take the drop (#1952, thanks @fpauser)
+- **Mail**: "Centered" is a new reading width, and "About 80 characters" now holds about 80 characters a line (#1879, thanks @l4kr)
+- **Mail**: Each account gets a colour no other account has, and none gets red. With colour-blind-safe colours on, the account dots use that palette (#1968, thanks @crowbait)
+- **Compose**: The header of a forwarded message is marked in the sent mail, so a signature added by the mail server or another client can tell where the forwarded part starts (#1921, thanks @jd82k)
+- **Notifications**: Entries in the bell open what they are about and can be dismissed (#1929, thanks @alxdevv)
+- **Calendar**: The +N button in the event popover shows every participant (#1940, thanks @chutescarabee7)
+- **Calendar**: A calendar someone shared with you can be shared on when you hold the share right (#1939, thanks @chutescarabee7)
+- **Sidebar apps**: A link in a mail to an inline app the admin set opens in the app's pane (#1923, thanks @HOLOEYE-JZ)
+- **Sidebar apps**: An app's icon shows "!" when the app is signed out and "?" when its count can't be trusted (#1924, thanks @HOLOEYE-JZ)
+- **Lite**: Lite shows the sidebar apps the operator set (#1947, thanks @yannickgranger)
+- **Lite**: On Stalwart, the settings the mobile app shares sync through the account's metadata (#1967, thanks @AlphaJack)
+- **Plugins**: Plugins can add buttons to the composer's formatting toolbar (#1936, thanks @chodid)
+- **Plugins**: A plugin page's navigation entry can carry a count, and a plugin's dialog can open beside the calling frame or below a spot in it (#1931, #1922, thanks @HOLOEYE-JZ)
+
+### Fixes
+
+- **Sign-in**: SSO works from a web app on the iPhone or iPad Home Screen. The browser shows a six-digit code to enter in the app (#1267, thanks @Berndinox and @l4kr)
+- **Sign-in**: "Sign in again" on the login page starts SSO when only SSO is allowed (#1934, thanks @devantler)
+- **Sign-in**: After the mail server refuses the password, for example after a password change, an open tab stops sending requests for a minute, so the server doesn't ban the browser's address (#1966, thanks @ghozty)
+- **Mail**: The address picked in the From list is used from the first click (#1942, thanks @soringabrielalbu)
+- **Mail**: The Unified Inbox no longer shows another login's mail after a quick account switch (#1964, thanks @HIY-BLN)
+- **Mail**: Delete works on the open message after the Unread filter dropped it from the list (#1958, thanks @druhdorfer)
+- **Mail**: A conversation whose draft is in Trash loses its draft marker, and the draft is no longer offered on its message (#1950, thanks @GoeppertVB)
+- **Mail**: Text copied from a message in dark mode is pasted in the message's own colours (#1948, thanks @ne0YT)
+- **Mail**: A mail with its own dark background keeps one colour across the page with a narrow reading width
+- **Mail**: The Play button on animated images works in Safari, and a paused animated image shows its still frame (#1926, #1927, thanks @RobinSchuerer)
+- **Mail**: A folder list with hundreds of folders renders in batches (#1941, thanks @pirate)
+- **Mountain View**: A reply draft shows on its message, and Reply opens it (#1937, thanks @jowitte)
+- **Pro**: With several logins, opening a folder from the sidebar leaves the Scheduled view (#1944, thanks @fpauser and @yannickgranger)
+- **Notifications**: A notification closes when its message is read in the app (#1930, thanks @maxwowpow)
+- **Calendar**: The calendar view syncs to your other devices with the settings (#1953, thanks @piepmax)
+- **Calendar**: Saving or deleting an event reloads only the changed account's events (#1857, thanks @jothoma1)
+- **Tasks**: Ticking off a repeating task completes the right occurrence when the series changed on another device (#1949, thanks @sanitz)
+- **Admin**: The admin password form opens from the sidebar (#1963, thanks @Havouza15)
+- **Admin**: "No install prompt" also holds back the install prompt on the login page (#1959, thanks @HenockMkb)
+- **Plugins**: Plugin actions in the menu of a message inside a conversation run (#1954, thanks @michaldobrajc)
+- **Desktop**: Plugin pages and a plugin's top banner leave room for the window controls (#1938, bulwarkmail/plugins#55, thanks @HOLOEYE-JZ and @kdanielm)
+- **German**: The web app sign-in and the folder name prompts use the formal address
+
+## 1.22.1 (2026-11-29)
+
+1.22.1 closes a sign-in gap with OAUTH_ONLY and checks links in mail the same way in Safari as in other browsers. Messages can be copied to another folder or a shared mailbox, a whole conversation can be deleted from the reader, and events get a confirmed, tentative or cancelled status. Shared calendars can stay hidden until you subscribe to them, contacts show their groups, and the composer pastes as plain text with Mod+Shift+V. Admins can set button colours per domain, turn off the notification prompt, and load privileged plugins from a host name of their own.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@svenblum](https://github.com/svenblum)
+- [@systemflair](https://github.com/systemflair)
+- Anonymous
+
+**Monthly**
+
+- [@jnk0](https://github.com/jnk0)
+- [@Balestrino](https://github.com/Balestrino)
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@spss20](https://github.com/spss20)
+- [@elgringoYan](https://github.com/elgringoYan)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Security
+
+- **Sign-in**: With `OAUTH_ONLY` on (and no password link kept on the login page), the server refuses every sign-in with a password, not just the form: the password and TOTP login and an app password sent for the session context are refused too, so the identity provider is the only way in (GHSA-pgpj-r2xr-985r, thanks @dewet22)
+- **Settings sync**: A stored password or app password counts for settings sync only while the mail server still accepts it. Revoking an app password at the mail server ends the settings access it signed in to within 15 minutes, without rotating `SESSION_SECRET` (GHSA-pgpj-r2xr-985r, thanks @dewet22)
+- **Mail**: Links in mail go through the same checks in Safari as in other browsers: the link warning, the check of links to attached parts and plugins that check links. A link that was stopped opens a tab that says so (GHSA-6rf3-m93r-mrwg, thanks @RobinSchuerer)
+- **Plugins**: With `PLUGIN_FRAME_SUBDOMAIN` set to one DNS label, privileged plugins load from `<label>.<webmail host>` instead of the webmail's own origin. That host serves only the privileged plugin frame, which runs only bundles the server signed for it. Point the name at the webmail and add it to its certificate before turning it on. Nothing changes while it is unset (GHSA-cfcp-6c77-mh65, thanks @iarsslen)
+- **Calendar**: With `ICAL_ALLOWED_LOCAL_ORIGINS`, iCal subscriptions can fetch from the listed local addresses, such as a calendar server on the home network, and from no other local address (#1912, thanks @Nobody1902)
+
+### Features
+
+- **Mail**: "Copy to" in the message menu copies a message to another folder or a shared mailbox (#1888, thanks @bultester)
+- **Mail**: "Delete conversation" in the reader's More menu deletes every message of the conversation (#1885, thanks @jothoma1)
+- **Mail**: When you send from a shared mailbox's address, "Suggest recipients from shared mailboxes" also suggests people that mailbox has written to (#1887)
+- **Compose**: "Request delivery notifications by default" turns on delivery notifications for every message you write, where the mail server offers them (#1883, thanks @000xxx)
+- **Compose**: Mod+Shift+V pastes as plain text (#1890, thanks @jessekhach)
+- **Calendar**: An event's status can be set to confirmed, tentative or cancelled in the event editor (#1909, thanks @madsmh)
+- **Calendar**: "Hide shared calendars you haven't subscribed to" keeps calendars others share with you out of Calendar until you subscribe to them in the settings (#1731, thanks @chutescarabee7)
+- **Contacts**: A contact's page lists its groups, and a group opens from there (#1881, thanks @andifromtheblock)
+- **Admin**: "Button colours" on the Branding page set the button and highlight colours per domain, for light and dark mode (#1901, thanks @HenockMkb)
+- **Admin**: "No notification prompt" under Organisation > Devices stops Bulwark from offering to turn on browser notifications. Users can still turn them on in Settings > Notifications (#1902, thanks @HenockMkb)
+- **Lite**: On Stalwart, a `login_hint` link keeps its address on the way to the login page and starts the provider sign-in for it (#1860, thanks @jzck)
+- **Lite**: On Stalwart, Lite starts inside another site's frame when the server sends a `frame-ancestors` policy that allows it (#1861, thanks @jzck)
+- **Plugins**: The plugin side panel in Mail can be dragged wider or narrower (#1911, thanks @jowitte)
+
+### Fixes
+
+- **Mail**: With "Remote pictures through this server" on, pictures in quoted text, in the composer and in order cards load through the server too (#1872, thanks @loxK)
+- **Mail**: The quoted text toggle works in Safari (#1892, thanks @RobinSchuerer)
+- **Mail**: A held send on a server that files sent mail only once it goes out, such as the Gmail backend of legacy-proxy, no longer warns about a leftover draft (#1906, thanks @jowitte)
+- **Mail**: Rescheduling a scheduled send keeps the day you picked, and a server that allows a shorter delay than it advertises gets its limit offered for the rest of the session (#1897, thanks @GoeppertVB)
+- **Mail**: Sends are no longer held until reload after the plugin list failed to load once (#1895, thanks @pagatino-afk)
+- **Mail**: Category tab unread counts update after deleting, archiving, marking read and Undo (#1891, thanks @Alien10140)
+- **Mail**: Mail a rule moves out of Spam when it runs on existing messages is counted (#1900, thanks @l4kr)
+- **Mail**: The tab title follows Gmail's format, and Rambox and Ferdium show the unread count (#1864, thanks @l4kr)
+- **Search on top**: j and k step by conversation (#1904, thanks @mmomjian), and Edit and Send now in Drafts are readable (#1903, thanks @HenockMkb)
+- **Pro**: A personal message opens in the tab it already has, and messages dragged onto Pro tabs keep their account (#1876, #1877, thanks @VasilisNtovolos)
+- **Calendar**: Creating or deleting an event reloads only that account's events (#1857, thanks @jothoma1)
+- **Calendar**: Accepting an invitation takes one click when the calendar hasn't loaded its dates yet (#1893, thanks @jothoma1), and an invitation that writes your address as MAILTO: shows as accepted (#1907, thanks @jothoma1)
+- **Calendar**: Clicking the lower half of an hour starts the new event at half past (#1874, thanks @kdanielm)
+- **Tasks**: Ticking off a repeating task completes one occurrence and keeps the series' dates, and the task list stays fast with long-running repeating tasks (#1889, thanks @sanitz)
+- **Filters**: Stalwart's own rules run for every sender while an auto-reply for some senders doesn't answer (#1862, thanks @dealerweb)
+- **Home screen**: iPhones show the branded icon on the home screen (#1914, thanks @jd82k)
+- **Lite**: A view named without a locale opens on Stalwart (#1859, thanks @jzck)
+- **Plugins**: A file a plugin opens shows over the plugin's own dialog (#1886)
+
+## 1.22.0 (2026-11-25)
+
+1.22.0 has team mailboxes: members of a group mailbox write notes beside a message, mention each other and assign mail. The composer gets a format painter, calendar events can carry files and be created from a message, and invitations can be forwarded. Admins can load remote pictures through the server, give Bulwark's server an internal URL to the mail server, and keep a server for extra accounts only. Bulwark is now available in Swedish.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@svenblum](https://github.com/svenblum)
+- [@systemflair](https://github.com/systemflair)
+- Anonymous
+
+**Monthly**
+
+- [@jnk0](https://github.com/jnk0)
+- [@Balestrino](https://github.com/Balestrino)
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@spss20](https://github.com/spss20)
+- [@elgringoYan](https://github.com/elgringoYan)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Security
+
+- **Server**: Next.js is updated to 16.4.6, which fixes seven moderate advisories, among them GHSA-pc58-hwjq-p385 (#1835, thanks @dealerweb)
+
+### Features
+
+- **Team mailboxes**: Members of a shared group mailbox can write notes for the team beside a message, mention each other with @, assign messages and mark them done, with Open, Assigned to me, Mentions me and With notes filters. A message can be assigned to several people; who has it shows under the subject with Assign and Done, a note line sits above the reply box, and mentioning someone in a note assigns the message to them. A mention reaches the member as a notification, also as a push. Admins turn it on under Admin > Team mailboxes, for everyone or per domain or group. Notes are kept in a "Team notes" folder of the group mailbox that Bulwark doesn't list. The Team inbox plugin steps back once it is on
+- **Mail**: "Archive after replying" in Settings > Composing archives a message in the Inbox once your reply or forward is sent. It is off by default (#1514, thanks @robertdoneill)
+- **Mail**: "Create event…" in the message menu opens a new calendar event with the message's subject and a link back to the mail (#1579, thanks @sandrobraendli)
+- **Mail**: With "Remote pictures through this server" in Admin > Features and settings, the server fetches the remote pictures of a mail and passes them on, so senders see the server instead of the reader's IP address (#1021, thanks @loxK)
+- **Mail**: The composer shows the account a message is sent from, and asks before a reply goes out from another account than the one the message came to (#1666, thanks @chodid)
+- **Mail**: "Regular without avatars" is a new list density in Settings > Appearance (#1840)
+- **Mail**: Message rows can be swiped on a touch screen at any width, such as a tablet in landscape (#1831, thanks @skug67)
+- **Mail**: An attachment can be saved to Files from the conversation view too (#1852, thanks @amas01)
+- **Mail**: Under "Include group inboxes" in the unified mailbox settings, single shared mailboxes can be left out of the unified mailbox. They stay in the sidebar (#962, thanks @compuvidy)
+- **Folders**: "Hide unsubscribed folders" in Settings > Folders & tags takes folders you unsubscribed from, here or in another app such as Thunderbird, out of the sidebar. Each folder can be shown or hidden there, and "Hide from sidebar" is in the folder menu (#1398, thanks @schickel007)
+- **Compose**: The format painter in the toolbar copies the formatting at the selection (bold, italic, underline, strikethrough, colour, background colour and font size) and applies it to the next selection. A double click keeps it on for every selection after that, until Escape (#1592, thanks @ibayue)
+- **Compose**: With "Always show emails in light mode" on, the composer is a light page in dark mode too (#1521, thanks @TheBigS1981)
+- **Compose**: The link dialog accepts addresses with spaces and sends them as %20 (#1856, thanks @chlw)
+- **Identities**: An address with "Offer for new mail" off is used only to reply to mail sent to it and stays out of From for new messages (#1673, thanks @chodid)
+- **Identities**: An address can use the signature of another address instead of its own (#1190, thanks @mmomjian)
+- **Identities**: A new masked address can be created on a domain you choose (#1703, thanks @passibe15)
+- **Filters**: Rules a mail host manages outside Bulwark keep running next to your filters, and the filters page lists them read-only as "Server rules" (#1276, thanks @shukiv)
+- **Calendar**: Events show their attached files, and files can be added and removed in the event editor (#1597, thanks @phaudenschild-sketch)
+- **Calendar**: "Forward…" sends a meeting invitation on to someone else. The organizer sees that the reply comes from someone who wasn't invited and can add them to the meeting (#1797, thanks @chutescarabee7)
+- **Calendar**: The sidebar lists the invitations you haven't answered yet (#1669, thanks @bentuna)
+- **Calendar**: "Default event length" in Settings > Calendar sets how long a new event is (#1318, thanks @kdanielm)
+- **Tasks**: Subtasks show under their parent task, and "Add subtask…" adds a new one (#1048, thanks @Noneangel)
+- **Files**: "Download to a folder…" saves a folder from Files into a folder on your computer, without a zip. Zipping a folder is faster, as photos, videos and archives are stored as they are (#1810, thanks @madsmh)
+- **Sharing**: "What you share" lists every folder, calendar and file you share with who has it, and you can stop sharing one from there (#1171, thanks @PoltoS)
+- **Directory**: The directory can show only people or only groups (#1600, thanks @diegonix)
+- **Notifications**: Push notifications show a cut-out mark in the Android status bar instead of a solid blob. Admins can set their own with "Notification badge" in Admin > Branding, or `NOTIFICATION_BADGE_URL` (#915, thanks @bitfactory-dk)
+- **Admin**: A JMAP server can have an "Internal URL" in Admin > Server > JMAP servers. Bulwark's server uses it for its own requests to the mail server, while browsers keep the public one (#1294, thanks @camerony)
+- **Admin**: A JMAP server marked "Only as an extra account" isn't offered on the sign-in page. Users add it next to their main account, for example a legacy-proxy for their external mailboxes. With `LOGIN_GRANT_SECRET` set in Bulwark and in the legacy-proxy, the proxy takes new addresses only from signed-in Bulwark users (#1687, thanks @chodid)
+- **Admin**: The proofreading notice can be worded per language in Admin > Proofreading (#1836, thanks @TheKusja1)
+- **Admin**: Addresses and networks in `LOGIN_RATE_LIMIT_ALLOWLIST` skip the cap on failed sign-ins, for offices and proxies where many users share one address (#1295, thanks @dealerweb)
+- **Lite**: A Lite deployment can add its own themes as files: `themes.json` next to `policy.json`, and `themes/<id>/theme.css` for each theme (#1582, thanks @beja19)
+- **Translations**: Swedish (#1875, thanks @niklasohrmer)
+- **Plugins**: A credential with `appPassword` lets the server make an app password on the mail server when the user connects the plugin. It is limited to the permissions the manifest lists, the connect dialog shows what it can do, and the plugin never sees it (#1525, thanks @HOLOEYE-JZ)
+- **Plugins**: `api.http.eventSource` subscribes to Server-Sent Events from one of the plugin's allowed origins and reconnects by itself. It needs `http:fetch` (#1825, thanks @HOLOEYE-JZ)
+- **Plugins**: `api.search.showMessages` shows up to 200 messages the plugin found as the mail list, under a chip with the plugin's label (#954, thanks @aspuru)
+- **Plugins**: The `onSenderResolve` hook shows another sender than From in the list and the reader (#633, thanks @tstreule)
+- **Plugins**: Inline sidebar apps stay loaded when you move between pages, and the unread count an app reports with a `bulwark:app-badge` message shows on its rail icon (#1546, thanks @HOLOEYE-JZ)
+- **Plugins**: With settings sync on, whether a plugin is on, its settings and what it stores with `{ sync: true }` are the same in every browser of the account (#1327, thanks @ovizii)
+- **Plugins**: Plugins can archive and move mail of shared and team accounts (bulwarkmail/plugins#39)
+
+### Fixes
+
+- **Accounts**: An extra account whose session can't be restored stays in the account list with "Sign in again" and keeps its offline mail. A mail server outage no longer signs it out (#1444, thanks @yontani)
+- **Sign-in**: Automatic SSO keeps working in a tab that signed in or out before (#1819, thanks @musu)
+- **Security settings**: App passwords can be created on Stalwart 1.2 when the sign-in token holds less than the account (#1853, thanks @tvaril)
+- **Filters**: On Stalwart 1.2, which keeps the auto-reply in a script named "managed", filters and the auto-reply work together. A reply set before the update moves over with the next save (#1849, thanks @dealerweb)
+- **Sender check**: The result of a trusted server that writes it above its own Received line, such as GMX, is shown (#1841, thanks @chodid)
+- **Mail**: Mail text stays light in dark mode with Reduce motion on (#1832, thanks @mmomjian)
+- **Mail**: Each message of a conversation has View source in its menu (#1842, thanks @VasilisNtovolos)
+- **Mail**: Long attachment names keep their end visible in the reader and use the whole tile until it is hovered
+- **Mail**: A message's style block no longer shows as text when its remote pictures are blocked
+- **Pro**: `in:trash` and `in:junk` in global search show only mail from that folder, and skip accounts without one (#1855, thanks @VasilisNtovolos)
+- **Mountain View**: The cursor moves to a ticked row at once instead of after the message loads (#1847, thanks @mmomjian)
+- **Themes**: A selected unread row keeps its colour under Aurora Glass, and read and unread rows are easier to tell apart there (#1574, thanks @JGJ52)
+- **Themes**: The admin's default or forced theme shows on the sign-in page of a new browser (#1846, thanks @kloud-ai)
+- **Calendar**: Hidden calendars stay hidden after signing out and in other browsers (#1845, thanks @jothoma1)
+- **Calendar**: Calendar subscriptions refresh on schedule on every page, not only while the calendar is open (#716, thanks @madsmh)
+- **Calendar**: Answering an invitation that names one of your own addresses as organizer no longer sends it on to its guests (#1797, thanks @chutescarabee7)
+- **Calendar**: Saving a series from one occurrence no longer says it is no longer available, and dragging an occurrence with "This and all following" starts the rest of the series at the new time
+- **Calendar**: Event colours that other calendar apps write as colour names show, calendar notices show their whole text in the bell list and toasts (#1834, thanks @madsmh), "Tomorrow" follows the display time zone (#1851, thanks @VasilisNtovolos), and a week that fits the pane has no empty scrollbar under it
+- **Tasks**: A task reminder counts from the due date, so it fires on phones and moves with the task (#1828, thanks @sanitz). A repeating task with a start date repeats from its start, as on phones and in CalDAV clients, and ticking it off moves it to its next start (#1850, thanks @sanitz)
+- **Contacts**: Blank categories written by iOS are hidden (#1826, thanks @njayasathya)
+- **Admin**: List settings in the policy defaults, such as the attachment reminder's keywords, apply to users who never changed them (#1672, thanks @chodid)
+- **Settings sync**: The mail list keeps working when synced settings carry a list density this version doesn't know
+- **Offline**: The browser starts offline without a visit to the start page first (#1626, thanks @chodid)
+- **Plugins**: Row badges stay with their own message when messages of different accounts share an id (#1838, thanks @alyyousuf7)
+
+## 1.21.3 (2026-11-20)
+
+1.21.3 has a new rule dialog that shows what a rule catches and can apply it to existing mail, dark mode for HTML mail that follows the theme, and an availability grid for meetings. Compose floats over the message list, replying marks a message as read, and settings sync with the mobile app. The sender check now trusts only the receiving Stalwart; admins with a filtering gateway can list it under Admin > Server > Sender check.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@svenblum](https://github.com/svenblum)
+- [@systemflair](https://github.com/systemflair)
+- Anonymous
+
+**Monthly**
+
+- [@Balestrino](https://github.com/Balestrino)
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@spss20](https://github.com/spss20)
+- [@elgringoYan](https://github.com/elgringoYan)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Security
+
+- **Sender check**: The sender check, sender logos, invitation trust and booking cards use the Authentication-Results header only when the receiving Stalwart wrote it. Headers other servers wrote, often the sender's own, give no verdict: no warning and no pass. To use the results of another server, such as a filtering gateway in front of Stalwart, Gmail or an IMAP server behind legacy-proxy, list it under "Trusted mail servers" in Admin > Server > Sender check, or in `TRUSTED_AUTHSERV_IDS`. Its results count only when they are the newest in the message (#1740, thanks @honzup; #1590, thanks @guisea)
+- **Server**: The request bodies the server holds in memory at once are capped by `REQUEST_BODY_BUDGET_MB` (128 by default, 0 for no cap). Past the cap a request is answered 503 before its body is read, so connections that start a large upload and never finish it can no longer use up the server's memory. Bodies up to 64 KB don't count (#1717, thanks @kah-ja)
+- **Admin**: Signing out of the webmail ends the admin session that was opened through it (#1718, thanks @snvakula)
+
+### Changes
+
+- **Compose**: On a computer, Compose floats over the bottom corner of the message list and folds to a round button while the list scrolls. Settings > Appearance > Compose button puts it back at the top of the folder sidebar, or at the top of the navigation rail, where it opens the composer from the other apps too. Phones, Pro and Mountain View keep their own buttons
+- **Mail**: A message you reply to or forward is marked as read, also when messages are never marked as read on opening. Turn this off with "Mark as read after replying or forwarding" in Settings > Reading (#1756, thanks @chutescarabee7)
+- **Calendar**: New all-day events start as free and timed ones as busy, also from the quick editor (#1684, thanks @chutescarabee7)
+- **Docker**: The image runs on Node 26, and the Lite image on nginx 1.31
+
+### Features
+
+- **Filters**: The rule dialog reads as one sentence ("If all of these conditions apply"), with numbered conditions and a checklist of actions that each carry their own folder, tags or address. While you type, it counts and lists the mail the rule already matches. On save, Apply to runs the rule on the Inbox or the message's folder, or on all received mail. It never forwards or rejects old mail, asks before a rule that discards moves mail to Trash, and leaves out Sent, Drafts, Trash and Spam. Run rules in the folder menu works the same way (#1737, thanks @l4kr)
+- **Filters**: Rules can check Delivered to, the address the mail server delivered the message to. Such rules work on new mail only (#726, thanks @Laurendus)
+- **Filters**: "Add <sender> to a rule" in the message menu adds the sender to a rule that lists senders or matches any of its conditions (#1713, thanks @maicardi)
+- **Mail**: Dark mode puts HTML mail on the theme's own colours instead of a fixed near-black. Bright brand colours are dimmed in their hue, text is adjusted until it is readable, and dark logos are turned light where possible. A sender's dark card or table-built signature keeps its look (#1725, thanks @l4kr; #1722, thanks @kiskaserver)
+- **Mail**: With Reading width set to about 80 characters, the open message sits in a centred card as wide as the text, also in Mountain View conversations (#1690, thanks @l4kr)
+- **Mail**: Mail and files that you delete, archive, move or restore fade out where they were while the rows below close up, and come back on Undo. Reduce motion turns this off (#1734, thanks @l4kr)
+- **Mail**: Received mail marked as important shows "High importance" in the list and the reader, and mail marked as unimportant shows "Low importance" (#1809, thanks @chutescarabee7)
+- **Mail**: A conversation where you started a reply shows Draft in the list (#1798, thanks @chutescarabee7)
+- **Mail**: Edit as new opens a sent message in the composer as a new message, with its sender, recipients, subject, text and attachments (#1781, thanks @muelli)
+- **Mail**: Tagging a conversation from its row tags every message in it (#460, thanks @amas01)
+- **Mail**: "No tags" in the search filters, or `is:untagged` in global search, finds mail without tags
+- **Mail**: "Show tags in the list" in Settings > Message list hides the tag badges in the list (#1657, thanks @tobiasge)
+- **Mail**: Compact and extra compact rows show only the paperclip for attachments, so they stay on one line (#1706, thanks @mmomjian)
+- **Mail**: "Unread messages shown" in Settings > Message list sets how many messages, from 5 to 50, the Unread first inbox shows above the rest, and Newer unread and Older unread page through them (#1705, thanks @mmomjian; #1791, thanks @chutescarabee7)
+- **Mail**: "Double-click a message" in Settings > Reading can open a message in a new window (#1814, thanks @chutescarabee7)
+- **Mail**: "Find emails from" is in the message list menu in every layout (#1645, thanks @vasilueff)
+- **Mail**: A quote followed by more reply text or a signature can be folded with ••• too (#1765, thanks @pcatapan)
+- **Folders**: A folder you created has "Empty folder…" in its menu. It moves every message in it to the Trash, or deletes them for good if you chose permanent deletion (#1785, thanks @IntExCZ)
+- **Folders**: "Empty trash (all accounts)" also empties the Trash of shared accounts you may delete from, and names the shared accounts it empties and the ones it keeps (#1738, thanks @skug67)
+- **Folders**: All Trash and All Junk show no count when no account's Trash or Junk shows one (#1691, thanks @mmomjian)
+- **Tags**: "Sort A–Z" in Settings > Tags puts the tags in alphabetical order once (#1075, thanks @BlackAlpha700)
+- **Compose**: File in folder in the composer of a reply or forward moves the reply and the message it answers to the folder you pick once it is sent
+- **Compose**: "Quoted text in replies" in Settings > Composing opens replies with the quoted text expanded (#1800, thanks @chutescarabee7)
+- **Compose**: Tab goes from the recipient fields straight to the text when the subject is already filled (#1801, thanks @chutescarabee7)
+- **Compose**: On wide screens, Contacts, Cc and Bcc sit next to the To field (#1758, thanks @soringabrielalbu)
+- **Compose**: Tables pasted from Excel and WPS keep their cell colours, fonts and column widths, also in the sent mail, and stay readable in the dark composer. The table menu has a Cell background colour, and Toggle header row works on pasted tables (#1580, thanks @ibayue)
+- **Compose**: A mailto: link with In-Reply-To and References keeps the reply in its thread (#1732, thanks @fred-bloggs)
+- **Compose**: The attachment reminder knows more German phrasings (#1672, thanks @chodid)
+- **Uploads**: An upload the server refused because of too many uploads says so and when to try again (#1782, thanks @mirlos-ab)
+- **Files**: The file and attachment preview prints images, text, Markdown, HTML attachments and attached messages, not only PDFs
+- **Calendar**: The event editor sets Show as (Busy or Free) and Visibility (Public, Private or Hidden), which decides what people you share the calendar with see (#1712, thanks @mmomjian)
+- **Calendar**: Availability… in the event editor shows the attendees' busy times side by side, and the event can be dragged and resized on that grid. Attendees can be marked required or optional, and optional attendees' busy times don't count (#1751, #1753, thanks @chutescarabee7)
+- **Calendar**: An event in someone else's calendar can be organised on behalf of its owner (#1761, thanks @chutescarabee7)
+- **Calendar**: Dragging or resizing an event with attendees asks first. The organizer moves it and notifies the attendees; an attendee moves only their own copy (#1752, thanks @chutescarabee7)
+- **Calendar**: The event editor can be expanded into a large dialog (#1757, thanks @soringabrielalbu), warns when the event overlaps another one (#1685, thanks @chutescarabee7) and can give a single event its own colour (#1668, thanks @jothoma1)
+- **Calendar**: Month, week and day tiles show the event's location (#1686, thanks @chutescarabee7). The event popover shows the whole description, and the description field in the editor is taller (#1777, thanks @chutescarabee7)
+- **Calendar**: "Copy to calendar…" copies an event from a subscribed or read-only calendar into one of your own (#1513, thanks @sandrobraendli)
+- **Tasks**: "Tasks as their own app" in Settings > Calendar gives tasks an icon in the app bar, with All, Pending, Overdue, Completed and the task lists in its sidebar. It is off by default (#1698, thanks @madsmh)
+- **Tasks**: A task with a due date can repeat daily, weekly, monthly, yearly or by a custom rule (#1647, thanks @sanitz)
+- **Contacts**: The contact form suggests organisation names you already use (#1697, thanks @spysz), and a phone number can have a custom type (#1807, thanks @rajil)
+- **Settings sync**: With settings sync on, settings sync with the Bulwark mobile app through the account's private Inbox metadata, on servers that offer it. A setting changed in the app shows up in the webmail and the other way round. Admin defaults and locked settings still apply, and when the account replaces settings you picked in this browser, a toast offers to keep this browser's
+- **Notifications**: The installed app's badge updates on a push while the app is closed (#1516, thanks @palodno-arch)
+- **Admin**: Default sidebar apps can be set per domain or group in Admin > Features and settings. A scope's list replaces Everyone's (#1806, thanks @cameronchittick)
+- **Login**: With "Forgot password URL" in Admin > Branding, or `LOGIN_FORGOT_PASSWORD_URL`, the login page shows a "Forgot your password?" link under the password field (#1763, thanks @christopherq)
+- **Plugins**: `ui.showNotice` shows one of the plugin's frames as a notice in the toasts' stack, with the plugin's name and a close button. It needs the new `ui:notices` permission (#1815, thanks @HOLOEYE-JZ)
+- **Plugins**: A search with plugin results reads as two sections with their own headings. A click on a heading gives that section the whole height, and the edge between them drags both ways (#1775, #1776, thanks @HOLOEYE-JZ)
+- **Plugins**: The plugins' side panel opens beside a plugin page too (#1648, thanks @HOLOEYE-JZ)
+- **Plugins**: Plugins can pick the From identity of replies and quick replies (#1694, thanks @Kaan88), read the size of the Unread section, and use the archive-restore icon (#1741, thanks @mmomjian)
+
+### Fixes
+
+- **Notifications**: Saving a draft no longer sends a "New mail" push notification on Stalwart 1.0.3 and later, and a push that names no new mail stays silent when its preview fails (#1650, thanks @arnauda-gh)
+- **Sign-in**: An access token that ran out, for example while the app was in the background, is renewed before the next request or upload goes out. A burst of refused requests could get the address banned at the mail server (#1720, thanks @mmomjian; #1723, thanks @wmcparla)
+- **Sign-in**: When the mail server refuses a sign-in before checking the two-step code, the login page says so instead of calling the code wrong (#1750, thanks @yusren)
+- **Settings sync**: Settings sync works for users who sign in with an alias (#1643, thanks @zachary-sunforge)
+- **Identities**: A newly added account no longer takes another account's default sender (#1644, thanks @soringabrielalbu), and a new message starts from the primary identity when "Reply from the address it was sent to" is on (#1711, thanks @svenblum)
+- **Settings**: Adding a public key and turning on encryption at rest work on Stalwart 1.0.2 and later, and the key in use is named in your language (#1708, thanks @iarsslen)
+- **Compose**: "Search the server" in recipient suggestions searches the Sent folder of the account you write from (#1728, thanks @lucamzanon)
+- **Compose**: + Variable in the template dialog shows its list (#1642, thanks @mmomjian), and the attachment reminder ignores the signature (#1812, thanks @VasilisNtovolos)
+- **Compose**: Forwarding from a shared mailbox keeps the attachments and inline images (#1794, thanks @VasilisNtovolos)
+- **S/MIME and PGP**: Signed and encrypted mail keeps Reply-To, the read receipt request, priority, delivery notifications and required TLS (#1805, thanks @kah-ja). A scheduled message with a certificate or signature file attached is no longer taken for S/MIME, so Cancel and edit brings it back as a draft (#1804, thanks @kah-ja)
+- **PGP**: Keys published through WKD are looked up at the address the standard gives, so keys from providers such as proton.me are found (#1774, thanks @rafiwicht)
+- **Mail**: Marking a conversation read or unread from its row marks every message in it (#1683, thanks @chutescarabee7)
+- **Mail**: Refresh updates the list in place instead of blanking it (#1716, thanks @mmomjian), and switching folders shows placeholder rows instead of a spinner
+- **Mail**: The reader and the conversation show when a message arrived, as the list does (#1699, thanks @Area128)
+- **Mail**: The address menu closes on a click outside it or when another message opens (#1646, thanks @vasilueff)
+- **Mail**: A meeting reply shows as a reply, without the sender warning, the answer buttons or the update number (#1688, thanks @fridahjelm; #1755, #1816, thanks @chutescarabee7), and the invitation banner is reset when you open another message (#1811, thanks @VasilisNtovolos)
+- **Mail**: Marking many messages as read updates the open message, keeps its error message after you move on, and stays with the account it started in (#1656, #1689, thanks @VasilisNtovolos). Undoing a tag change brings the folders' unread counts back (#1700, thanks @VasilisNtovolos)
+- **Mail**: The conversation view no longer pads every table cell, so table-built signatures and newsletters keep their spacing (#1722, thanks @kiskaserver)
+- **Mail**: Swiping a mail row holds the list still on touch screens (#1747, thanks @l4kr)
+- **Trash**: Mail selected in the unified Trash is deleted for good instead of moved to the Trash again (#1738, thanks @skug67). Empty Trash keeps going past a message the server refuses, keeps the messages it didn't delete, and updates the counts (#1773, thanks @VasilisNtovolos)
+- **Shared mailboxes**: Scheduled is listed once (#495, thanks @vancanhuit)
+- **Mountain View**: The cursor moves to the row ticked last and stands out from ticked rows in the light theme, an open message's subject has no scroll bar, an agenda event's card opens where it was clicked, an unfolded conversation message shows the same recipients line and details as the open one, and the total message count setting is hidden, as it did nothing there (#1701, #1702, #1704, #1715, #1744, #1692, thanks @mmomjian)
+- **Keyboard**: Shortcuts follow the letter a key types on Colemak, Dvorak and AZERTY, also Option+Shift shortcuts on a Mac (#1714, #1719, thanks @zaakiy)
+- **Filters**: Body conditions do what they say: "does not contain" no longer acts on mail that contains the text, and "starts with", "ends with" and "matches" no longer act as "contains". Rules saved before are written correctly the next time any rule is saved (#1735, thanks @l4kr)
+- **Filters**: Rules on List-Unsubscribe and other headers that aren't text can be applied to existing messages (#1710, thanks @svenblum)
+- **Calendar**: An event's location reaches the guests' calendars (#1674, thanks @KishenG)
+- **Calendar**: A group's calendar is listed once when two signed-in logins are members of the group (#1676, thanks @alyyousuf7)
+- **Calendar**: Invitations in a shared calendar show and are answered as its owner (#1760, thanks @chutescarabee7)
+- **Calendar**: An occurrence moved to another day shows at its new time (#1746, thanks @andrzejwp)
+- **Calendar**: Events on earlier days stay in the top row of the month view next to a new event (#1759, thanks @Aclz). The calendar stays on the same days when you go back to its Pro tab (#1762, thanks @chutescarabee7), the view picked in one tab stays with other tabs open (#1727, thanks @jothoma1), and hidden calendars and the view are kept when an expired session signs back in (#1790, thanks @chutescarabee7)
+- **Contacts**: Deleting a contact removes it from other cards' related contacts, and a related contact that no longer exists can be removed (#1707, thanks @spysz). A birthday stored as a timestamp shows on its own day west of UTC (#1726, thanks @wmcparla)
+- **Themes**: The admin's default theme applies to new users also when it arrives after sign-in, and the login fields read left to right in right-to-left languages (#689, thanks @xhzeem)
+- **iPhone and iPad**: A file iOS can't preview, such as the ZIP from Download all, goes to the share sheet, where Save to Files works (#1742, thanks @shukiv)
+- **Plugins**: The Translate plugin reaches the translation service again (#1786, thanks @cameronchittick)
+- **Offline**: Offline start works from a page the server redirected to its language, and the release image tags without a language suffix no longer pick up the build that puts the language in URLs (#1626, thanks @chodid)
+- **Docker**: The image build gives Next a 4 GB heap, so it builds on machines with 8 GB of memory (#1510, thanks @alyyousuf7)
+- **Translations**: Portuguese is consistent Brazilian Portuguese (#1739, thanks @ArraisFilho)
+
+## 1.21.2 (2026-11-13)
+
+1.21.2 has the fixes from a security review of sign-in, multi-account actions, plugin installs, themes and the deploy files. Admins should read Breaking Changes before updating: a shared store needs a password, the repository's compose file publishes port 3000 on 127.0.0.1 only, and single sign-on with several sign-in servers checks each provider's issuer. The release can also group the message list under date headers such as Today, Yesterday and Last week, lets you rename an attachment before you send it or save it, and gives tags any colour. Shared accounts can be put in any order in the sidebar, the desktop app can keep more than 2 GB of attachments offline, and repeating tasks show on every day they are due in the calendar. Admins can pick the tags new users start with, name mail accounts that get into the admin dashboard like a Stalwart admin, and keep the account directory to the organisation's own domains.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@systemflair](https://github.com/systemflair)
+- Anonymous
+- [@bultester](https://github.com/bultester)
+
+**Monthly**
+
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@spss20](https://github.com/spss20)
+- [@elgringoYan](https://github.com/elgringoYan)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Breaking Changes
+
+- **Several instances**: Bulwark refuses a shared store address (`REDIS_URL` or `REDIS_URL_FILE`) without a password and doesn't start serving until it has one: every page answers 503 with the reason and the setting to change. Set a password on the store, or `SHARED_STORE_ALLOW_NO_PASSWORD=true` if only your replicas can reach it (GHSA-wv93-3w8m-44vc)
+- **Kubernetes**: The manifests stop the store without `VALKEY_PASSWORD` and the webmail without `SESSION_SECRET`, with a message in the pod log. Only the Bulwark pods may connect to the store (a NetworkPolicy), and no pod mounts a service account token (GHSA-wv93-3w8m-44vc)
+- **Docker**: The repository's `docker-compose.yml` publishes port 3000 on 127.0.0.1 only, for a reverse proxy on the same machine; point nginx at `proxy_pass http://127.0.0.1:3000`. Write `"3000:3000"` to reach it from other machines
+- **Single sign-on**: With more than one sign-in server (several providers in the server list, a list beside a configured server at another address, custom servers allowed, or the desktop app), each provider's metadata must name, as its issuer, exactly the address it was discovered at. When the provider isn't the mail server, or the webmail reaches the mail server by an internal address, set the issuer URL: `oauth.issuerUrl` on the server's `jmapServers` entry, or `OAUTH_ISSUER_URL` (admin setting `oauthIssuerUrl`) for the configured server. Until then SSO through that server stops and the login page says the provider isn't set up correctly. An install with one sign-in server keeps working and logs once which issuer it found
+- **Admin**: Only superusers of the main mail server (JMAP server URL) can open the admin dashboard as Stalwart admins. For another server on the sign-in list, turn on "This server's superusers may open the admin dashboard" in its entry, or set `"adminAccess": true` in `JMAP_SERVERS`. Until then, its admins sign in with the admin password (GHSA-w9cm-24r9-3mq6)
+
+### Security
+
+- **Sessions**: The maximum session length is enforced by the server too. Past it, every route that uses the stored sign-in refuses it (mail, files, push, settings sync, the account archive, plugin approval requests), renewing a provider token is refused, and office editors opened in that session stop working, also in a browser left open or closed without signing out. Sessions from before the update count from when the server first enforced the limits (GHSA-c4wh-3943-pqfr)
+- **Sign-in**: A refresh token is renewed and revoked only at the server that issued it, and a sign-in to a server the user typed is renewed there and nowhere else. Turning off custom servers (`allowCustomJmapEndpoint`), or removing a server from the server list, signs its users out at their next renewal (GHSA-xfhq-ghjr-5mvf)
+- **Sign-in**: Single sign-on completes only with the provider it was sent to: the issuer a provider names in its answer is checked against the issuer its metadata names, and a callback that repeats its code, state or issuer is refused. The desktop app shows the password page in the system browser for a typed server whose metadata names another issuer (GHSA-xfhq-ghjr-5mvf)
+- **Sign-in**: Token answers, request bodies and stored sign-in records no longer reach the server log
+- **Settings sync**: Synced settings of users who sign in with an access token and a user name without a domain are kept under their full address, so two such users with the same name on one server no longer share them. An older copy kept under the short name is no longer read; an admin can delete it from the settings directory (`SETTINGS_DATA_DIR`, by default `data/settings`), where it is the file `<sha256 of "name:server URL">.enc` (GHSA-4w85-7mp8-f37h)
+- **Multi-account**: Every action on a message, contact, event or task goes to the login and account it was read from, or doesn't happen: Pro tabs, message windows, search preview, read receipts and unsubscribe mails, invitations, Archive, tags, drag and drop, dropped message files, contact groups and repeating events. An action on an account that isn't connected says "This account isn't connected" instead of going to another account, and a message whose From account is signed out stays in the composer (GHSA-4cgp-4pcq-4m7f)
+- **Multi-account**: With several accounts signed in, a link or bookmark to a message has to name its account (links copied from Bulwark do); an older link opens nothing and says so. With one account signed in, old links open as before, also in the Pro interface
+- **Offline**: A second mail server on the same host is a new owner on this device: what the device kept for the first one (offline mail, outbox, local drafts) is removed at the first sign-in to the second. The same happens when a server moves from http to https, to another port or to another path
+- **Mail**: The sender logo and a trusted invitation show only for messages whose authentication results were written when they arrived. The message list shows an outside sender's logo once you have opened one of the sender's messages in the same account and it passed the sender check. Mail imported from a file is marked `$imported` and never shows a brand logo, a booking card or a verified invitation (GHSA-prh8-7whf-3x6r)
+- **Booking cards**: A card names the domain that passed the mail server's sender check ("from shop.example") and marks buttons that lead to another site "Other site". It leaves out text that names another site or holds characters a card doesn't use, and shows only in the opened message and the conversation view. Checking a large mail for a forwarded booking no longer freezes the tab (GHSA-2c3h-qq57-gjfh)
+- **Calendar**: The offer to remove a cancelled meeting appears only when the organizer sent the cancellation
+- **Sender logos**: Sender logos and icons are served only to users signed in to this webmail, from its own pages; the mobile app gets brand logos through a small shared allowance. Logos are checked and drawn in a separate process with a deadline, and a logo whose styling holds anything but plain colours, strokes, fonts and transforms shows the site icon or initials instead. A crafted logo or mark certificate no longer stalls the server (GHSA-4p5p-7m2r-9jf2)
+- **Attachments**: Preview, "Open in new tab" and WebDAV image thumbnails work only for types on a fixed list of images, audio, video, PDF and plain text; other files download. Every download is saved as a plain file and keeps its extension or gets the one of its type, and text attachments open with the right characters (GHSA-gv97-42f5-436q)
+- **Plugins**: A marketplace install asks before it grants anything the listing didn't show: optional permissions, the hosts a plugin may contact, the app's routes it may post to, sites it may embed, servers its credentials go to, the privileged tier and a theme's skin. An update asks about what it adds, a rollback about what it brings back (and says when the directory had withdrawn that version), and both ask before they change which stored secret a plugin sends where. Uploading a ZIP asks nothing (GHSA-hj38-fjgj-f7hm)
+- **Plugins**: A plugin that checks the links you open needs the new `links:check` permission, shown to the user and marked as needing care. `onToastShow` and `onToastDismiss` need `ui:notifications`. External Link Warning 2.0.0 keeps working when an admin installed it; installed by a user, it stops checking links until a release that declares `links:check`. A plugin's remote avatars load only from hosts it declared, and only when it may reach the network (GHSA-8w24-2h45-hr5f)
+- **Plugins**: Stored plugin settings that aren't known to be plain stay sealed, a credential can use only a header from the list of credential headers, and a plugin installed under an id that held another plugin's settings starts without them. Settings kept from a removal before 1.15.0 no longer come back, and a setting of a kind other than text, secret, yes/no, number or choice reads as empty (GHSA-hj38-fjgj-f7hm, GHSA-8w24-2h45-hr5f)
+- **Themes**: Theme, skin and print styles are checked as the browser reads them. `image()` and `src()` are removed, an unquoted address is taken out, and a sheet with an unterminated string, comment or block, or a print style with an escaped `<`, is refused whole. Installing a skin says what it does first (GHSA-8w24-2h45-hr5f)
+- **App lock**: While the app lock is on, a push notification says only "New mail (account)", with no sender, subject or buttons, unless an unlocked Bulwark tab is open in this browser; where the service worker has no Web Locks it always does. Mail notifications and calendar reminders already on screen close when the app locks and when everyone signs out (GHSA-77fg-h3vg-rfr8)
+- **Accounts**: Wiping one login from the device takes all of its notification state and keeps the app lock and do not disturb of the logins that stay. When everyone signs out, rescued drafts, the notification list and old file lists go too, and a calendar reminder's notification opens only a page of this site (GHSA-77fg-h3vg-rfr8)
+- **Lite**: Lite served by Stalwart runs only the bundle's own scripts, and the static pages refuse to run inside another site's frame. Sign-in tokens are kept sealed in browser storage; where the key database is blocked or doesn't answer, a sign-in lasts as long as the page. A sign-in whose session lacks accounts or its API and download URLs is refused, the SSO return page leaves the history, a password sign-in is named as such in the account settings, and an export lists only the connector targets it can open (GHSA-94gv-pmv6-3wxm)
+- **Admin**: The admin status check (the shield in the app) no longer sends a sign-in the mail server already refused, and counts its refusals with every other request. When several requests carry a sign-in the mail server no longer accepts, the webmail sends it once instead of once per request, so a page full of requests with a stale session can't get the webmail's address banned at the mail server (GHSA-gccm-j6rm-xjmf)
+- **Organisation policy**: The policy stops checking app tokens after 20 refused ones per 15 minutes across all clients, and never checks a value that can't be a token. Past the limit, a token the webmail has seen work in the last hour still gets the full policy; any other token gets "try again later" (503), so the app keeps the policy it has instead of falling back to the public one (GHSA-gccm-j6rm-xjmf)
+- **Admin**: Refused admin sign-ins no longer fill the audit log: an anonymous "Sign in as Stalwart admin" writes nothing, "too many attempts" is logged once per client, and signing out of the dashboard is logged only when a session was signed out. The Audit page also shows entries from the rotated log files
+- **Server**: Without a shared store, rate limits are no longer forgotten when many new clients show up at once, and new devices are counted per account for the hourly limit on device registrations
+- **Admin**: The dashboard can no longer remove the session secret the setup wizard stored
+- **Impersonation**: "Return to my account" keeps a sign-in without "Remember me" a sign-in that ends with the browser, and a failed hand-off deletes the app password it may have created and no longer logs text from the mail server's answer
+- **Plugins**: Plugin approval requests from users who sign in with an access token and a user name without a domain are filed under their full address
+- **Plugins**: A plugin's dropdown list shows only while you are in its frame and the page was touched lately, starts with a row naming the plugin, and never covers the app's dialogs and menus, the rows that name a plugin, the subject, sender line, message details, warnings, notices and cards, the reader toolbar, other plugins' banners in the reader, or the top bars (GHSA-qg6w-wcr7-wf79)
+- **Plugins**: A plugin's top banner stops at 120 px and its banners in the reader and above the message list at 400 px; taller content scrolls inside its frame. All top banners together take at most 30 % of the window; the first always shows, and the rest wait behind "More banners". Beside every top banner the app shows the plugin's name with a menu to turn it off (the name only for a plugin the admin turned on for everyone) (GHSA-qg6w-wcr7-wf79)
+- **Plugins**: Every toast a plugin shows says "From the plugin <name>", its errors and warnings stay in the bell under that name, and a file a plugin opens in the preview says "Opened by the plugin <name>"
+- **Plugins**: Plugin dialogs cut long titles, messages and fields to a size they can draw, the plugin sign-in return page shows only a known error code, a calendar plugin can set the meeting link only to an http or https link, and the remove dialog says that the plugin's settings and stored keys are deleted
+- **Builds**: Image and release builds take `@sentry/cli` from the lockfile and run its step in a build stage of its own, and use base images pinned by digest. Every workflow action is pinned to a commit, release jobs start from a read-only token and build without a restored cache, Lite source maps upload from a job pull requests never start, and CI checks the `kind` download against its published checksum
+
+### Changes
+
+- **Sign-in**: The sign-in and session routes take only JSON bodies (`Content-Type: application/json`) and answer 415 otherwise. The app's own pages already send JSON; a script of your own that posts to these routes needs the header
+- **Sign-in**: On instances with several sign-in servers or typed servers, a user whose sign-in stamp can't be read (a sign-in from before 1.19.0 not renewed since, or one sealed with an earlier session secret) and who signed in to a listed or typed server is signed out once at the next renewal. Users of the configured server keep renewing there. Without `SESSION_SECRET`, a sign-in to a typed server keeps no refresh token and lasts until its access token expires
+- **Office**: Office editors that were open during the update keep saving until their access expires, six hours at most
+- **Lite**: A tab still open from the previous version signs that account out once, at its next token renewal after the update, and the account's other tabs then ask for a sign-in at their next reload. Sign in again once
+- **Move to**: In the unified inbox, Move to moves another account's message within that account and lists that account's folders under its address. Messages of several accounts can't be moved together with Move to; to move a message into another account, drag it onto that account's folder in the sidebar
+- **Multi-account**: Switching accounts closes an open event or task editor and drops what was typed in it. Invitations and bookings in another account's mail are answered after switching to that account, and read receipts set to "Always send" go out automatically for the active account only
+- **Impersonation**: Support staff who signed in with "Remember me" before this release come back from their next impersonation with a sign-in that ends with the browser, once
+- **Install from source**: On Linux s390x, ppc64le or riscv64, run `npm ci` as `SENTRYCLI_SKIP_DOWNLOAD=1 npm ci`: the source map tool has no binary there. The Dockerfiles and setup.sh set it already
+
+### Features
+
+- **Mail**: "Group by date" in Settings > Message list, or in the ⋮ menu above the list, splits the list into Today, Yesterday, a weekday for the rest of the week, Last week, Last month and Older. Clicking a header folds its group, and j and k skip a folded group. Pinned threads sit under their own header above the dates. It is off by default and applies while the list is sorted by date
+- **Attachments**: An attachment can be renamed in the composer before it is sent, and in the reader before you download it or save it to Files. The extension stays as it is
+- **Tags**: Settings > Tags has a Custom color row under the swatches, so your own tags and a group account's shared tags can take any colour, from a colour code such as #1a73e8 or from the colour dialog
+- **Sidebar**: Shared accounts can be put in any order by dragging them in the Shared section, or with Move up and Move down in an account's menu. The order is saved per login and syncs with your other settings. Until you change it, they stay alphabetical
+- **Offline**: Settings > Offline has "Total size of kept attachments" for each account. The browser offers 1 GB and 2 GB, the desktop app also 5, 10 and 25 GB and No limit. The default stays 2 GB, and an admin's cap still applies (#1629, thanks @chodid)
+- **Calendar**: Repeating tasks, such as ones made in CalDAV apps or on Stalwart, show and print on every day they are due in the month, week and day views. Checking one off completes only that occurrence, and opening one edits the series (#1621, thanks @sanitz)
+- **Desktop**: "Always write messages in a new window" under Settings > App windows opens new messages, replies, forwards and drafts in a window of their own. Admins can preset or force it with the ComposeInNewWindow policy
+- **Desktop**: "Open again after a restart" under Settings > Desktop app opens Bulwark again when you sign back in after a restart or sign-out, on the same folder, message or page
+- **Admin**: Admins can pick the tags new users start with in the Defaults section of Admin > User policy, for everyone or per scope, or with `defaults.emailKeywords` in policy.json. An empty list gives new users no tags. Without a default, new users still get the seven colour tags, and accounts that already have tags keep them (#1612, thanks @DerFolder)
+- **Admin**: "Additional admin accounts" under Admin > Authentication > Admin access names mail accounts, each on one of the configured mail servers, that get into the admin dashboard like a Stalwart superuser. They get the admin shield and, with Stalwart admin accounts set to Automatic, sign in without the admin password. They need no admin role in Stalwart
+- **Admin**: The Recipient directory section in Admin > User policy can keep the accounts people see to the domains of their own addresses (Own domains only) and hide account names such as noreply (Hidden accounts). It covers the contacts directory, recipient suggestions, sharing, delegation, free/busy and plugin lookups. Stalwart itself still lists every account to a client that asks (#1635, thanks @dealerweb)
+- **Plugins**: `search.clear()` ends a search the plugin started, and top-bar actions can show as pressed toggles (#1619, thanks @HOLOEYE-JZ)
+- **Plugins**: `tasks.list` takes `calendarIds` to read only the calendars a plugin names instead of every calendar of every account (#1625, thanks @HOLOEYE-JZ)
+
+### Fixes
+
+- **Admin**: Auto-configure OAuth pre-fills the issuer URL from the Stalwart server's discovery document, registers Bulwark's login page as where SSO sign-out returns to, and says afterwards that everyone has to sign in again. When the admin sign-in needs an app password, it says to create one in Stalwart under /account > Credentials (#1611, thanks @tvaril)
+- **Offline**: The Docker image leaves the language out of URLs, as documented, and the app's pages are kept for an offline start also when the server adds the language to the URL. Offline start works again in the browser and in the desktop app's Instance mode (#1626, thanks @chodid)
+- **Desktop**: "Use my organisation's Bulwark instead" restarts the app on the step for the organisation's web address instead of the email address form (bulwarkmail/desktop#5, thanks @chodid)
+- **Desktop**: On macOS, the folder sidebar's top row starts right after the traffic lights instead of leaving a wide gap and cutting the account name short
+- **Desktop**: PDFs print from the file preview
+- **Mail**: The blocked-content banner shows on messages whose body was already loaded, not only after opening them in a new window (#1639, thanks @SystemFuchs)
+- **Mail**: With Reading width set to about 80 characters, the message sits in the middle of the reading pane instead of at its start edge (#1640, thanks @l4kr)
+- **Security**: Masked addresses are hidden on Stalwart Community instead of saying "not allowed" (#1624, thanks @DerFolder), and a masked address can be created without a description (#1641, thanks @fred-bloggs)
+- **Security**: The username for setting up mail apps shows the account address instead of %EMAILADDRESS% (#1633, thanks @caseyandgina)
+- **Contacts**: The contact editor is locked while a save is pending, so changes made in the meantime are no longer lost when it closes (#1636, thanks @VasilisNtovolos)
+- **Folders**: A folder the server refuses to delete stays in place and the failure is shown, instead of the folder disappearing with "Folder deleted" (#1634, thanks @VasilisNtovolos)
+- **Setup**: `setup.sh` writes `.env.local` so the app reads every value as typed: a client secret with `$` or `#`, a company name with `#` and a theme colour no longer come out cut or changed. A second run reads the file it wrote instead of stopping right after the start, keeps the branding values, and leaves no `docker-compose.yml.bak` behind. A value with a single quote, a line break or a trailing backslash is refused with a message
+- **Kubernetes**: The example generates the store password as hex, so it always fits in `REDIS_URL`; the store gets its password from a file instead of its command line
+- **Admin**: The server log warns once a minute when no sender logo can be drawn because the drawing process doesn't start, and the admin shield shows at once after an admin signs in again, even if the mail server refused that sign-in shortly before
+- **Compose**: A reply leaves out message ids with control characters or spaces when it threads to the original
+
+## 1.21.1 (2026-11-11)
+
+1.21.1 lists your masked addresses under Settings > Security on servers that offer them, adds a Tags menu to the composer and default values for template placeholders, and has a setting to open replies in the whole reading pane again. The focus outline is off by default now. Admins can return to their own account after impersonating a user, let an unticked sign-in last until the browser closes, and run Auto-configure OAuth on Stalwart 1.0.3 and later before any client exists. Times follow the 12- or 24-hour setting everywhere, tags with Cyrillic and other non-Latin names can be saved, and a calendar made for a shared account lands in that account.
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@systemflair](https://github.com/systemflair)
+- Anonymous
+- [@bultester](https://github.com/bultester)
+
+**Monthly**
+
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@spss20](https://github.com/spss20)
+- [@elgringoYan](https://github.com/elgringoYan)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Changes
+
+- **Accessibility**: The focus outline is off by default, since most people click into fields with the mouse and find a box round each one distracting. An outline you picked yourself stays, and so does the outline of anyone who turned on Always show focus. Windows contrast themes keep the outline unless you chose Off. To turn it on, pick a Focus outline under Settings > Accessibility or in the accessibility panel (Alt+Shift+A)
+
+### Features
+
+- **Security**: Settings > Security lists your masked addresses on servers that offer them, such as Stalwart Enterprise and Inbuxa. You can create one, copy it, give it a description, turn it off so new mail to it is rejected, or delete it for good (#1534, thanks @StefanSa)
+- **Security**: The account security settings also work on Inbuxa servers (#1522, thanks @StefanSa)
+- **Compose**: A Tags menu next to Options tags the message you write. Replies and forwards start with the original's tags, a group account offers the group's shared tags, drafts keep them and the sent copy carries them (#1610, thanks @tobiasge)
+- **Compose**: "Replies under the message" in Settings > Composing > Replying is on by default. Turned off, a reply or forward takes the whole reading pane like a new message, as it did before 1.21. Admins can preset or lock it (#1606, thanks @dealerweb)
+- **Templates**: A placeholder can carry a default, such as `{{checkin_time:15:00}}`. The fill dialog starts the field with it, selected, so typing replaces it and Tab keeps it (#1609, thanks @shadow1runner)
+- **Mail**: "Show attachments in the list" under Settings > Message list turns off the attachment chips under each row. The paperclip and the verification code chip stay (#1604, thanks @tobiasge)
+- **Accessibility**: Focus outline has an Off choice, in the settings, the accessibility panel and the admin defaults (#1603, thanks @dealerweb)
+- **Calendar**: Task-only lists show below the calendars in the month, week and day views, with the same tick as in Tasks, and their tasks show on the grid (#1589, thanks @sanitz)
+- **Calendar**: Task lists made in other CalDAV apps such as iOS, Thunderbird or DAVx5, and empty ones, are recognised as task lists (#1605, thanks @sanitz)
+- **Sign-in**: With the Remember me box shown, admins can let a sign-in made with it unticked last until the browser closes instead of ending at the next reload, with "Keep unticked sign-ins until the browser closes" or `BROWSER_SESSION_SIGN_IN`. It needs `SESSION_SECRET` (#1559, thanks @ghozty)
+- **Admin**: After impersonating a user, "Return to my account" in the notice at the top ends that session and signs you back in to your own account. Plugins with the `auth:impersonation-return` permission can draw that notice themselves and call `api.user.returnToOwnAccount` (#1538, thanks @fdisamuel)
+- **Plugins**: `tasks.create` and `tasks.update` write a task's keywords, so a plugin can mark the tasks it makes (#1585, thanks @HOLOEYE-JZ)
+- **Plugins**: In the desktop app, a plugin's own sign-in opens in an app window instead of the system browser, so it finishes inside the app, also under a base path (#1587, thanks @HOLOEYE-JZ)
+
+### Fixes
+
+- **Admin**: Auto-configure OAuth works on Stalwart 1.0.3 and later before any OAuth client exists. When the webmail session can't manage clients, it asks once for a Stalwart admin sign-in with a password, app password or API key, which goes only to the configured Stalwart server and isn't stored (#1611, thanks @tvaril)
+- **Sign-in**: Stalwart scopes listed under Extra scopes reach providers such as Pocket ID that grant them per resource, so Account security shows app passwords and API keys again after a single sign-on (#1583, thanks @kavdau)
+- **Pro**: Move, Delete, delete with mark as read, Undo and the archive key work on a message opened from a folder tab (#1575, #1584, thanks @VasilisNtovolos)
+- **Folders**: A rename the server refuses keeps the old name and shows the server's reason instead of reporting success, a failed role change shows the server's folders again, and a refused new folder shows the server's own words (#1601, #1615, thanks @VasilisNtovolos)
+- **Compose**: Recipient suggestions from an older lookup no longer replace newer ones or reopen the list after you picked an address (#1596, thanks @VasilisNtovolos)
+- **Compose**: The Undo send toast stays readable when its button labels are long, as in Russian (#1599, thanks @Aclz), and the focus outline goes round the whole To field instead of over the address being typed
+- **Times**: The 12- or 24-hour setting applies to the event and task editors, contact events, missed reminders, search previews, the outbox, mail transfers and settings lists, and contact birthdays and anniversaries follow the date order setting. Time fields read times typed as 1430 or 2:30 pm, also in full-width or Arabic-Indic digits (#1616, thanks @madsmh)
+- **Tags**: Tags named in Cyrillic or other non-Latin letters can be saved, changing only a tag's colour or the case of its name keeps the tag on its mail, and a tag made in a group account's tag picker joins the group's shared tags (#1613, thanks @DerFolder)
+- **Calendar**: A calendar made while managing a shared or group account in the settings is created in that account and listed under it, the settings group shared calendars by account, and a new calendar is offered only where the account allows one (#1617, thanks @chris-russell773)
+- **Calendar**: A new calendar made for tasks is offered as a task list while it is still empty (#1595, thanks @madsmh), and the calendar of an account added second shows without a reload (#1618, thanks @SystemFuchs)
+- **Calendar**: The event popup stays open while its More menu is open (#1598, thanks @tobiasge)
+- **Calendar**: Invitations between two of the organisation's own domains on the same server no longer warn about missing authentication. The domains are the ones the External sender chip counts as internal (#1593, thanks @beja19)
+- **Contacts**: Related contacts show by name instead of an id and open from the contact (#1578, thanks @spysz)
+- **Mail**: Images a sender attaches a second time, as Exchange Online does, no longer show as attachments next to the picture they repeat, and the plain-text view lists the inline images it leaves out (#1614, thanks @dealerweb)
+- **Mail**: The BIMI logo shows on mail between the organisation's own domains on the same server, and the verified check mark sits right after the sender's name
+- **Mail**: Rows in the message list keep their measured height, so the row below no longer covers their chips
+- **Avatars**: A person gets the same initials and colour in every avatar, and Han-character names show the given name, so 王阳明 shows 阳明 (#1581, thanks @ibayue)
+- **Notifications**: The push notification prompts name the app in their title (#1577, thanks @alyyousuf7)
+- **Settings**: The unified view settings show for a single account when the admin allows one of the views (#1594, thanks @StefanSa). The settings page no longer scrolls the window past the app, and Mountain View's settings search leaves out rows that layout doesn't show
+- **Admin**: Admin pages keep their scroll position after saving or uploading
+- **Desktop**: Questions in the Windows app's windows are no longer blank white cards (#1588, thanks @HOLOEYE-JZ), and the logo in the rail stays clear of the macOS window buttons
+- **Plugins**: An inline slot's frame no longer shows scrollbars at fractional display scaling such as 125 % (#1602, thanks @HOLOEYE-JZ)
+
+## 1.21.0 (2026-11-07)
+
+1.21.0 can keep mail, calendars, contacts and files in an encrypted database on the device, so Bulwark opens at once and you can read, search, write and file mail with no connection. The new Bulwark desktop app for Windows, macOS and Linux is built on this release and is out as a [public beta](https://github.com/bulwarkmail/desktop/releases). The reading pane shows whole conversations, menus are the same everywhere, and files can be dropped onto any screen. Undo send is on by default, and an app lock with a PIN, a passkey or Windows Hello locks the app and the mail kept on the device. Admins can set the login page's background and layout, cap what devices keep offline and wipe a lost device. Push notifications open the right message and show sender and subject after the browser was closed. A first visit opens the sign-in page about 0.45 s sooner, and Greek and Norwegian Nynorsk are new languages.
+
+### Desktop app beta
+
+Download the beta from [github.com/bulwarkmail/desktop/releases](https://github.com/bulwarkmail/desktop/releases): an installer or MSI for Windows, a DMG for macOS, and an AppImage, deb or rpm for Linux, each for x64 and arm64. Windows builds are signed by Rath & Blume GbR, and macOS builds are signed and notarized.
+
+- **Two ways to connect**: Straight to your own JMAP server, such as Stalwart, without running a Bulwark server, or to your organisation's Bulwark, which needs 1.21.0 or later for the desktop features
+- **Sign-in**: You sign in through your browser, so your password manager, passkeys and your organisation's single sign-on work
+- **Offline**: Mail is kept on the computer by default, so the app opens at once and works with no connection
+- **Windows**: A tray icon with unread mail and the next event, notifications with Reply, Archive, Mark as read and Delete, plus Copy code on sign-in mail without opening the window, a taskbar badge and a jump list. Bulwark can be the default mail app for mail links and .eml, .ics and .vcf files, and adds "Send to > Bulwark". Files shows in File Explorer as "Bulwark Files" and downloads a file when you open it
+- **Windows security**: Unlock with Windows Hello, sign in with Kerberos or NTLM to servers your organisation lists, and sign or decrypt S/MIME mail with certificates from the system store and smart cards
+- **Windows and menus**: Messages and composers open in their own windows and come back after a restart. Quick compose opens from any app with Ctrl+Alt+Enter (Cmd+Opt+N on a Mac, Ctrl+Alt+N on Linux). Alt shows a menu bar, the keyboard shortcuts follow Outlook's, and the app has its own print preview and save dialog
+- **Files and attachments**: Open an attachment in its usual program, edit it and put the saved version back on the draft, a reply or in Files. Sync any folder on the computer with a Files folder, and attach recently used files from the Attach menu
+- **Import**: Bulwark finds Thunderbird profiles and Outlook PST files on the computer and imports the mail and address books you pick
+- **Organisation**: Group Policy (ADMX), Intune, MSI switches, a macOS profile or `/etc/bulwark/policies.json` can set or force the server, plugins, offline mail, updates, the app lock and the Files options
+- **Updates**: Installed with the Windows installer, on macOS or as an AppImage, the app updates itself and saves your drafts first. MSI, deb and rpm installs show when an update is out
+
+This is a beta: new betas come out often, and some parts will change before 1.0. Please report what breaks at [github.com/bulwarkmail/desktop/issues](https://github.com/bulwarkmail/desktop/issues).
+
+Thank you for your donations:
+
+- _You? [Become a sponsor!](https://github.com/sponsors/bulwarkmail)_
+
+**One-time**
+
+- [@systemflair](https://github.com/systemflair)
+- Anonymous
+- [@bultester](https://github.com/bultester)
+
+**Monthly**
+
+- [@comexos](https://github.com/comexos)
+- [@Monarobase](https://github.com/Monarobase)
+- [@Focus-On-Agency](https://github.com/Focus-On-Agency)
+- Anonymous
+- [@superspacehosting](https://github.com/superspacehosting)
+- [@naokton](https://github.com/naokton)
+- [@yerTools](https://github.com/yerTools)
+- [@jsaathof](https://github.com/jsaathof)
+- [@berkersal](https://github.com/berkersal)
+- [@NABarnes](https://github.com/NABarnes)
+- [@felixzieger](https://github.com/felixzieger)
+- [@pr0ton11](https://github.com/pr0ton11)
+- [@fpauser](https://github.com/fpauser)
+- [@proxforge](https://github.com/proxforge)
+- [@spss20](https://github.com/spss20)
+- [@elgringoYan](https://github.com/elgringoYan)
+- [@pauladams8](https://github.com/pauladams8)
+- [@djpriest](https://github.com/djpriest)
+- [@umakers](https://github.com/umakers)
+- [@zplizzi](https://github.com/zplizzi)
+- [@jeremiah](https://github.com/jeremiah)
+- [@Theoretisch1337](https://github.com/Theoretisch1337)
+- [@svandive](https://github.com/svandive)
+- [@HiltMundell](https://github.com/HiltMundell)
+
+### Security
+
+- **Build**: Standalone builds and the Docker image no longer copy `.env` files or private folders from the build checkout, in any letter case and through links
+- **Lite**: Signing in again to an account that is already signed in revokes the refresh token it replaces, instead of leaving the old grant open on the server (#1571, thanks @radialmonster)
+- **Push**: A push preview renews only the login the push is for, refuses cross-site requests, and a sign-out can no longer be undone by a preview that was renewing its token (#1509, thanks @ASOwnerYT)
+
+### Changes
+
+- **Offline**: Offline mode moved to the new encrypted database. Your choice carries over and mail downloads again once
+- **Mail**: Attachments always show right under the message header, after any security warning and before the remote-content notice and the text, on one row with "Show N more". The tiles are slimmer with the type on the preview and one download button, Save to Files and the other file actions show on hover, and Download all and Save all to folder sit together at the end of the summary line. The Attachment position setting is gone
+- **Mail**: Compose sits at the top of the folder list on desktops, with one account switcher and one list menu. A half-screen window or 150 % zoom keeps the desktop layout; the phone layout starts below 600 px, and in a narrow window the sidebars open as drawers
+- **Compose**: Undo send is on by default, with 5 seconds
+- **Privacy**: Trusted senders are kept in their own address book by default, so the list is the same on every device. Senders saved on one device move into it once; servers without address books keep the list on the device
+- **Settings**: Every setting sits on the page people look for it first, and links to the old places open the new page. The plain wording is the only wording in English, German and Vietnamese
+- **Login page**: Without a background picture the sign-in page sits on the sidebar colour with a faint wash of the brand colour, the card looks like the app's dialogs, and fields and buttons have the app's usual sizes
+- **Admin**: Plugins the admin installs are on for everyone, and users can turn them off unless they are forced. An update that adds a permission asks first. User features and settings sit with the organisation pages under Users and can apply to one domain or group
+
+### Features
+
+- **Offline**: Mail, calendars, tasks, contacts and files are kept in an encrypted database on the device, in the browser, the installed app and the desktop app. Bulwark opens from the local copy at once, and you can read, search, write, file, delete and answer invitations with no connection. Changes go out when the server is back, a send that lost its connection goes out once, and changes that clash with another device are listed for review
+- **Offline**: Search kept mail with no connection, including word starts, exact phrases, words inside German compounds and both umlaut spellings. Online searches also show matches from kept mail, without duplicates
+- **Offline**: Drafts and their attachments save on the device while offline and reach the server once. Attachments and inline images of kept mail stay readable within the sizes you choose, and the composer says when it is offline and keeps the message if Send can't go out
+- **Offline**: Choose per account how far back mail is kept and how large attachments may be, see what it takes, clear an account, and follow the first sync with the time left. Bulwark says when the browser removed kept mail and downloads it again
+- **Offline**: Export the mail kept on this device to mbox or an EML zip, also with no connection
+- **App lock**: Lock the app and the mail on the device with a PIN, a passkey or Windows Hello after the time you choose, or in the desktop app only when the screen locks or at sign-out. PINs have at least 5 characters, and a policy can ask for longer ones or turn Windows Hello off (`AppLockHelloAllowed`)
+- **Calendar**: Reminders come from the local copy, once across tabs and restarts and also offline. Reminders missed while the computer slept come as one summary, and recurring events remind on every occurrence
+- **Notifications**: New mail notifications have Archive, Mark as read and Reply where the browser supports them, also with no tab open, and show sender and subject after the browser was closed when you signed in with "remember me"
+- **Installed app**: Open .eml, .ics and .vcf files, share files and links into a new draft, open messages and drafts in their own windows, start a new message, Calendar or Contacts from the app icon's menu, and save all attachments to a folder
+- **Organisation**: Admins can cap how many days, how large attachments and how much in total devices keep offline, forbid attachments, and wipe a lost device or all of a user's devices from the devices page
+- **Organisation**: A refused login or an idle sign-out hides the account's mail on the device until the user signs in again, for at most 30 days, and the sign-in page says how many unsent messages wait. Organisations can ask for deletion at once instead
+- **Mail**: The reading pane shows the whole conversation, older messages folded to a line and the newest open, with Reply, Reply all and Forward on each message. The list shows one row per conversation, and one message of a conversation prints from its own menu or with Ctrl+P
+- **Mail**: Right-click and ⋮ menus are the same short menu everywhere, with key hints in your language and the rest under More actions. Move to lists folders in mail-client order with recent folders and a filter, and other accounts in named submenus. Right-click an address in a message to copy it, write to it, add it to contacts or find its mail
+- **Mail**: Several selected messages can be starred, moved and marked at once, and one click selects every loaded conversation and offers the rest of the folder
+- **Mail**: Drag files onto any screen to attach them, put pictures into the text, upload them to Files, or add .ics, .vcf and .eml files to the calendar, contacts or a folder
+- **Mail**: The next message opens after Archive or Delete when the list is beside the reader, a click on a draft opens it in the composer, and Reply picks up a reply you already started
+- **Mail**: Folded folders show their unread mail and float out the whole tree on hover, the search box suggests senders of the mail on screen, out of office can be turned off from the banner in the sidebar, and a forwarded message's header lists To and Cc
+- **Mail**: The unified "All Trash" has a menu that empties the trash of every account (#1540, thanks @guisea)
+- **Compose**: Undo send counts down. One question before sending lists everything that's missing, and a message can go out without text. Closing keeps the draft with "Draft saved · Open · Discard", a reply you didn't touch leaves no draft, and replies open under their message
+- **Compose**: Full screen, Open in new window from a browser tab, Ctrl+K for a link, Ctrl+S to save and Ctrl+Shift+C or B for Cc and Bcc. The schedule dialog opens from Send's arrow, Insert link asks for the text and the address, and pictures dropped on the composer go into the text
+- **Compose**: The formatting toolbar stays on one row with the rest under More formatting, the recipient picker lists your contacts with the directory on its own tab, and a message saves as a template with just a name
+- **Calendar**: Tasks in task lists show and are on by default, and every signed-in account's calendars show together. Events keep their own time zone, picked by city. Drag across days in the month view to create an all-day event, and drag an event to move it by the distance dragged
+- **Calendar**: Unanswered invitations are marked in the grid and can be answered there. Calendars can be renamed from their menu, Week view shows three days in a narrow window, a quick event without a title saves as "(No title)", and tasks have a right-click menu and Del with Undo
+- **Contacts**: Import CSV from Outlook and Google with a column-matching step, merge duplicates with Undo, and act on all ticked contacts, Send email included. Saving no longer rewrites fields you didn't touch
+- **Files**: A double-click opens the preview, files dropped on the Files screen upload straight away, and uploading a name that exists asks Replace, Keep both or Skip. Saved messages open from Files
+- **Printing**: Printouts use the theme's print colours and the print styles add-ons offer
+- **Settings**: Offline, Privacy and About have their own pages, and search finds everyday words. Layouts show a preview, Out of office starts with real text and can't go out blank, signatures use the composer's editor and can be edited per address on the Composing page, a new rule can also run on the Inbox's existing mail, and the server settings for other mail apps are listed
+- **Settings**: An option keeps the account switcher at the top of the sidebar, on by default
+- **Sign-in**: Bulwark asks for your email address first and finds your mail server. Gmail, Outlook.com and iCloud addresses get a plain explanation
+- **Login page**: A language picker next to the theme button, and the Accessibility panel adds font, underline links, focus outline and large targets. The password field says when Caps Lock is on, and choices made here carry over after sign-in
+- **Login page**: Admins set a background picture for light and dark mode, its dim and blur, and whether the form sits in a card or a side panel, under Admin > Branding, also per domain, or with `LOGIN_LAYOUT`, `LOGIN_BACKGROUND_LIGHT_URL`, `LOGIN_BACKGROUND_DARK_URL`, `LOGIN_BACKGROUND_DIM` and `LOGIN_BACKGROUND_BLUR`
+- **Branding**: A `DOMAIN_BRANDING` entry can carry a colour palette for light and dark mode (#1549, thanks @ghozty)
+- **Sign-in**: With `OAUTH_ONLY`, `OAUTH_PASSWORD_FALLBACK_ENABLED=true` keeps a "Sign in with a password" link on the SSO card, so SSO and password accounts work side by side (#1520, thanks @ibayue)
+- **Settings**: `ACCOUNT_MANAGEMENT_URL` and `ACCOUNT_MANAGEMENT_LABEL` add a link to the mail server's account page under Settings > Account (#1570, thanks @radialmonster)
+- **Admin**: policy.json can preset list settings such as the hover actions, and the log names defaults it skips (#1564, thanks @radialmonster)
+- **Admin**: An admin's inline sidebar apps can download files, open dialogs and use the browser features listed for them, such as the clipboard, camera or microphone, and can have an image as their icon (#1544, #1545, thanks @HOLOEYE-JZ)
+- **Admin**: A quick install from the marketplace shows the plugin's publisher and permissions first
+- **Docker**: The image runs as any user id in group 0, for rootless and OpenShift-style deployments (#1569, thanks @mmomjian)
+- **Plugins**: Calendar hooks `onCreatingEvent`, `onUpdatingEvent`, `onBeforeFetchEvents` and `onFetchingEvents` (#1504, thanks @paulhenry46)
+- **Plugins**: Row badges can be icon-only and show row actions (#1512), and plugin search results take one line each with sender, date and score in a block whose height users can drag (#1565, #1566) (thanks @HOLOEYE-JZ)
+- **Plugins**: Plugins can put buttons in the composer's top bar, set the subject of an open draft, get their own parameters from mailto: and new-message links, learn which draft was sent and put keywords on its Sent copy, and show a PDF or image in the file preview and print a PDF they made
+- **Plugins**: In the desktop app, privileged plugins can sign and decrypt S/MIME with certificates from the system store (optional `keystore` permission)
+- **i18n**: Greek (#1554, thanks @spapas) and Norwegian Nynorsk (#1560, thanks @gaupe75)
+
+### Performance
+
+- **Sign-in**: A first visit opens the sign-in page straight away, about 0.45 s sooner, without starting the mail view first
+- **Startup**: The mail view's code loads while the sign-in form waits (not on Save-Data or 2G), the first mail requests go out sooner, the first list comes in one request, and the settings are asked for while the page starts. Chrome compiles the start-up scripts while they download, Bulwark Lite's included
+- **Mail list**: Switching folders, searching and scrolling large folders redraws less, so search answers about 10-20 ms sooner
+- **Reader**: Opening an HTML mail lays it out and sanitizes it once instead of twice
+- **Composer**: Replies to large HTML mails open faster; the quote is no longer turned into text on every keystroke
+- **Offline**: Searching kept mail answers about a third sooner and pages deep in a large folder open without slowing down, and opening the device's copy or checking for new mail no longer rewrites what didn't change
+
+### Fixes
+
+- **Push**: Tapping a notification opens the new message, however much older mail is unread; it opens the inbox only when the notification stands for several new messages
+- **Push**: Signing out, removing an account and wiping a device end push notifications for that account, and "Email notifications" off and do not disturb keep push notifications off the screen, per account
+- **Push**: Push comes back by itself when the browser replaces its subscription, with no tab open, and when the push service gave up on it. Turning push off and on again right away no longer ends in a time-out, and two tabs setting it up at once no longer get in each other's way
+- **Push**: When two signed-in accounts could both be the one a push is for, you get a plain "New mail" instead of a preview from the wrong account. Notifications open in the app window, errors say what went wrong in your language, and an expired token no longer brings an audible "New mail" with no new mail (#1509, thanks @ASOwnerYT)
+- **Push**: After the push connection comes back, changes missed in between are fetched (#1553, thanks @StefanSa), and a new push session no longer refetches everything
+- **Accounts**: Losing the connection to the token server no longer signs you out or deletes kept mail. Stalwart's IP block or a gateway's 403 no longer cuts off an account, and an account the server refuses stops sending requests (#1539, thanks @Lenart12)
+- **Sign-in**: On Stalwart 1.0.3, single sign-on and the password and TOTP sign-in ask for the scopes Settings > Security and the admin console need, and OAuth auto-setup gives the client full access (#1527, thanks @chodid; #1550, thanks @denclade). Auto-setup registers callbacks under the base path (#1551, thanks @VijayakumarRavi), and the RFC 8707 resource indicator goes on token and refresh requests too (#1524, thanks @Oktopus-IT-GmbH)
+- **Admin**: The admin console button shows when any signed-in account is a Stalwart admin, also in Pro after a browser restart, and goes away when that account signs out (#1532, thanks @crowbait)
+- **Admin**: The policy saves behind a proxy that changes the ETag when it compresses, such as Caddy's encode (#1557, thanks @Lenart12), and an admin theme keeps its skin after a reload (#1561, thanks @napolimaniax)
+- **Admin**: Admin pages say when they couldn't load instead of an endless skeleton, audit entries show what changed and filter by plugin and theme actions, and the overview no longer offers an older version as an update
+- **Admin**: The amd64 and arm64 images of one build carry the same build id, so mixed pods don't announce a new version (#1531, thanks @xnilsit), and the Docker build fits in Node's default heap (#1510, thanks @alyyousuf7)
+- **Lite**: Lite on Stalwart picks up an edited policy.json and config.json on the next load (#1563, thanks @radialmonster)
+- **Mail**: An .eml imported into Drafts is a draft you can edit and send (#1535, thanks @PoltoS), and the unverified sender notice names the original sender, not the SRS forwarder (#1542, thanks @guisea)
+- **Mail**: Ticked messages are dropped when the search, the folder, a category tab or a filter chip changes, so Delete can't act on mail that is no longer listed. A folder no longer says it is empty while a filter chip or category tab hides its mail
+- **Mail**: Security warnings show above the attachments, before any other notice, and settings changed just before a reload, a closed window or while offline are kept
+- **Pro**: Reply and forward from a tab of another account use that account (#1511, thanks @AaronKokal). Archive works from folder tabs (#1572), reads that wait survive a refresh (#1568), rows stay unread when an automatic read fails (#1555, #1556), late list answers no longer replace newer ones (#1547), and tags keep to the room the row has (#1500) (thanks @VasilisNtovolos)
+- **Pro**: Mail keys work in message and folder tabs and no longer act on the hidden mail tab, Calendar and Contacts tabs answer c, n and /, the list stays where it was when you come back, Ctrl+P prints only the tab in front, and tabs move or split wherever they are dropped, in right-to-left languages too
+- **Composer**: A draft opened while another composer was open no longer gets that composer's text after a layout change (#1529), and abandoned send waits are cancelled (#1528) (thanks @VasilisNtovolos). Text typed while the Mountain View composer moves between window, card and pane is kept, and a recipient's closing bracket survives Backspace
+- **Contacts**: A phone's custom type such as car shows in the editor and stays on save (#1515, thanks @rajil)
+- **Calendar**: Calendar notifications page through and many come as one toast, and share toasts name the shared collection (#1567, #1552, thanks @HOLOEYE-JZ)
+- **Files**: Office editing comes back after sign-in when the first status check was refused (#1518, thanks @MGTromp84)
+- **Plugins**: Plugins load when the webmail is framed by an allowed portal (#1533, thanks @DodoLeDev). Escape closes only the plugin dialog, Enter no longer confirms a destructive plugin question while the focus is on Cancel, a plugin turned off during its first start stays off, and Tab skips plugin frames that show nothing
+- **Welcome**: The welcome tips name only the apps that are turned on (#1562, thanks @rubypirate)
+- **Phone and narrow windows**: About 150 layout fixes from 320 px phones to wide screens, at large text sizes and in right-to-left languages: the tab bar, drawers, reader and composer toolbars, Mountain View's search and compose window, month and week views, settings, filters, the marketplace and plugin dialogs no longer cut off, overlap or slide off the screen. Focus rings show on all four sides inside list rows, tabs, menus and the composer
+- **Phone**: iOS picks the status bar style of the installed app (#1543), and search keeps to the safe areas (#1530) (thanks @8398a7)
+- **Sidebar apps**: An inline app's frame stays hidden until it has loaded, so a dark theme doesn't flash white (#1526, thanks @oguzyilmaznet)
+- **Look**: The Compose button has pill corners and a shorter Chinese label (#1548, thanks @ibayue), and Nynorsk country names are recognised in the address format (#1573, thanks @gaupe75)
+
 ## 1.20.0 (2026-11-03)
 
 1.20.0 can keep recent mail on the device, so mail can be read, sorted and written without a connection and goes out once the server answers again. Mail comes in from mbox, Outlook PST, EML and ZIP files and goes out as mbox or ZIP, and proofreading plugins underline mistakes while you write. With the AI Assistant plugin 2.2 the assistant reads attachments and whole conversations, takes actions such as answering invitations or filing many messages at once, works with Files and sits next to every app. Admins can turn on phishing reports, classification labels, device policies such as no downloads or printing, announcements, company calendars and out-of-office templates. Bulwark can run as several instances that share one Valkey or Redis store, with Kubernetes manifests, Prometheus metrics, OpenTelemetry traces and error reporting. Every page shows its shape in your theme while the app loads instead of a blank screen, and attachments show as a bar of tiles under the message header. Vietnamese is a new language.

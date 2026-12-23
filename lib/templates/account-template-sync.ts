@@ -1,6 +1,6 @@
 /**
  * Keeps each signed-in account's personal templates in its own Inbox
- * metadata (Stalwart v1.0.0 and later; lib/templates/metadata-templates.ts).
+ * metadata (lib/templates/metadata-templates.ts).
  *
  * Every round:
  * - reads the account's template entries and the marker entry with the
@@ -28,7 +28,7 @@
 
 import { MetadataTooLargeError } from '@/lib/jmap/bulwark-metadata';
 import type { EmailTemplate } from '@/lib/template-types';
-import { mergeSyncedTemplates } from '@/lib/template-utils';
+import { mergeSyncedTemplates } from '@/lib/template-merge';
 import { debug } from '@/lib/debug';
 import { hasMetadata, type TemplateClient } from './account-clients';
 import {

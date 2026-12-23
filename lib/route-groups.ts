@@ -10,17 +10,17 @@
 
 /** The folders under app/api. */
 export const API_GROUPS: readonly string[] = [
-  'account', 'account-archive', 'admin', 'auth', 'bimi', 'caldav', 'calendar-agenda', 'config',
-  'connector', 'dev-jmap', 'devices', 'errors', 'favicon', 'fetch-ical', 'health', 'metrics', 'offline',
-  'og-image', 'plugin-approval-status', 'plugin-proxy', 'plugin-secrets', 'plugin-signing-pubkey',
-  'plugins', 'push', 'pwa-icon', 'pwa-screenshot', 'ready', 'settings', 'setup', 'system',
-  'translate', 'version', 'webdav', 'wopi',
+  'account', 'account-archive', 'admin', 'auth', 'bimi', 'booking-pages', 'caldav', 'config',
+  'connector', 'dev-jmap', 'devices', 'errors', 'favicon', 'fetch-ical', 'health', 'mail', 'meeting-polls', 'metrics', 'notification-badge',
+  'offline', 'og-image', 'plugin-approval-status', 'plugin-proxy', 'plugin-secrets', 'plugin-signing-pubkey',
+  'plugins', 'push', 'pwa-icon', 'pwa-screenshot', 'ready', 'remote-content', 'session', 'settings', 'setup', 'system',
+  'translate', 'version', 'webdav', 'wkd-lookup', 'wopi',
 ];
 
 /** The page areas under app/(main)/[locale], plus the pages outside it. */
 export const PAGE_AREAS: readonly string[] = [
-  'apps', 'auth', 'calendar', 'contacts', 'files', 'login', 'mail', 'plugins', 'popout', 'pro', 'settings',
-  'admin', 'setup', 'connector', 'protocol', 'plugin-sandbox', 'plugin-sandbox-privileged',
+  'apps', 'auth', 'calendar', 'tasks', 'contacts', 'files', 'login', 'mail', 'plugins', 'popout', 'pro', 'settings',
+  'admin', 'book', 'poll', 'setup', 'connector', 'protocol', 'plugin-sandbox', 'plugin-sandbox-privileged',
 ];
 
 const API = new Set(API_GROUPS);

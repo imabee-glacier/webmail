@@ -7,7 +7,7 @@ import { SettingsSection, SettingItem } from './settings-section';
 import { DEFAULT_ORGANISATION_POLICY, SIGNATURE_FIELDS, type SignatureField } from '@/lib/admin/organisation-policy';
 import { effectiveSignatureIdentity, signatureFieldsToAsk, signatureFieldsUsed } from '@/lib/org-signature';
 import { policyForSender } from '@/lib/org/signature-state';
-import { sanitizeSignatureHtmlForDisplay } from '@/lib/email-sanitization';
+import { sanitizeSignatureHtmlForPreview } from '@/lib/email-sanitization';
 import { getPlainTextSignature } from '@/lib/signature-utils';
 import { useOrgSignatureSetup } from '@/hooks/use-org-signature';
 import { useIdentityStore } from '@/stores/identity-store';
@@ -15,6 +15,8 @@ import { usePolicyStore } from '@/stores/policy-store';
 import { useSettingsStore } from '@/stores/settings-store';
 
 const INPUT_PROPS: Record<SignatureField, { type: string; autoComplete: string }> = {
+  name_prefix: { type: 'text', autoComplete: 'honorific-prefix' },
+  name_suffix: { type: 'text', autoComplete: 'honorific-suffix' },
   title: { type: 'text', autoComplete: 'organization-title' },
   department: { type: 'text', autoComplete: 'off' },
   phone: { type: 'tel', autoComplete: 'tel' },
@@ -46,8 +48,8 @@ function useFieldsToAsk(): SignatureField[] {
 
 /**
  * "Your details": what the organisation signature asks each user for
- * (title, department, phone, mobile), filled in once and used for every
- * address. Shows the fields the signatures of any of the user's addresses
+ * (titles before and after the name, job title, department, phone, mobile),
+ * filled in once and used for every address. Shows the fields the signatures of any of the user's addresses
  * use, and nothing when none does. The preview is the signature the
  * primary address sends: the user's own where it still applies. Synced
  * with the other settings; in Lite it stays in this browser.
@@ -63,7 +65,7 @@ export function SignatureDetailsSection() {
 
   const sent = effectiveSignatureIdentity(primary, primary, setup.signature, setup.restriction);
   const preview = sent?.htmlSignature?.trim()
-    ? { html: sanitizeSignatureHtmlForDisplay(sent.htmlSignature) }
+    ? { html: sanitizeSignatureHtmlForPreview(sent.htmlSignature) }
     : sent?.textSignature?.trim()
       ? { text: getPlainTextSignature(sent) }
       : null;

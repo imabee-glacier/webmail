@@ -1,26 +1,33 @@
-import type { FilterRule, FilterCondition, FilterAction, FilterMetadata, VacationAudience, VacationForward, VacationSieveConfig } from '@/lib/jmap/sieve-types';
+import type { FilterRule, FilterCondition, FilterComparator, FilterAction, FilterMetadata, VacationAudience, VacationForward, VacationSieveConfig } from '@/lib/jmap/sieve-types';
 import { debug } from '@/lib/debug';
-import { PERIOD_REQUIRES, hasPeriod, periodTests } from '@/lib/sieve/period';
+import { PERIOD_REQUIRES, hasPeriod, periodTests, supportsPeriods } from '@/lib/sieve/period';
 import { VACATION_FORWARD_MARKER, isValidVacationForward, normalizeVacationForward } from '@/lib/sieve/vacation-forward';
 import { isValidVacationAudience, normalizeVacationAudience } from '@/lib/sieve/vacation-audience';
 import { usesRegex } from '@/lib/sieve/regex';
-
-const HEADER_MAP: Record<string, string> = {
-  from: 'From',
-  to: 'To',
-  cc: 'Cc',
-  subject: 'Subject',
-};
+import { renderServerRules } from '@/lib/sieve/server-rules';
+import type { PluginSection } from '@/lib/sieve/plugin-sections';
+import {
+  ATTACHMENT_ANY_TEST,
+  ATTACHMENT_NAME_HEADERS,
+  EXTERNAL_RULES_HEADER,
+  FLAGGED_FLAG,
+  HEADER_BY_FIELD,
+  METADATA_BEGIN,
+  METADATA_END,
+  RULE_COMMENT_PREFIX,
+  SEEN_FLAG,
+  VACATION_COMMENT,
+  escapeSieveString,
+  isConditionField,
+  singleLine,
+} from '@/lib/sieve/strings';
+import { KEYWORD_PREFIX } from '@/lib/thread-utils';
 
 /** Fields whose header holds addresses, so the `address` test applies. */
 const ADDRESS_FIELDS = new Set<FilterCondition['field']>(['from', 'to', 'cc']);
 
-function escapeString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-}
-
 /**
- * Header names Stalwart's Sieve compiler accepts (sieve-rs, 0.16 and 1.0).
+ * Header names Stalwart's Sieve compiler accepts (sieve-rs).
  * Anything else - a space, a dot, a colon - fails the whole script with
  * "Invalid header name".
  */
@@ -34,7 +41,7 @@ export function isValidSieveHeaderName(name: string): boolean {
 function conditionHeaderName(condition: FilterCondition): string {
   return condition.field === 'header'
     ? (condition.headerName?.trim() || 'X-Unknown')
-    : HEADER_MAP[condition.field];
+    : HEADER_BY_FIELD[condition.field as keyof typeof HEADER_BY_FIELD];
 }
 
 // Normalise the condition value to a non-empty string array. Single-value
@@ -50,9 +57,9 @@ function toValueList(value: string | string[]): string[] {
 // so existing scripts and tests stay byte-identical.
 function formatStringArg(values: string[], transform: (s: string) => string = (s) => s): string {
   if (values.length === 1) {
-    return `"${escapeString(transform(values[0]))}"`;
+    return `"${escapeSieveString(singleLine(transform(values[0])))}"`;
   }
-  return `[${values.map((v) => `"${escapeString(transform(v))}"`).join(', ')}]`;
+  return `[${values.map((v) => `"${escapeSieveString(singleLine(transform(v)))}"`).join(', ')}]`;
 }
 
 function generateCondition(condition: FilterCondition): string {
@@ -73,9 +80,19 @@ function generateCondition(condition: FilterCondition): string {
 
   const values = toValueList(value);
 
-  if (field === 'body') {
-    const matchType = comparator === 'is' ? ':is' : comparator === 'regex' ? ':regex' : ':contains';
-    return `body ${matchType} ${formatStringArg(values)}`;
+  if (field === 'body') return matchTest('body :', '', comparator, values);
+
+  if (field === 'delivered_to') {
+    // RFC 5228 §5.4: the envelope recipient, which a To or Cc header does
+    // not have to name (Bcc, lists, aliases).
+    switch (comparator) {
+      case 'address_is':
+        return `envelope :is "to" ${formatStringArg(values)}`;
+      case 'domain_is':
+        return `envelope :domain :is "to" ${formatStringArg(values)}`;
+      default:
+        return `envelope :contains "to" ${formatStringArg(values)}`;
+    }
   }
 
   if (field === 'attachment') {
@@ -92,13 +109,14 @@ function generateCondition(condition: FilterCondition): string {
     // Multiple extensions become a Sieve value-list ["*.pdf*", "*.xml*"]
     // = OR within the condition (any item matches → test passes).
     if (comparator === 'has_any') {
-      return `header :mime :anychild :contains "Content-Disposition" "attachment"`;
+      return ATTACHMENT_ANY_TEST;
     }
     const normalised = values.map((v) => v.replace(/^[.*]+/, '').trim()).filter(Boolean);
-    return `header :mime :anychild :matches ["Content-Disposition", "Content-Type"] ${formatStringArg(normalised, (ext) => `*.${ext}*`)}`;
+    const headers = ATTACHMENT_NAME_HEADERS.map((h) => `"${h}"`).join(', ');
+    return `header :mime :anychild :matches [${headers}] ${formatStringArg(normalised, (ext) => `*.${ext}*`)}`;
   }
 
-  const headerName = escapeString(conditionHeaderName(condition));
+  const headerName = escapeSieveString(conditionHeaderName(condition));
 
   // RFC 5228 §5.1: `address` compares the parsed address, so the display
   // name and the angle brackets play no part. `header :contains` would let
@@ -109,35 +127,41 @@ function generateCondition(condition: FilterCondition): string {
     return `address ${part}:is "${headerName}" ${formatStringArg(values)}`;
   }
 
+  return matchTest(`header :`, ` "${headerName}"`, comparator, values);
+}
+
+/**
+ * A `header` or `body` test for a text comparator: `test` is what comes
+ * before the match type, `target` what comes between it and the values.
+ */
+function matchTest(test: string, target: string, comparator: FilterComparator, values: string[]): string {
   switch (comparator) {
-    case 'contains':
-      return `header :contains "${headerName}" ${formatStringArg(values)}`;
     case 'not_contains':
-      return `not header :contains "${headerName}" ${formatStringArg(values)}`;
+      return `not ${test}contains${target} ${formatStringArg(values)}`;
     case 'is':
-      return `header :is "${headerName}" ${formatStringArg(values)}`;
+      return `${test}is${target} ${formatStringArg(values)}`;
     case 'not_is':
-      return `not header :is "${headerName}" ${formatStringArg(values)}`;
+      return `not ${test}is${target} ${formatStringArg(values)}`;
     case 'starts_with':
-      return `header :matches "${headerName}" ${formatStringArg(values, (v) => `${v}*`)}`;
+      return `${test}matches${target} ${formatStringArg(values, (v) => `${v}*`)}`;
     case 'ends_with':
-      return `header :matches "${headerName}" ${formatStringArg(values, (v) => `*${v}`)}`;
+      return `${test}matches${target} ${formatStringArg(values, (v) => `*${v}`)}`;
     case 'matches':
-      return `header :matches "${headerName}" ${formatStringArg(values)}`;
+      return `${test}matches${target} ${formatStringArg(values)}`;
     case 'regex':
-      return `header :regex "${headerName}" ${formatStringArg(values)}`;
+      return `${test}regex${target} ${formatStringArg(values)}`;
     default:
-      return `header :contains "${headerName}" ${formatStringArg(values)}`;
+      return `${test}contains${target} ${formatStringArg(values)}`;
   }
 }
 
 const FLAG_ACTIONS = new Set<FilterAction['type']>(['mark_read', 'star', 'add_label']);
 
 function fileintoTarget(action: FilterAction, useMailboxId: boolean): string {
-  const path = `"${escapeString(action.value || '')}"`;
+  const path = `"${escapeSieveString(singleLine(action.value || ''))}"`;
   // RFC 9042: the path is the fallback when the id no longer exists.
   return useMailboxId && action.mailboxId
-    ? `:mailboxid "${escapeString(action.mailboxId)}" ${path}`
+    ? `:mailboxid "${escapeSieveString(singleLine(action.mailboxId))}" ${path}`
     : path;
 }
 
@@ -155,23 +179,22 @@ function generateActions(actions: FilterAction[], useMailboxId: boolean): string
       case 'copy':
         return `fileinto :copy ${fileintoTarget(action, useMailboxId)};`;
       case 'forward':
-        return `redirect ${action.keepCopy ? ':copy ' : ''}"${escapeString(action.value || '')}";`;
+        return `redirect ${action.keepCopy ? ':copy ' : ''}"${escapeSieveString(singleLine(action.value || ''))}";`;
       case 'mark_read':
-        return 'addflag "\\\\Seen";';
+        return `addflag "${escapeSieveString(SEEN_FLAG)}";`;
       case 'star':
-        return 'addflag "\\\\Flagged";';
+        return `addflag "${escapeSieveString(FLAGGED_FLAG)}";`;
       case 'add_label':
-        return `addflag "$label:${escapeString(action.value || '')}";`;
+        return `addflag "${KEYWORD_PREFIX}${escapeSieveString(singleLine(action.value || ''))}";`;
       case 'discard':
         return 'discard;';
       case 'reject':
-        return `reject "${escapeString(action.value || '')}";`;
+        return `reject "${escapeSieveString(action.value || '')}";`;
       case 'keep':
         // A bare `keep;` delivers to the "default place", which on Stalwart is
         // Junk for a message its spam filter has already classified, so an
         // allow-list rule made with "Keep" would change nothing. An explicit
-        // `fileinto "INBOX"` is honored over the spam verdict (#1027), but
-        // only from Stalwart 0.16.22; older versions still move it to Junk.
+        // `fileinto "INBOX"` is honored over the spam verdict (#1027).
         return 'fileinto "INBOX";';
       case 'stop':
         return 'stop;';
@@ -179,8 +202,8 @@ function generateActions(actions: FilterAction[], useMailboxId: boolean): string
   });
 }
 
-// Stalwart maps its spam verdict to 100 % (0.16.0) or to a graded value where
-// 50 % is the spam threshold (0.16.19+), so ">= 50" matches "is spam" on both.
+// Stalwart maps its spam verdict to a graded value where 50 % is the spam
+// threshold, so ">= 50" matches "is spam".
 const SPAM_GUARD = 'not spamtest :percent :value "ge" :comparator "i;ascii-numeric" "50"';
 const SPAM_GUARD_REQUIRES = ['spamtestplus', 'relational', 'comparator-i;ascii-numeric'];
 
@@ -222,6 +245,7 @@ function computeRequires(
     for (const condition of rule.conditions) {
       if (condition.field === 'body') extensions.add('body');
       if (condition.field === 'attachment') extensions.add('mime');
+      if (condition.field === 'delivered_to') extensions.add('envelope');
       if (usesRegex(condition)) extensions.add('regex');
     }
     for (const action of rule.actions) {
@@ -280,11 +304,16 @@ export interface GenerateOptions {
    */
   externalRequires?: string[];
   /**
-   * Run the server-managed "vacation" script (VacationResponse) from this
-   * one. Only one script can be active, so this keeps the auto-reply working
-   * while the filters stay active.
+   * Run the server's vacation script (VacationResponse) from this one. Only
+   * one script can be active, so this keeps the auto-reply working while the
+   * filters stay active.
    */
   includeVacation?: boolean;
+  /**
+   * The server's vacation script for `includeVacation`: "vacation" unless
+   * the server keeps Stalwart 1.2's "managed" (see findServerVacationScript).
+   */
+  vacationScriptName?: string;
   /**
    * Forwarding from the vacation card. Always kept in the metadata; it runs
    * while it is switched on, with or without the auto-reply.
@@ -292,32 +321,74 @@ export interface GenerateOptions {
   vacationForward?: VacationForward | null;
   /**
    * Who gets the auto-reply when not everyone should. Always kept in the
-   * metadata; it narrows the vacation include (`includeVacation`).
+   * metadata; it narrows the vacation include (`includeVacation`) while the
+   * auto-reply is on, and within its period where it carries one.
    */
   vacationAudience?: VacationAudience | null;
+  /**
+   * The auto-reply is off. An include that stays then (the one of "managed",
+   * which also runs the server's own rules and sender lists) is written for
+   * every sender; the audience waits in the metadata.
+   */
+  vacationAudienceIdle?: boolean;
   /**
    * The server's `sieveExtensions`. Folder moves use `:mailboxid` when it
    * lists "mailboxid"; without it they target the folder path only.
    */
   extensions?: string[];
+  /**
+   * The server rules region as parsed (see lib/sieve/server-rules). Written
+   * back first after `require`, ahead of the vacation include and the rules.
+   */
+  serverRules?: string;
+  /**
+   * Plugin sections the script had (ParseResult.pluginSections), written
+   * back verbatim at the end, where plugins put them, with the capabilities
+   * they need. The save takes out those whose plugin writes them again
+   * (lib/filters/plugin-section-owners.ts).
+   */
+  pluginSections?: PluginSection[];
 }
 
 /** Name of the script a server builds for VacationResponse (RFC 9661). */
 export const VACATION_SCRIPT_NAME = 'vacation';
+/** The script Bulwark creates for the filters. */
+export const FILTERS_SCRIPT_NAME = 'filters';
 
-export function generateScript(
-  rules: FilterRule[],
-  vacation?: VacationSieveConfig,
-  options: GenerateOptions = {},
-): string {
-  // Partition rules by origin. Treat missing origin as 'bulwark' for back-compat.
-  const bulwarkRules: FilterRule[] = [];
-  const externalRules: FilterRule[] = [];
-  for (const r of rules) {
-    if (r.origin && r.origin !== 'bulwark') externalRules.push(r);
-    else bulwarkRules.push(r);
-  }
+/**
+ * Stalwart 1.2 and later keep the auto-reply, together with the server's own
+ * mail rules, in one read-only script of this name, compared without case.
+ * Like the "vacation" script before, VacationResponse/set activates it, which
+ * switches the filters off, unless the active script includes it; then it
+ * only changes the auto-reply.
+ */
+export const MANAGED_SCRIPT_NAME = 'managed';
 
+/** Stalwart 1.2's "managed" script, compared without case as Stalwart does. */
+export function isManagedScriptName(name: string): boolean {
+  return name.toLowerCase() === MANAGED_SCRIPT_NAME;
+}
+
+/** A script the server writes for VacationResponse; nothing else may change it. */
+export function isServerVacationScript(name: string): boolean {
+  return name === VACATION_SCRIPT_NAME || isManagedScriptName(name);
+}
+
+/**
+ * The script the server runs the auto-reply from: "managed" where the server
+ * keeps one, else "vacation". Next to "managed", a "vacation" script is one
+ * from before Stalwart 1.2, which the server no longer writes.
+ */
+export function findServerVacationScript<T extends { name: string }>(scripts: readonly T[]): T | undefined {
+  return scripts.find(s => isManagedScriptName(s.name)) ?? scripts.find(s => s.name === VACATION_SCRIPT_NAME);
+}
+
+/** The metadata block's content: Bulwark's own rules and the vacation settings. */
+function buildMetadata(
+  bulwarkRules: FilterRule[],
+  vacation: VacationSieveConfig | undefined,
+  options: GenerateOptions,
+): FilterMetadata {
   const metadata: FilterMetadata = {
     version: 1,
     rules: bulwarkRules.map(stripRuleForMetadata) as FilterRule[],
@@ -347,30 +418,177 @@ export function generateScript(
   // good, the auto-reply goes to everyone. It leaves version 2 alone. A
   // forward that is off only loses its remembered address that way, so it
   // stays version 1: the native app still edits version 1 only. A regex
-  // condition would come back from those as a plain "contains".
+  // condition would come back from those as a plain "contains", and one on
+  // "Delivered to" would make their save fail.
   if (
     metadata.rules.some(hasPeriod) ||
-    metadata.rules.some(r => r.conditions.some(usesRegex)) ||
+    metadata.rules.some(r => r.conditions.some(c => usesRegex(c) || c.field === 'delivered_to')) ||
     metadata.vacationForward?.enabled ||
     metadata.vacationAudience
   ) {
     metadata.version = 2;
   }
+  return metadata;
+}
+
+/** The include of the server's vacation script, narrowed to the audience if there is one. */
+function vacationIncludeLines(
+  scriptName: string,
+  audience: VacationAudience | undefined,
+  audiencePeriod: string[] | null,
+): string[] {
+  // The "# Vacation auto-reply" comment marks the block as Bulwark's, so
+  // the parser does not re-import it as an external rule.
+  const lines = ['', VACATION_COMMENT];
+  // Stalwart 1.2 counts "managed" as included only through a literal name
+  // without :global, as written here.
+  const include = `include :personal :optional "${escapeSieveString(singleLine(scriptName))}";`;
+  if (!audience) {
+    lines.push(include);
+    return lines;
+  }
+  // Only senders from (or not from) the account's own domains. The reply
+  // goes to the envelope sender, so that is the address to judge: a From
+  // header can name a colleague on mail from anywhere, and the reply
+  // meant for colleagues would go to whoever sent it.
+  const domains = audience.domains.map(d => `"${escapeSieveString(singleLine(d))}"`).join(', ');
+  const senders = `${audience.only === 'external' ? 'not ' : ''}envelope :domain :is "from" [${domains}]`;
+  if (audiencePeriod?.length) {
+    const during = audiencePeriod.length === 1 ? audiencePeriod[0] : `allof(${audiencePeriod.join(', ')})`;
+    lines.push(`if anyof(${senders}, not ${during}) {`);
+  } else {
+    lines.push(`if ${senders} {`);
+  }
+  lines.push(`    ${include}`);
+  lines.push('}');
+  return lines;
+}
+
+/** Forwarding from the vacation card, within its period. */
+function vacationForwardLines(forward: VacationForward, period: string[], spamGuard: boolean): string[] {
+  // Spam is not passed on: it stays here for the server's own handling.
+  const tests = [...period, ...(spamGuard ? [SPAM_GUARD] : [])];
+  const condition = tests.length === 0 ? 'true' : tests.length === 1 ? tests[0] : `allof(${tests.join(', ')})`;
+  const lines = ['', VACATION_FORWARD_MARKER, `if ${condition} {`];
+  lines.push(`    redirect ${forward.keepCopy ? ':copy ' : ''}"${escapeSieveString(singleLine(forward.to))}";`);
+  // Without a copy kept here, no rule below may file it either.
+  if (!forward.keepCopy) lines.push('    stop;');
+  lines.push('}');
+  return lines;
+}
+
+/** The if-block of one enabled rule, or null when the rule cannot be written. */
+function ruleLines(rule: FilterRule, extensions: string[] | undefined, useMailboxId: boolean): string[] | null {
+  if (rule.conditions.length === 0 || rule.actions.length === 0) {
+    debug.warn('filters', `Skipping rule "${rule.name}": empty conditions or actions`);
+    return null;
+  }
+  // A field this build can't write: the rule stays in the metadata as it is.
+  const unknownField = rule.conditions.find(c => !isConditionField(c.field));
+  if (unknownField) {
+    debug.warn('filters', `Skipping rule "${rule.name}": unknown condition field "${String(unknownField.field)}"`);
+    return null;
+  }
+  // The server would refuse the whole script, every other rule with it.
+  // The rule stays in the metadata, so it can still be corrected.
+  const badHeader = rule.conditions
+    .filter(c => c.field === 'header')
+    .map(conditionHeaderName)
+    .find(name => !isValidSieveHeaderName(name));
+  if (badHeader !== undefined) {
+    debug.warn('filters', `Skipping rule "${rule.name}": invalid header name "${badHeader}"`);
+    return null;
+  }
+  // Without its period a rule would act all the time - a forwarding rule
+  // would forward for good - so one whose period is unusable is dropped.
+  const period = periodTests(rule);
+  if (period === null) {
+    debug.warn('filters', `Skipping rule "${rule.name}": unusable period`);
+    return null;
+  }
+
+  const conditions = rule.conditions.map(generateCondition);
+  let conditionStr: string;
+
+  if (conditions.length === 0) {
+    conditionStr = 'true';
+  } else if (conditions.length === 1) {
+    conditionStr = conditions[0];
+  } else {
+    const wrapper = rule.matchType === 'all' ? 'allof' : 'anyof';
+    conditionStr = `${wrapper}(${conditions.join(', ')})`;
+  }
+
+  if (needsSpamGuard(rule, extensions)) {
+    conditionStr = conditions.length > 1 && rule.matchType === 'all'
+      ? `allof(${conditions.join(', ')}, ${SPAM_GUARD})`
+      : `allof(${conditionStr}, ${SPAM_GUARD})`;
+  }
+
+  // The period comes first: outside it, nothing else is evaluated.
+  if (period.length > 0) {
+    conditionStr = `allof(${[...period, conditionStr].join(', ')})`;
+  }
+
+  const actionLines = generateActions(rule.actions, useMailboxId);
+
+  // discard and reject only cancel the implicit keep (RFC 5228 4.4,
+  // RFC 5429); the script goes on, and the rules below would still act on
+  // the message. So "stop processing" always writes a stop, unless the
+  // block has one already: it runs straight through, so any stop in it ends
+  // the script.
+  if (rule.stopProcessing && !actionLines.includes('stop;')) {
+    actionLines.push('stop;');
+  }
+
+  return [
+    '',
+    // A line break in the name would end the comment and start a command.
+    `${RULE_COMMENT_PREFIX}${rule.name.replace(/\s+/g, ' ')}`,
+    `if ${conditionStr} {`,
+    ...actionLines.map(actionLine => `    ${actionLine}`),
+    '}',
+  ];
+}
+
+export function generateScript(
+  rules: FilterRule[],
+  vacation?: VacationSieveConfig,
+  options: GenerateOptions = {},
+): string {
+  // Partition rules by origin. Treat missing origin as 'bulwark' for back-compat.
+  const bulwarkRules: FilterRule[] = [];
+  const externalRules: FilterRule[] = [];
+  for (const r of rules) {
+    if (r.origin && r.origin !== 'bulwark') externalRules.push(r);
+    else bulwarkRules.push(r);
+  }
+
+  const metadata = buildMetadata(bulwarkRules, vacation, options);
   // The JSON sits inside a /* ... */ comment: a "*/" in any string (a rule
   // name, a condition value) would end the comment and turn the rest into
   // live Sieve. JSON reads "\/" back as "/", so the metadata is unchanged.
   const metadataJson = JSON.stringify(metadata).replace(/\*\//g, '*\\/');
   const lines: string[] = [];
 
-  lines.push('/* @metadata:begin');
+  lines.push(METADATA_BEGIN);
   lines.push(metadataJson);
-  lines.push('@metadata:end */');
+  lines.push(METADATA_END);
   lines.push('');
 
   const useMailboxId = options.extensions?.includes('mailboxid') ?? false;
   const bulwarkRequires = computeRequires(bulwarkRules, vacation, useMailboxId, options.extensions);
+  // The audience narrows the include only while the auto-reply is on.
+  const audience = options.includeVacation && !options.vacationAudienceIdle ? metadata.vacationAudience : undefined;
+  // Outside the period the audience carries, the include runs for every
+  // sender. A period the server cannot test leaves the include narrowed
+  // throughout: that answers nobody else.
+  const audiencePeriod = audience && supportsPeriods(options.extensions) ? periodTests(audience) : null;
   if (options.includeVacation) bulwarkRequires.push('include');
-  if (options.includeVacation && metadata.vacationAudience) bulwarkRequires.push('envelope');
+  if (audience) bulwarkRequires.push('envelope');
+  if (audiencePeriod?.length) bulwarkRequires.push(...PERIOD_REQUIRES);
+  const serverRules = options.serverRules?.trim() ?? '';
+  if (/\binclude\b/.test(serverRules)) bulwarkRequires.push('include');
 
   // Forwarding from the vacation card runs whenever it is switched on, with
   // or without the auto-reply, ahead of every rule. A period it cannot read
@@ -384,125 +602,40 @@ export function generateScript(
     if (forwardSpamGuard) bulwarkRequires.push(...SPAM_GUARD_REQUIRES);
   }
   const externalRequires = options.externalRequires ?? [];
-  const allRequires = [...new Set([...bulwarkRequires, ...externalRequires])].sort();
+  const pluginSections = options.pluginSections ?? [];
+  const sectionRequires = pluginSections.flatMap((section) => section.requires);
+  const allRequires = [...new Set([...bulwarkRequires, ...externalRequires, ...sectionRequires])].sort();
 
   if (allRequires.length > 0) {
     lines.push(`require [${allRequires.map(r => `"${r}"`).join(', ')}];`);
   }
 
-  if (options.includeVacation) {
-    // The "# Vacation auto-reply" comment marks the block as Bulwark's, so
-    // the parser does not re-import it as an external rule.
+  if (serverRules) {
     lines.push('');
-    lines.push('# Vacation auto-reply');
-    const include = `include :personal :optional "${VACATION_SCRIPT_NAME}";`;
-    const audience = metadata.vacationAudience;
-    if (audience) {
-      // Only senders from (or not from) the account's own domains. The reply
-      // goes to the envelope sender, so that is the address to judge: a From
-      // header can name a colleague on mail from anywhere, and the reply
-      // meant for colleagues would go to whoever sent it.
-      const domains = audience.domains.map(d => `"${escapeString(d)}"`).join(', ');
-      lines.push(`if ${audience.only === 'external' ? 'not ' : ''}envelope :domain :is "from" [${domains}] {`);
-      lines.push(`    ${include}`);
-      lines.push('}');
-    } else {
-      lines.push(include);
-    }
+    lines.push(...renderServerRules(serverRules));
+  }
+
+  if (options.includeVacation) {
+    lines.push(...vacationIncludeLines(options.vacationScriptName ?? VACATION_SCRIPT_NAME, audience, audiencePeriod));
   }
 
   if (vacation?.isEnabled) {
     lines.push('');
-    lines.push('# Vacation auto-reply');
+    lines.push(VACATION_COMMENT);
     const vacationParts: string[] = [];
     if (vacation.subject) {
-      vacationParts.push(`:subject "${escapeString(vacation.subject)}"`);
+      vacationParts.push(`:subject "${escapeSieveString(singleLine(vacation.subject))}"`);
     }
-    vacationParts.push(`"${escapeString(vacation.textBody || '')}"`);
+    vacationParts.push(`"${escapeSieveString(vacation.textBody || '')}"`);
     lines.push(`vacation ${vacationParts.join(' ')};`);
   }
 
   if (forward && forwardPeriod) {
-    // Spam is not passed on: it stays here for the server's own handling.
-    const tests = [...forwardPeriod, ...(forwardSpamGuard ? [SPAM_GUARD] : [])];
-    const condition = tests.length === 0 ? 'true' : tests.length === 1 ? tests[0] : `allof(${tests.join(', ')})`;
-    lines.push('');
-    lines.push(VACATION_FORWARD_MARKER);
-    lines.push(`if ${condition} {`);
-    lines.push(`    redirect ${forward.keepCopy ? ':copy ' : ''}"${escapeString(forward.to)}";`);
-    // Without a copy kept here, no rule below may file it either.
-    if (!forward.keepCopy) lines.push('    stop;');
-    lines.push('}');
+    lines.push(...vacationForwardLines(forward, forwardPeriod, forwardSpamGuard));
   }
 
-  const enabledBulwarkRules = bulwarkRules.filter(r => r.enabled);
-
-  for (const rule of enabledBulwarkRules) {
-    if (rule.conditions.length === 0 || rule.actions.length === 0) {
-      debug.warn('filters', `Skipping rule "${rule.name}": empty conditions or actions`);
-      continue;
-    }
-    // The server would refuse the whole script, every other rule with it.
-    // The rule stays in the metadata, so it can still be corrected.
-    const badHeader = rule.conditions
-      .filter(c => c.field === 'header')
-      .map(conditionHeaderName)
-      .find(name => !isValidSieveHeaderName(name));
-    if (badHeader !== undefined) {
-      debug.warn('filters', `Skipping rule "${rule.name}": invalid header name "${badHeader}"`);
-      continue;
-    }
-    // Without its period a rule would act all the time - a forwarding rule
-    // would forward for good - so one whose period is unusable is dropped.
-    const period = periodTests(rule);
-    if (period === null) {
-      debug.warn('filters', `Skipping rule "${rule.name}": unusable period`);
-      continue;
-    }
-
-    lines.push('');
-    // A line break in the name would end the comment and start a command.
-    lines.push(`# Rule: ${rule.name.replace(/\s+/g, ' ')}`);
-
-    const conditions = rule.conditions.map(generateCondition);
-    let conditionStr: string;
-
-    if (conditions.length === 0) {
-      conditionStr = 'true';
-    } else if (conditions.length === 1) {
-      conditionStr = conditions[0];
-    } else {
-      const wrapper = rule.matchType === 'all' ? 'allof' : 'anyof';
-      conditionStr = `${wrapper}(${conditions.join(', ')})`;
-    }
-
-    if (needsSpamGuard(rule, options.extensions)) {
-      conditionStr = conditions.length > 1 && rule.matchType === 'all'
-        ? `allof(${conditions.join(', ')}, ${SPAM_GUARD})`
-        : `allof(${conditionStr}, ${SPAM_GUARD})`;
-    }
-
-    // The period comes first: outside it, nothing else is evaluated.
-    if (period.length > 0) {
-      conditionStr = `allof(${[...period, conditionStr].join(', ')})`;
-    }
-
-    const actionLines = generateActions(rule.actions, useMailboxId);
-
-    // discard and reject only cancel the implicit keep (RFC 5228 4.4,
-    // RFC 5429); the script goes on, and the rules below would still act on
-    // the message. So "stop processing" always writes a stop, unless the
-    // block has one already: it runs straight through, so any stop in it ends
-    // the script.
-    if (rule.stopProcessing && !actionLines.includes('stop;')) {
-      actionLines.push('stop;');
-    }
-
-    lines.push(`if ${conditionStr} {`);
-    for (const actionLine of actionLines) {
-      lines.push(`    ${actionLine}`);
-    }
-    lines.push('}');
+  for (const rule of bulwarkRules.filter(r => r.enabled)) {
+    lines.push(...(ruleLines(rule, options.extensions, useMailboxId) ?? []));
   }
 
   // Append preserved external rules verbatim. Each rawBlock carries its own
@@ -514,8 +647,13 @@ export function generateScript(
     .filter((block) => block.length > 0);
   if (externalBlocks.length > 0) {
     lines.push('');
-    lines.push('# --- External rules (managed outside Bulwark) ---');
+    lines.push(EXTERNAL_RULES_HEADER);
     lines.push(externalBlocks.join('\n\n'));
+  }
+
+  for (const section of pluginSections) {
+    lines.push('');
+    lines.push(section.text);
   }
 
   lines.push('');

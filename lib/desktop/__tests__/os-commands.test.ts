@@ -104,8 +104,9 @@ describe('launches', () => {
   });
 
   it('a mailto that is not one does nothing', async () => {
-    await run({ type: 'mailto', url: 'mailto:' + '%'.repeat(3) });
-    expect(push).not.toHaveBeenCalledWith('/calendar');
+    await run({ type: 'mailto', url: 'https://example.org/?to=bob@example.org' });
+    expect(session.savePendingMailto).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
   });
 
   it('a webcal goes to the calendar', async () => {
@@ -171,7 +172,7 @@ describe('launches', () => {
     beforeEach(() => {
       let next = 0;
       uploadBlob.mockImplementation(async () => ({ blobId: `blob-${++next}`, size: 10, type: 'message/rfc822' }));
-      authClient = { uploadBlob, parseEmailBlob: vi.fn() };
+      authClient = { uploadBlob, parseEmailBlob: vi.fn(), hasClientFeature: (feature: string) => feature === 'parseEmailBlob' };
       window.bulwarkDesktop = { version: 1, platform: 'win32', windows: { focus, open } } as unknown as BulwarkDesktopBridge;
     });
 
@@ -199,6 +200,16 @@ describe('launches', () => {
       uploadBlob.mockRejectedValue(new Error('offline'));
       await run(eml('letter.eml'));
       await vi.waitFor(() => expect(focus).toHaveBeenCalled());
+      expect(open).not.toHaveBeenCalled();
+      expect(takeHandoff('eml')?.files[0].name).toBe('letter.eml');
+    });
+
+    it('on the demo, which reads no message files, the main window shows it and nothing is uploaded', async () => {
+      const { takeHandoff } = await import('@/lib/launch-handoff');
+      authClient = { uploadBlob, parseEmailBlob: vi.fn(), hasClientFeature: () => false };
+      await run(eml('letter.eml'));
+      await vi.waitFor(() => expect(focus).toHaveBeenCalled());
+      expect(uploadBlob).not.toHaveBeenCalled();
       expect(open).not.toHaveBeenCalled();
       expect(takeHandoff('eml')?.files[0].name).toBe('letter.eml');
     });

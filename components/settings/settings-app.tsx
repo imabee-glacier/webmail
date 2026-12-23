@@ -1,10 +1,12 @@
 "use client";
 
+import "./settings-search.css";
 import { AppMain, SkipLink } from "@/components/layout/app-landmarks";
+import { usePaneWidth } from "@/hooks/use-pane-width";
 import { LEGACY_TAB_MAP, MOVED_SECTIONS } from "@/lib/settings-tabs";
 import { useState, useEffect, useCallback, useRef, useMemo, useSyncExternalStore } from 'react';
 import { useRouter } from '@/i18n/navigation';
-import { useTranslations, useMessages } from 'next-intl';
+import { useTranslations, useMessages, useLocale } from 'next-intl';
 import {
   ArrowLeft,
   ChevronRight,
@@ -47,6 +49,7 @@ import { DesktopFilesSettings } from '@/components/settings/desktop-files-settin
 import { useFilesSyncStore } from '@/stores/files-sync-store';
 import { ContactsSettings } from '@/components/settings/contacts-settings';
 import { AddonsSettings } from '@/components/settings/addons-settings';
+import { PluginSettingsPage } from '@/components/settings/plugins-settings';
 import { NotificationSettings } from '@/components/settings/notification-settings';
 import { DelegatesSettings } from '@/components/settings/delegates/delegates-settings';
 import { RecoverDeletedSettings } from '@/components/settings/recover-deleted-settings';
@@ -55,12 +58,16 @@ import { RECOVERY_SETTINGS_TAB } from '@/lib/recovery/archived-items';
 import { useRestriction } from '@/hooks/use-restriction';
 import { PluginIframeSlot } from '@/components/plugins/plugin-iframe-slot';
 import { offersForSlot as pluginOffersForSlot, subscribe as pluginRegistrySubscribe, get as getActivePlugin } from '@/lib/plugin-sandbox/registry';
+import { lookup as pluginLookup } from '@/lib/plugin-sandbox/plugin-i18n';
+import { displayDescription, displayName } from '@/lib/plugin-sandbox/plugin-display';
+import { localesOf } from '@/lib/plugin-sandbox/plugin-locales';
 import { AdvancedSettingsProvider, AdvancedSettingsSwitch, SectionNav, scrollToSettingsSection } from '@/components/settings/settings-section';
 import { appPath, buildSettingsPath, parseSettingsPath, parseSettingsSection } from '@/lib/deep-links';
 import { consumePendingDeepLink, subscribePendingDeepLink } from '@/lib/deep-link-handoff';
 import { useDeepLinkUrl } from '@/hooks/use-deep-link-url';
 import { useProInterfaceActive } from '@/components/pro/pro-interface-redirect';
-import { useAuthStore, redirectToLogin, saveRedirectAfterLogin } from '@/stores/auth-store';
+import { useAuthStore } from '@/stores/auth-store';
+import { useAuthGate } from '@/hooks/use-auth-gate';
 import { useEmailStore } from '@/stores/email-store';
 import { usePluginStore } from '@/stores/plugin-store';
 import { useThemeStore } from '@/stores/theme-store';
@@ -80,7 +87,7 @@ import { ResizeHandle } from '@/components/layout/resize-handle';
 import { useConfig } from '@/hooks/use-config';
 import { productName } from '@/lib/product-name';
 import { usePolicyStore } from '@/stores/policy-store';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import {
   type SettingsSearchEntry,
   type SettingsSearchTab,
@@ -101,6 +108,7 @@ import { useDesktopCommands } from '@/lib/desktop/commands';
 import { menuBarAvailable } from '@/lib/desktop/menu-bar';
 import { useAccountStore } from '@/stores/account-store';
 import { useMediaQuery, atLeast, PHONE_BELOW } from '@/hooks/use-media-query';
+import { usePopoutsAvailable } from '@/hooks/use-popouts-available';
 import { useLiteLinkSegments } from '@/hooks/use-lite-link-segments';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { useDesktopWindowName } from '@/lib/desktop/window-name';
@@ -131,6 +139,8 @@ interface TabDef {
   group: TabGroup;
   /** Indented under the entry before it (plugin pages under Add-ons). */
   sub?: boolean;
+  /** Listed only while it is open: a plugin's page, reached from Add-ons or a search result. */
+  hidden?: boolean;
 }
 
 // Shared with the boot skeleton, which draws the same nav before any script runs.
@@ -275,12 +285,11 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   const tDelegates = useTranslations('delegates');
   const tPalette = useTranslations('command_palette');
   const skeletonLabels = useSkeletonLabels();
-  const { client, isAuthenticated, logout, checkAuth, isLoading: authLoading } = useAuthStore();
-  const { showAppsModal, inlineApp, loadedApps, handleManageApps, handleInlineApp, closeInlineApp, closeAppsModal } = useSidebarApps();
+  const { client, isAuthenticated, logout } = useAuthStore();
+  const { showAppsModal, inlineApp, handleManageApps, handleInlineApp, closeInlineApp, closeAppsModal } = useSidebarApps();
   const isEmbedded = useIsEmbedded();
   // Mountain View's desktop chrome: its top bar in place of the left rail.
   const mvShell = useMountainViewShell(isEmbedded);
-  const [initialCheckDone, setInitialCheckDone] = useState(() => useAuthStore.getState().isAuthenticated && !!useAuthStore.getState().client);
   const { quota, isPushConnected } = useEmailStore();
   const { stalwartFeaturesEnabled, appName: configAppName } = useConfig();
   const appName = productName(configAppName);
@@ -325,6 +334,13 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   );
   const pluginPageIds = useMemo(() => new Set(pluginPageOffers.map((offer) => offer.pluginId)), [pluginPageOffers]);
   const pluginSectionIds = useMemo(() => new Set(pluginSettingsOffers.map((offer) => offer.pluginId)), [pluginSettingsOffers]);
+  // A plugin's entry carries its name, translated when its locales have it.
+  const locale = useLocale();
+  const pluginTabLabel = (pluginId: string): string => {
+    const active = getActivePlugin(pluginId);
+    const installed = active?.plugin ?? usePluginStore.getState().plugins.find((p) => p.id === pluginId);
+    return (installed && displayName(installed, locale)) || pluginId;
+  };
   // Consume the one-shot deep-link key so a section gear only steers this one
   // open, never the persisted default for future Settings-button clicks.
   useEffect(() => {
@@ -359,7 +375,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   }, [isDesktop]);
 
   const messages = useMessages() as Record<string, unknown>;
-  const installedPlugins = usePluginStore((s) => s.plugins);
+  const allPlugins = usePluginStore((s) => s.plugins);
+  // As the Plugins page lists them: without those the administrator turned off.
+  const installedPlugins = useMemo(() => allPlugins.filter((p) => p.stoppedByServer !== 'admin-off'), [allPlugins]);
   const installedThemes = useThemeStore((s) => s.installedThemes);
   // Admin-pinned apps are searchable too - users can't add them, but they're listed.
   const sidebarAppsList = useResolvedSidebarApps();
@@ -379,6 +397,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   const touchScreen = useMediaQuery('(pointer: coarse)');
   const mountainViewLayout = useSettingsStore((s) => s.interfaceLayout === 'mountain-view');
   const multiAccount = useAccountStore((s) => s.accounts.length > 0);
+  const messagePopouts = usePopoutsAvailable('message');
+  const calendarShown = (client?.supportsCalendars?.() ?? false) && isFeatureEnabled('calendarEnabled');
+  const requireTlsOffered = client?.supportsSubmissionExtension?.('REQUIRETLS') ?? false;
   const { tabSearchHaystacks, tabSubResults } = useMemo(() => {
     const haystacks: Partial<Record<Tab, string>> = {};
     const subs: Partial<Record<Tab, SubResult[]>> = {};
@@ -387,6 +408,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       if (!archiveActionEnabled && ARCHIVE_ACTION_SEARCH_PATHS.has(entry.label)) return false;
       if (entry.when === 'touch') return touchScreen;
       if (entry.when === 'mountainView') return mountainViewLayout;
+      if (entry.when === 'notMountainView') return !mountainViewLayout;
       if (entry.when === 'multiAccount') return multiAccount;
       // The desktop app's own rows (settings-p2-5), and the browser's that it hides.
       const desktop = getDesktopBridge();
@@ -395,6 +417,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       if (entry.when === 'desktopNotMac') return !!desktop && desktop.platform !== 'darwin';
       if (entry.when === 'desktopMenuBar') return menuBarAvailable();
       if (entry.when === 'browser') return !desktop;
+      if (entry.when === 'messagePopouts') return messagePopouts && !desktop;
+      if (entry.when === 'calendar') return calendarShown;
+      if (entry.when === 'requireTls') return requireTlsOffered;
       return true;
     };
     for (const tabId of Object.keys(tabSearchEntries) as Tab[]) {
@@ -415,22 +440,28 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       ].join(' ').toLowerCase();
     }
     if (installedPlugins.length) {
+      // A plugin's texts as its page shows them: in the app's language when its locales have them.
+      const tr = (p: (typeof installedPlugins)[number], text: string | undefined) => {
+        const tables = text ? localesOf(p) : undefined;
+        return (text && tables ? pluginLookup(tables, locale, text) ?? text : text ?? '');
+      };
       const haystackText = installedPlugins.map((p) => {
         const fieldText = p.settingsSchema
           ? Object.values(p.settingsSchema)
-              .map((s) => `${s.label} ${s.description ?? ''}`)
+              .map((s) => `${tr(p, s.label)} ${tr(p, s.description)}`)
               .join(' ')
           : '';
-        return `${p.name} ${p.description} ${p.author} ${fieldText}`;
+        return `${displayName(p, locale)} ${displayDescription(p, locale)} ${p.author} ${fieldText}`;
       }).join(' ');
       haystacks.addons = `${haystacks.addons ?? ''} ${haystackText}`.toLowerCase();
       const pluginSubs: SubResult[] = installedPlugins.flatMap((p) => {
-        const items: SubResult[] = [{ label: p.name, description: p.description, keywords: p.author }];
+        // Each opens the plugin's page, where its name heads the page and its fields are rows.
+        const items: SubResult[] = [{ label: displayName(p, locale), description: displayDescription(p, locale), keywords: p.author, pluginId: p.id }];
         if (p.settingsSchema) {
           for (const schema of Object.values(p.settingsSchema)) {
             items.push({
-              label: schema.label,
-              description: schema.description,
+              label: tr(p, schema.label),
+              description: tr(p, schema.description) || undefined,
               pluginId: p.id,
             });
           }
@@ -457,33 +488,17 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       ];
     }
     return { tabSearchHaystacks: haystacks, tabSubResults: subs };
-  }, [messages, installedPlugins, installedThemes, sidebarAppsList, archiveActionEnabled, appName, touchScreen, mountainViewLayout, multiAccount]);
+  }, [messages, installedPlugins, installedThemes, sidebarAppsList, archiveActionEnabled, appName, touchScreen, mountainViewLayout, multiAccount, messagePopouts, calendarShown, requireTlsOffered, locale]);
 
   // Sidebar resize state
-  const [settingsSidebarWidth, setSettingsSidebarWidth] = useState(() => {
-    try { const v = localStorage.getItem('settings-sidebar-width'); return v ? Number(v) : 256; } catch { return 256; }
-  });
-  const [isResizing, setIsResizing] = useState(false);
-  const dragStartWidth = useRef(256);
+  const sidebarPane = usePaneWidth('settings-sidebar-width', { initial: 256, min: 180, max: 400 });
   // The phone's page list keeps its place while a page is open on top of it.
   const mobileListScrollTop = useRef(0);
   const attachMobileList = useCallback((el: HTMLElement | null) => {
     if (el) el.scrollTop = mobileListScrollTop.current;
   }, []);
 
-  // Check auth on mount – skip when already authenticated so that navigating
-  // between routes doesn't retrigger checkAuth's transient `{ client: null,
-  // isLoading: true }` reset, which was flashing the spinner on every nav.
-  useEffect(() => {
-    const state = useAuthStore.getState();
-    if (state.isAuthenticated && state.client) {
-      setInitialCheckDone(true);
-      return;
-    }
-    checkAuth().finally(() => {
-      setInitialCheckDone(true);
-    });
-  }, [checkAuth]);
+  useAuthGate();
 
   // Listen for tab change events from child components (with legacy
   // migration). The detail is a tab id, or `{ tab, section }` to land on one
@@ -540,12 +555,6 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   // leaks into the next visit or another session.
   useEffect(() => () => clearManagedAccount(), [clearManagedAccount]);
 
-  useEffect(() => {
-    if (initialCheckDone && !isAuthenticated && !authLoading) {
-      saveRedirectAfterLogin();
-      redirectToLogin();
-    }
-  }, [initialCheckDone, isAuthenticated, authLoading]);
 
   // Sync the mobile submenu view with browser history so the system back
   // button (or gesture) returns to the settings list before exiting /settings.
@@ -589,17 +598,6 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
     if (pendingHighlight.tab !== activeTab) return;
     if (typeof window === 'undefined') return;
 
-    // For plugin-setting sub-results, ask the plugins tab to expand the
-    // matching card so the field becomes part of the DOM. Dispatched here
-    // (not in the click handler) because PluginsSettings only mounts after
-    // the tab switches, and its listener registers in its own useEffect -
-    // child effects run before parent effects, so by the time we get here
-    // the listener is guaranteed to be in place.
-    if (pendingHighlight.pluginId) {
-      window.dispatchEvent(
-        new CustomEvent('settings-plugin-expand', { detail: { pluginId: pendingHighlight.pluginId } })
-      );
-    }
     // Collapsed lists (the theme gallery) open when the result is inside them,
     // and an advanced row shows by itself, the Advanced switch left as it is
     // (settings-p3-7). Only a row known to be advanced: any other stays as it is.
@@ -782,18 +780,30 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
     // with both gets the page entry only, with the section on its page.
     ...pluginPageOffers.map((offer): TabDef => ({
       id: `${PLUGIN_PAGE_PREFIX}${offer.pluginId}` as PluginPageTabId,
-      label: getActivePlugin(offer.pluginId)?.plugin.name || offer.pluginId,
+      label: pluginTabLabel(offer.pluginId),
       icon: Puzzle,
       group: 'apps',
       sub: true,
     })),
     ...pluginSettingsOffers.filter((offer) => !pluginPageIds.has(offer.pluginId)).map((offer): TabDef => ({
       id: `plugin:${offer.pluginId}` as PluginTabId,
-      label: getActivePlugin(offer.pluginId)?.plugin.name ?? offer.pluginId,
+      label: pluginTabLabel(offer.pluginId),
       icon: Puzzle,
       group: 'apps',
       sub: true,
     })),
+    // Every other installed plugin has a page too (its settings, details and
+    // Remove), opened from its row on Add-ons; it shows in the list while open.
+    ...(isFeatureEnabled('pluginsEnabled') ? installedPlugins : [])
+      .filter((plugin) => !pluginPageIds.has(plugin.id) && !pluginSectionIds.has(plugin.id))
+      .map((plugin): TabDef => ({
+        id: `plugin:${plugin.id}` as PluginTabId,
+        label: displayName(plugin, locale),
+        icon: Puzzle,
+        group: 'apps',
+        sub: true,
+        hidden: true,
+      })),
 
     // After a rule at the end, with no heading.
     { id: 'backup', label: tRoot(settingsTabLabelKey('backup')), icon: tabIcons.backup, group: 'bottom' },
@@ -826,8 +836,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   // Troubleshooting is in the list only with "Show advanced settings" on, while
   // it is open, or when a search finds it: its rows are for when something
   // goes wrong, and a result or link still opens them.
-  const listedTabs = visibleTabs.filter((tab) => !ADVANCED_ONLY_TABS.has(tab.id as Tab)
-    || showAdvancedSettings || !!trimmedQuery || tab.id === activeTab);
+  const listedTabs = visibleTabs.filter((tab) => (!ADVANCED_ONLY_TABS.has(tab.id as Tab)
+    || showAdvancedSettings || !!trimmedQuery || tab.id === activeTab)
+    && (!tab.hidden || tab.id === activeTab));
 
   // Group tabs by category. Only Mail and Apps carry a heading.
   const groupedTabs = tabGroupOrder
@@ -903,7 +914,11 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
     }
   };
 
-  const handleSubResultSelect = (tabId: SettingsTabId, sub: SubResult) => {
+  const handleSubResultSelect = (resultTab: SettingsTabId, sub: SubResult) => {
+    // A plugin's name or setting opens the plugin's page.
+    const tabId: SettingsTabId = sub.pluginId
+      ? (pluginPageIds.has(sub.pluginId) ? `${PLUGIN_PAGE_PREFIX}${sub.pluginId}` as PluginPageTabId : `plugin:${sub.pluginId}` as PluginTabId)
+      : resultTab;
     handleTabSelect(tabId);
     setPendingHighlight({ tab: tabId, label: sub.label, pluginId: sub.pluginId, advanced: sub.advanced });
   };
@@ -916,6 +931,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
     tSidebar('settings'),
     visibleTabs.map((tab) => ({
       id: `go-${tab.id}`,
+      kind: 'place' as const,
       label: APP_SETTINGS_TABS.has(tab.id)
         ? tPalette('go_to_settings_page', { name: tab.label })
         : tPalette('go_to', { name: tab.label }),
@@ -1001,26 +1017,17 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       {effectiveActiveTab === 'desktop' && <DesktopAppSettings />}
       {effectiveActiveTab === 'troubleshooting' && <TroubleshootingSettings />}
       {effectiveActiveTab === 'about' && <AboutSettings />}
+      {/* A plugin's page: its switch, its settings and its own settings section. */}
       {effectiveActiveTab.startsWith('plugin:') && (
-        <PluginIframeSlot
-          key={effectiveActiveTab}
-          pluginId={effectiveActiveTab.slice('plugin:'.length)}
-          slot="settings-section"
-        />
+        <PluginSettingsPage key={effectiveActiveTab} pluginId={effectiveActiveTab.slice('plugin:'.length)} />
       )}
       {effectiveActiveTab.startsWith(PLUGIN_PAGE_PREFIX) && (
         <>
-          {/* The plugin's settings-section, on its page rather than as a
-              second entry with the same name. */}
-          {pluginSectionIds.has(effectiveActiveTab.slice(PLUGIN_PAGE_PREFIX.length)) && (
-            <div className="max-w-3xl mb-6" data-plugin-slot="settings-section">
-              <PluginIframeSlot
-                key={`${effectiveActiveTab}:section`}
-                pluginId={effectiveActiveTab.slice(PLUGIN_PAGE_PREFIX.length)}
-                slot="settings-section"
-              />
-            </div>
-          )}
+          {/* The same, on top of the plugin's full-width page rather than as
+              a second entry with the same name. */}
+          <div className="max-w-3xl mb-8">
+            <PluginSettingsPage key={`${effectiveActiveTab}:settings`} pluginId={effectiveActiveTab.slice(PLUGIN_PAGE_PREFIX.length)} />
+          </div>
           <div className="w-full" data-plugin-slot="settings-page">
             <PluginIframeSlot
               key={effectiveActiveTab}
@@ -1048,7 +1055,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           </div>
 
           {/* A key per page: a page opens at its top, not at the scroll offset of the one before. */}
-          <AppMain key={effectiveActiveTab} embedded={isEmbedded} label={activeTabLabel} className="flex-1 overflow-y-auto p-4">
+          <AppMain key={effectiveActiveTab} embedded={isEmbedded} label={activeTabLabel} className="relative flex-1 overflow-y-auto p-4">
             {renderTabContent()}
           </AppMain>
 
@@ -1086,7 +1093,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           onScroll={(e) => { mobileListScrollTop.current = e.currentTarget.scrollTop; }}
           embedded={isEmbedded}
           label={t('title')}
-          className="flex-1 overflow-y-auto"
+          className="relative flex-1 overflow-y-auto"
           data-tour="settings-tabs"
         >
           <div className="px-4 pt-3 pb-1">
@@ -1185,7 +1192,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
 
   // Desktop layout
   const settingsMain = (
-      <AppMain key={effectiveActiveTab} ref={attachContentScroll as (el: HTMLElement | null) => void} embedded={isEmbedded} label={activeTabLabel} className="flex-1 overflow-y-auto">
+      <AppMain key={effectiveActiveTab} ref={attachContentScroll as (el: HTMLElement | null) => void} embedded={isEmbedded} label={activeTabLabel} className="relative flex-1 overflow-y-auto">
         <div className={effectiveActiveTab.startsWith(PLUGIN_PAGE_PREFIX) ? "px-6 py-6" : "max-w-3xl mx-auto px-6 py-6"}>
           {/* The page's heading for screen readers; the sidebar shows which
               page is open (the phone header has a visible one). */}
@@ -1224,7 +1231,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       )}
 
       {inlineApp && (
-        <InlineAppView apps={loadedApps} activeAppId={inlineApp!.id} onClose={closeInlineApp} className="flex-1" />
+        <InlineAppView app={inlineApp} onClose={closeInlineApp} className="flex-1" />
       )}
       {!inlineApp && (
       <>
@@ -1234,9 +1241,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           "border-e border-border bg-secondary flex flex-col",
           // A compact desktop keeps more of its width for the page.
           "max-lg:max-w-52",
-          !isResizing && "transition-[width] duration-300"
+          !sidebarPane.isResizing && "transition-[width] duration-300"
         )}
-        style={{ width: `${settingsSidebarWidth}px` }}
+        style={{ width: `${sidebarPane.width}px` }}
       >
         {!proInterface && (
           // Same h-14 box as the mail sidebar's account switcher, so the apps line up.
@@ -1255,7 +1262,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           </div>
         )}
 
-        <nav aria-label={t('title')} className="flex-1 overflow-y-auto py-2" data-tour="settings-tabs">
+        <nav aria-label={t('title')} className="flex-1 overflow-y-auto py-2" data-tour="settings-tabs" data-page-list="">
           <div className="px-3 pt-1 pb-1">
             <ToolbarSearch
               ref={searchFieldRef}
@@ -1336,16 +1343,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
 
       <ResizeHandle
         pane="sidebar"
-        value={settingsSidebarWidth}
-        min={180}
-        max={400}
-        onResizeStart={() => { dragStartWidth.current = settingsSidebarWidth; setIsResizing(true); }}
-        onResize={(delta) => setSettingsSidebarWidth(Math.max(180, Math.min(400, dragStartWidth.current + delta)))}
-        onResizeEnd={() => {
-          setIsResizing(false);
-          localStorage.setItem('settings-sidebar-width', String(settingsSidebarWidth));
-        }}
-        onDoubleClick={() => { setSettingsSidebarWidth(256); localStorage.setItem('settings-sidebar-width', '256'); }}
+        {...sidebarPane.handleProps}
       />
 
       {/* The page under a row with its name and the plugin side panel's

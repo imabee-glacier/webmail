@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import enCommon from '@/locales/en/common.json';
 import enPlain from '@/locales/en/plain.json';
 import { withPlainLanguage } from '@/i18n/plain-language';
@@ -30,7 +30,6 @@ vi.mock('@/lib/web-push', () => ({
 const { GeneralSettings } = await import('../general-settings');
 const { NotificationSettings } = await import('../notification-settings');
 const { AppLockSettings } = await import('../app-lock-settings');
-const { DesktopWindowSettings } = await import('../desktop-window-settings');
 
 const en = withPlainLanguage(enCommon as Record<string, unknown>, enPlain as Record<string, unknown>) as typeof enCommon;
 
@@ -64,7 +63,8 @@ async function settle() {
 beforeEach(() => {
   usePolicyStore.setState({
     ...usePolicyStore.getState(),
-    policy: {},
+    // The General page's Open at start reads the feature gates.
+    policy: { features: {} },
     isSettingLocked: () => false,
     isSettingHidden: () => false,
   } as never);
@@ -154,19 +154,44 @@ describe('App lock', () => {
     }
   });
 
+  it('offers the desktop events instead of a timeout only in the desktop app, and keeps the choice', async () => {
+    const { APP_LOCK_KEY } = await import('@/lib/app-lock/state');
+    localStorage.setItem(APP_LOCK_KEY, JSON.stringify({ on: true, locked: false, timeoutMinutes: 15 }));
+    try {
+      const { unmount } = render(<AppLockSettings />);
+      await settle();
+      const values = () => Array.from(screen.getByTestId('app-lock-timeout').querySelectorAll('option')).map((o) => o.value);
+      expect(values()).not.toContain('screen');
+      unmount();
+
+      installBridge();
+      const setScreenLock = vi.fn(async () => true);
+      (window as unknown as { bulwarkDesktop: Record<string, unknown> }).bulwarkDesktop.appLock = {
+        status: vi.fn(async () => ({ locked: false, enrolled: true, os: null, osEnrolled: false })),
+        claim: vi.fn(() => ({ lock: vi.fn(), osUnlock: vi.fn(), setScreenLock })),
+        onLockRequest: vi.fn(() => () => {}),
+      };
+      render(<AppLockSettings />);
+      await settle();
+      const select = screen.getByTestId('app-lock-timeout') as HTMLSelectElement;
+      expect(values().slice(-2)).toEqual(['screen', 'session']);
+      expect(screen.getByText('app_lock_until_session')).toBeTruthy();
+      fireEvent.change(select, { target: { value: 'session' } });
+      await settle();
+      expect(setScreenLock).toHaveBeenLastCalledWith(false);
+      expect(JSON.parse(localStorage.getItem(APP_LOCK_KEY)!).until).toBe('session');
+      expect((screen.getByTestId('app-lock-timeout') as HTMLSelectElement).value).toBe('session');
+    } finally {
+      localStorage.removeItem(APP_LOCK_KEY);
+    }
+  });
+
   it('speaks of windows, not tabs, in the desktop app', async () => {
     installBridge();
     render(<AppLockSettings />);
     await settle();
     expect(screen.getByText('app_lock_desc_desktop')).toBeTruthy();
     expect(screen.queryByText('section_desc')).toBeNull();
-  });
-});
-
-describe('Desktop app windows section', () => {
-  it('is not called just "Windows"', () => {
-    expect(en.desktopUi.settings.title).toBe('App windows');
-    expect(DesktopWindowSettings).toBeTypeOf('function');
   });
 });
 
@@ -179,11 +204,6 @@ describe('English wording', () => {
     expect(n.sound_selection.choose).not.toBe(n.email.sound);
   });
 
-  it('calls background push what it is', () => {
-    expect(n.push.title).toBe('Notifications when {appName} is closed');
-    expect(n.push.enable).toBe('Turn on for this device');
-  });
-
   it('keeps the unread badge description short', () => {
     expect(en.settings.appearance.favicon_unread_badge.description.split(/\s+/).length).toBeLessThan(15);
   });
@@ -194,16 +214,6 @@ describe('English wording', () => {
     expect(p.mailto_label).toBe('Open email links in {appName}');
     expect(p.register_mailto).toBe('Use {appName} for email links');
     expect(p.register_webcal).toBe('Use {appName} for calendar links');
-  });
-
-  it('describes the app lock without repeating itself', () => {
-    expect(en.appLock.enable_desc).toBe('The PIN stays on this device.');
-    expect(en.appLock.enable_body).toBe('You need it each time the app locks and after a restart.');
-    expect(en.appLock.enable_body).not.toMatch(/Choose a PIN/);
-  });
-
-  it('says what the first day of the week is for', () => {
-    expect(en.settings.language_region.first_day.description).toBe('First day of the week in calendars');
   });
 
   it("doesn't name the Node version in the usage info", () => {

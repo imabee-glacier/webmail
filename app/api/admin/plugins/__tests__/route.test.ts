@@ -39,8 +39,11 @@ vi.mock('@/lib/admin/plugin-registry', () => ({
 }));
 vi.mock('@/lib/admin/plugin-config', () => ({
   deletePluginConfig: vi.fn(async (id: string) => { removedConfig.push(id); }),
+  sealPluginSecrets: vi.fn(async () => {}),
 }));
 vi.mock('@/lib/admin/plugin-dev', () => ({ listDevPlugins: vi.fn(async () => []) }));
+const sweptCredentials: string[] = [];
+vi.mock('@/lib/plugin-secrets/vault', () => ({ forgetPluginForAllUsers: vi.fn(async (id: string) => { sweptCredentials.push(id); return 1; }) }));
 vi.mock('@/lib/admin/csp-frame-origins', async (orig) => ({
   ...(await orig<typeof import('@/lib/admin/csp-frame-origins')>()),
   invalidateFrameOriginsCache: vi.fn(),
@@ -154,5 +157,7 @@ describe('re-uploading and deleting', () => {
     expect(res.status).toBe(200);
     expect(removedConfig).toEqual(['demo-plugin']);
     expect(policy.forceEnabledPlugins).toEqual(['other']);
+    // Every user's connected accounts for it, also of users who don't come back.
+    expect(sweptCredentials).toEqual(['demo-plugin']);
   });
 });

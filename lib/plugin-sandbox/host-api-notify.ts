@@ -15,6 +15,7 @@ import { readObject, readString, withinRate } from './host-api-input';
 import { recordNotification } from '@/stores/notification-center-store';
 import { credentialOverview } from './connect-dialog';
 import { useSettingsStore } from '@/stores/settings-store';
+import { displayName } from './plugin-display';
 
 export const MAX_NOTIFICATION_TITLE = 120;
 export const MAX_NOTIFICATION_BODY = 300;
@@ -23,8 +24,15 @@ export const MAX_NOTIFICATION_ACTION_LABEL = 40;
 const MAX_ACTION_URL = 2048;
 const TAG_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 
+/** Marks and controls that change the direction of the text around them. */
+const DIRECTION_MARKS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * A plugin's text as one line the host can show: line breaks and other
+ * control characters become spaces, direction marks go.
+ */
 // eslint-disable-next-line no-control-regex -- line breaks and other control characters become spaces
-const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+export const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(DIRECTION_MARKS, '').trim();
 
 /**
  * Show a notification from a plugin. Resolves to 'system' when the browser
@@ -53,7 +61,7 @@ export async function doNotificationsShow(plugin: InstalledPlugin, input: unknow
     throw new Error(`${method}: action.url must be on a server the plugin talks to (its httpOrigins or a proxy credential's server)`);
   }
 
-  const source = plugin.name || plugin.id;
+  const source = displayName(plugin) || plugin.id;
   // Also listed in the app's notification panel (the bell), where a click
   // reaches the plugin the same way as a click on the system notification.
   recordNotification({ level: 'info', title, body, pluginId: plugin.id, pluginName: source, ...(tag ? { tag } : {}), ...(action ? { action } : {}) });
@@ -78,8 +86,12 @@ export async function doNotificationsShow(plugin: InstalledPlugin, input: unknow
       // service worker; the toast below still tells the user.
     }
   }
+  // Named in the toast's own source line, and in turn with other plugins' toasts nobody asked for.
   appToast.info(title, {
-    message: body ? `${body} (${source})` : source,
+    ...(body ? { message: body } : {}),
+    pluginId: plugin.id,
+    pluginName: source,
+    unprompted: true,
     ...(action ? { action: { label: action.label, onClick: () => openNotificationLink(action.url) } } : {}),
   });
   return 'toast';

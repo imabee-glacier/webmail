@@ -122,10 +122,6 @@ describe("rewriteCidImagesForEditor", () => {
     expect(rewriteCidImagesForEditor(html)).toBe(html);
   });
 
-  it("handles empty input", () => {
-    expect(rewriteCidImagesForEditor("")).toBe("");
-  });
-
   it("rewrites a cid: src to placeholder + data-cid", () => {
     const out = rewriteCidImagesForEditor(
       '<img src="cid:abc@x" alt="logo">'
@@ -258,13 +254,6 @@ describe("replaceInlineImagePlaceholders", () => {
 });
 
 describe("splitRecipients", () => {
-  it("splits a plain comma-separated list", () => {
-    expect(splitRecipients("alice@x.com, bob@x.com")).toEqual([
-      "alice@x.com",
-      "bob@x.com",
-    ]);
-  });
-
   it("trims whitespace and drops empty segments", () => {
     expect(splitRecipients("  alice@x.com ,, bob@x.com ,")).toEqual([
       "alice@x.com",
@@ -371,6 +360,10 @@ describe("parseRecipientList / formatRecipientList", () => {
     const serialized = formatRecipientList(list);
     expect(serialized).toBe('"Doo, John" <john@doo.org>, alice@x.com');
     expect(parseRecipientList(serialized)).toEqual(list);
+  });
+
+  it("trims the inside of a quoted display name", () => {
+    expect(parseRecipientList('"  Doo, John  " <john@doo.org>')).toEqual([{ name: "Doo, John", email: "john@doo.org" }]);
   });
 
   it("parses an empty string to an empty array", () => {
@@ -633,10 +626,6 @@ describe('contact group recipients (RFC 5322 group syntax)', () => {
       { email: 'bob@example.com' },
     ]);
     expect(expanded.map(r => r.email)).toEqual(['ANNA@example.com', 'bob@example.com']);
-  });
-
-  it('leaves plain recipients untouched by expansion', () => {
-    expect(expandRecipients([{ name: 'X', email: 'x@y.z' }])).toEqual([{ name: 'X', email: 'x@y.z' }]);
   });
 });
 

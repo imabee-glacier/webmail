@@ -1,107 +1,109 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import { ChevronDown, ChevronUp } from "@/components/icons";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
+import { formatDate } from "@/lib/date-format";
 
-/**
- * Below this reading-pane height a docked reply can't share the pane with
- * the message: an 800×600 window or a 1366×768 laptop at 150 % left two
- * lines to type in and none of the message (compose-p2-4).
- */
-export const DOCK_SHARE_MIN_PANE = 700;
-/** Lines of the message's text, at least, above a docked reply (about five). */
-export const DOCK_MIN_BODY_SHOWN = 100;
-/** The compact composer's own height: To, three lines, the bottom bar. A dock can't be lower. */
-export const DOCK_MIN_HEIGHT = 240;
-
-/**
- * How the reply docked under its message takes the reading pane
- * (mail-p2-2, compose-p2-4).
- *
- * - A tall pane: the reply starts as high as its content (the compact
- *   composer: To, a few lines, the bottom bar) and grows with the text up to
- *   half the pane, so the message stays readable above it.
- * - A short pane: the reply takes the pane, with "Show the message" to fold it
- *   to a bar and read the message, and back.
- */
-export function dockLayout(
-  paneHeight: number,
-  /** Above the message's text: the reader's toolbar and subject, the sender, the attachment cards. */
-  aboveBody = 0,
-): { mode: 'share' | 'takeover'; maxHeight?: number } {
-  if (paneHeight > 0 && paneHeight < DOCK_SHARE_MIN_PANE) return { mode: 'takeover' };
-  if (paneHeight <= 0) return { mode: 'share' };
-  const half = Math.round(paneHeight / 2);
-  // Some of the text stays above the reply: attachment cards took all of
-  // what half the pane left at 1366×768 and 125 % (compose-p3-7).
-  const room = paneHeight - aboveBody - DOCK_MIN_BODY_SHOWN;
-  if (aboveBody > 0 && room < half) {
-    return room >= DOCK_MIN_HEIGHT ? { mode: 'share', maxHeight: room } : { mode: 'takeover' };
-  }
-  return { mode: 'share', maxHeight: half };
+/** The message a docked reply answers, as its folded line shows it. */
+export interface DockedMessage {
+  /** Who wrote it: the name, or the address without one. */
+  sender: string;
+  /** Its first words, or its subject when there are none. */
+  text: string;
+  receivedAt?: string | null;
 }
 
-export function ReplyDock({ children }: { children: ReactNode }) {
+/**
+ * A reply or forward opened under its message takes the reading pane below
+ * the reader's toolbar and subject (compose-12). The message folds to one
+ * line, who wrote it, its first words and when, which opens the message
+ * again; the reply then folds to a bar at the pane's foot that brings it
+ * back. The composer stays mounted all along, with its text and its undo
+ * history. Sending or discarding the reply closes the dock, and the message
+ * is back as it was.
+ *
+ * Before, the reply shared the pane with the message, 60 % to 40 % behind a
+ * divider, and both were cut short (mail-p2-2, compose-p2-4, inline-reply).
+ */
+export function ReplyDock({ message, children }: { message: DockedMessage; children: ReactNode }) {
   const t = useTranslations("mail_p2_conv");
   const ref = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const [paneHeight, setPaneHeight] = useState(0);
-  // The reader's toolbar and subject above its scrolling part: they stay.
+  // The reader's toolbar and subject above its scrolling part: they stay in sight.
   const [readerChrome, setReaderChrome] = useState(0);
-  // What comes before the message's text in the scrolling part: the sender, the attachment cards.
-  const [beforeBody, setBeforeBody] = useState(0);
   const [showMessage, setShowMessage] = useState(false);
+  // The line and the bar swap places: the focus follows to the one now shown.
+  const toggled = useRef(false);
 
   useLayoutEffect(() => {
     const pane = ref.current?.parentElement;
     if (!pane) return;
-    const scroll = pane.querySelector<HTMLElement>("[data-reader-scroll]");
-    const body = scroll?.querySelector<HTMLElement>("[data-reader-body]") ?? null;
     const measure = () => {
       const paneBox = pane.getBoundingClientRect();
       setPaneHeight(Math.round(paneBox.height));
-      const scrollTop = scroll ? scroll.getBoundingClientRect().top : paneBox.top;
-      setReaderChrome(scroll ? Math.max(0, Math.round(scrollTop - paneBox.top)) : 0);
-      setBeforeBody(scroll && body ? Math.max(0, Math.round(body.getBoundingClientRect().top - scrollTop + scroll.scrollTop)) : 0);
+      const scroll = pane.querySelector<HTMLElement>("[data-reader-scroll]");
+      setReaderChrome(scroll ? Math.max(0, Math.round(scroll.getBoundingClientRect().top - paneBox.top)) : 0);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
     ro.observe(pane);
-    // The attachment cards and the sender load after the dock opens.
-    if (scroll?.firstElementChild) ro.observe(scroll.firstElementChild);
     return () => ro.disconnect();
   }, []);
 
-  const layout = dockLayout(paneHeight, beforeBody > 0 ? readerChrome + beforeBody : 0);
-  const takeover = layout.mode === "takeover";
-  const folded = takeover && showMessage;
+  useEffect(() => {
+    if (!toggled.current) return;
+    toggled.current = false;
+    toggleRef.current?.focus();
+  }, [showMessage]);
+
+  const toggle = () => {
+    toggled.current = true;
+    setShowMessage((shown) => !shown);
+  };
+  const date = message.receivedAt ? formatDate(message.receivedAt) : "";
 
   return (
     <div
       ref={ref}
       data-reply-dock=""
-      data-dock-mode={layout.mode}
-      className="flex min-h-0 shrink-0 flex-col border-t border-border bg-background"
-      style={takeover
-        ? (folded ? undefined : { height: Math.max(paneHeight - readerChrome, 0) })
-        : { maxHeight: layout.maxHeight ?? "50%" }}
+      data-dock-message-shown={showMessage ? "" : undefined}
+      className="relative flex min-h-0 shrink-0 flex-col border-t border-border bg-background"
+      style={showMessage ? undefined : { height: Math.max(paneHeight - readerChrome, 0) }}
     >
-      {takeover && (
+      {showMessage ? (
         <button
+          ref={toggleRef}
           type="button"
-          onClick={() => setShowMessage((v) => !v)}
-          aria-expanded={showMessage}
-          data-dock-show-message=""
-          className="flex shrink-0 items-center justify-center gap-1.5 border-b border-border px-4 py-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+          onClick={toggle}
+          aria-expanded
+          data-dock-back=""
+          className="flex shrink-0 items-center gap-2 px-4 h-11 text-sm text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
         >
-          {showMessage ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
-          {showMessage ? t("back_to_reply") : t("show_message")}
+          <ChevronUp className="h-4 w-4 shrink-0" />
+          <span className="truncate">{t("back_to_reply")}</span>
+        </button>
+      ) : (
+        <button
+          ref={toggleRef}
+          type="button"
+          onClick={toggle}
+          aria-expanded={false}
+          title={t("show_message")}
+          data-dock-message=""
+          className="flex shrink-0 items-center gap-3 border-b border-border px-4 h-11 text-sm text-start hover:bg-muted transition-colors"
+        >
+          <span dir="auto" className="shrink-0 max-w-[40%] truncate font-semibold text-foreground">{message.sender}</span>
+          <span dir="auto" className="min-w-0 flex-1 truncate text-muted-foreground">{message.text}</span>
+          {date && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{date}</span>}
+          <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
         </button>
       )}
       {/* Folded, the composer stays mounted, with its text and its undo history. */}
-      <div className={cn("flex min-h-0 flex-1 flex-col", folded && "hidden")}>
+      <div className={cn("flex min-h-0 flex-1 flex-col", showMessage && "hidden")}>
         {children}
       </div>
     </div>

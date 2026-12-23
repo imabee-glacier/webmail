@@ -1,6 +1,6 @@
 import type { Calendar, CalendarEvent } from '@/lib/jmap/types';
 import { sanitizeOutgoingCalendarEventData } from '@/lib/calendar-event-normalization';
-import { generateUUID } from '@/lib/utils';
+import { generateUUID } from '@/lib/uuid';
 import { canCreateEventsIn } from '@/lib/calendar-editability';
 import { CALENDAR_COLORS } from '@/lib/shared-calendar-colors';
 
@@ -44,7 +44,8 @@ export function eventTargets(
 
 /**
  * Calendars a task can go into: task lists. A task list is a calendar that
- * holds only tasks, or one that holds tasks already (`holdingTasks`). An
+ * holds only tasks, one that holds tasks already (`holdingTasks`), or one
+ * made to take tasks that is still empty (`takesTasks`, #1595). An
  * account with neither keeps its default calendar, which is where both
  * Stalwarts put a task when nothing else is chosen; without it that account
  * couldn't take a task at all.
@@ -56,7 +57,7 @@ export function taskTargets(
 ): Calendar[] {
   const holding = new Set(options.holdingTasks ?? []);
   const writable = calendars.filter((c) => !c.isCompany && canCreateEventsIn(c, isSubscriptionCalendar));
-  const lists = writable.filter((c) => c.isTasksOnly || holding.has(c.id));
+  const lists = writable.filter((c) => c.isTasksOnly || c.takesTasks || holding.has(c.id));
   const covered = new Set(lists.map(calendarAccountKey));
   const fallbacks: Calendar[] = [];
   for (const cal of writable) {
@@ -138,11 +139,6 @@ export function preferredTarget(
     ?? mine[0]
     ?? targets.find((c) => c.isDefault)
     ?? targets[0];
-}
-
-/** The key `preferredTarget` remembers a pick under. */
-export function rememberKey(calendar: Pick<Calendar, 'localAccountId'>): string {
-  return calendarAccountKey(calendar);
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deliveryAddresses, findComposeIdentityId, findDraftIdentityId, findReplyIdentityId, resolveComposeAccountEmail, resolveReplyFrom } from '../reply-identity';
+import { deliveryAddresses, findComposeIdentityId, findDraftIdentityId, findReplyIdentityId, pickAutoFrom, resolveComposeAccountEmail, resolveReplyFrom, resolveSharedMailboxEmail } from '../reply-identity';
 import type { Identity } from '../jmap/types';
 
 const identities: Identity[] = [
@@ -322,5 +322,93 @@ describe('resolveComposeAccountEmail', () => {
     // Same call on an own folder keeps the primary identity.
     const own = resolveComposeAccountEmail(mailboxes, 'a-inbox', 'me@primary.example');
     expect(findComposeIdentityId(identities, own)).toBe('primary');
+  });
+});
+
+describe('pickAutoFrom', () => {
+  const base = {
+    composeIdentities: identities,
+    sourceIdentities: identities,
+    fromOtherAccount: false,
+    original: {},
+    autoSelectReplyIdentity: true,
+    matchMode: 'domain' as const,
+  };
+
+  it('starts a new message from the identity of the mailbox it was started in', () => {
+    expect(pickAutoFrom({ ...base, mode: 'compose', composeFromAccountEmail: 'harry@secondary.com', composerLoginEmail: 'harry@primary.com' }))
+      .toEqual({ kind: 'compose', identityId: 'secondary' });
+  });
+
+  it("leaves a new message from the login's own mailbox to the default identity", () => {
+    expect(pickAutoFrom({ ...base, mode: 'compose', composeFromAccountEmail: 'Harry@Primary.com', composerLoginEmail: 'harry@primary.com' }))
+      .toEqual({ kind: 'none' });
+    expect(pickAutoFrom({ ...base, mode: 'compose', composeFromAccountEmail: 'harry@secondary.com', autoSelectReplyIdentity: false }))
+      .toEqual({ kind: 'none' });
+  });
+
+  it('answers from the identity a message was sent to, and keeps sending as the sender of an own message', () => {
+    expect(pickAutoFrom({ ...base, mode: 'reply', original: { from: [{ email: 'bob@x.org' }], to: [{ email: 'harry@secondary.com' }] } }))
+      .toEqual({ kind: 'identity', identityId: 'secondary' });
+    expect(pickAutoFrom({ ...base, mode: 'reply', original: { from: [{ email: 'harry@secondary.com' }], to: [{ email: 'harry@primary.com' }] } }))
+      .toEqual({ kind: 'identity', identityId: 'secondary' });
+  });
+
+  it('writes a catch-all address into From for a reply, never for a forward or in exact mode', () => {
+    const original = { from: [{ email: 'bob@x.org' }], to: [{ email: 'sales@primary.com', name: 'Sales' }] };
+    expect(pickAutoFrom({ ...base, mode: 'reply', original }))
+      .toEqual({ kind: 'identity', identityId: 'primary', override: { email: 'sales@primary.com', name: 'Sales' } });
+    expect(pickAutoFrom({ ...base, mode: 'forward', original })).toEqual({ kind: 'default' });
+    expect(pickAutoFrom({ ...base, mode: 'reply', original, matchMode: 'exact' })).toEqual({ kind: 'default' });
+  });
+
+  it("waits for another account's identities, then falls back to its login identity", () => {
+    const original = { from: [{ email: 'bob@x.org' }], to: [{ email: 'list@else.org' }] };
+    expect(pickAutoFrom({ ...base, mode: 'reply', original, fromOtherAccount: true, sourceIdentities: [] })).toEqual({ kind: 'none' });
+    expect(pickAutoFrom({ ...base, mode: 'reply', original, fromOtherAccount: true, sourceLoginEmail: 'harry@secondary.com' }))
+      .toEqual({ kind: 'identity', identityId: 'secondary' });
+  });
+
+  // #2194: message sent by the user's personal address to a shared mailbox and
+  // opened in that shared mailbox replies from the shared mailbox, not as self-sent.
+  it('treats personal-to-shared message in a shared mailbox as incoming to the shared mailbox (#2194)', () => {
+    const original = { from: [{ email: 'harry@primary.com' }], to: [{ email: 'harry@secondary.com' }] };
+    expect(pickAutoFrom({
+      ...base,
+      mode: 'reply',
+      original,
+      selfSentEmails: ['harry@secondary.com'],
+      sharedMailboxEmail: 'harry@secondary.com',
+    })).toEqual({ kind: 'identity', identityId: 'secondary' });
+    // Replying to a message sent FROM the shared mailbox itself stays self-sent.
+    expect(pickAutoFrom({
+      ...base,
+      mode: 'reply',
+      original: { from: [{ email: 'harry@secondary.com' }], to: [{ email: 'bob@x.org' }] },
+      selfSentEmails: ['harry@secondary.com'],
+      sharedMailboxEmail: 'harry@secondary.com',
+    })).toEqual({ kind: 'identity', identityId: 'secondary' });
+  });
+});
+
+describe('resolveSharedMailboxEmail (#2194)', () => {
+  const mailboxes = [
+    { id: 'inbox', isShared: false, accountId: 'own', accountName: 'user@example.com' },
+    { id: 'sent', isShared: false, accountId: 'own', accountName: 'user@example.com' },
+    { id: 'grp:inbox', isShared: true, accountId: 'grp', accountName: 'group@example.com' },
+  ];
+
+  it('returns shared owner email from sourceAccountId, mailboxIds, or selected shared mailbox', () => {
+    expect(resolveSharedMailboxEmail(mailboxes, { email: { sourceAccountId: 'grp' }, selectedMailbox: 'inbox' }))
+      .toBe('group@example.com');
+    expect(resolveSharedMailboxEmail(mailboxes, { email: { mailboxIds: { 'grp:inbox': true } }, selectedMailbox: 'inbox' }))
+      .toBe('group@example.com');
+    expect(resolveSharedMailboxEmail(mailboxes, { selectedMailbox: 'grp:inbox' }))
+      .toBe('group@example.com');
+  });
+
+  it('returns undefined for personal folders like personal Sent', () => {
+    expect(resolveSharedMailboxEmail(mailboxes, { selectedMailbox: 'sent', email: { mailboxIds: { sent: true } } }))
+      .toBeUndefined();
   });
 });

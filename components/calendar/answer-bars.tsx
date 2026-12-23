@@ -7,27 +7,41 @@ import { useCalendarStore } from "@/stores/calendar-store";
 import type { IJMAPClient } from "@/lib/jmap/client-interface";
 import type { Calendar, CalendarEvent, CalendarParticipant, Principal } from "@/lib/jmap/types";
 import { accountOwnerOf, resolveAnswerTargets, type AccountOwner, type AnswerTarget, type AnswerView } from "@/lib/calendar-delegate";
+import { getUserParticipantId } from "@/lib/calendar-participants";
 import { RsvpButtons } from "./rsvp-buttons";
 
 type Status = CalendarParticipant["participationStatus"];
 
 const owners = new WeakMap<IJMAPClient, Map<string, Promise<Principal | null>>>();
 
-/** The principal behind a shared account, asked once per client. */
-function loadAccountOwner(client: IJMAPClient, accountId: string): Promise<Principal | null> {
+/**
+ * The principals behind shared accounts, each asked once per client. The ones
+ * not asked yet go out in one Principal/get: one request per account filled
+ * the server's parallel-request limit on a calendar with many shared accounts.
+ */
+function loadAccountOwners(client: IJMAPClient, accountIds: readonly string[]): Promise<Array<Principal | null>> {
   let cache = owners.get(client);
   if (!cache) {
     cache = new Map();
     owners.set(client, cache);
   }
-  let owner = cache.get(accountId);
-  if (!owner) {
-    owner = client.getAccountOwners
-      ? client.getAccountOwners([accountId]).then((found) => found[accountId] ?? null).catch(() => null)
-      : Promise.resolve(null);
-    cache.set(accountId, owner);
+  const missing = accountIds.filter((id, index) => !cache.has(id) && accountIds.indexOf(id) === index);
+  if (missing.length > 0) {
+    const asked = cache;
+    // A failed lookup is no answer: it shows the account name now and is asked again next time.
+    const found = client.getAccountOwners
+      ? client.getAccountOwners(missing, { throwOnError: true }).catch(() => {
+          for (const id of missing) asked.delete(id);
+          return {} as Record<string, Principal>;
+        })
+      : Promise.resolve({} as Record<string, Principal>);
+    for (const id of missing) cache.set(id, found.then((byId) => byId[id] ?? null));
   }
-  return owner;
+  return Promise.all(accountIds.map((id) => cache.get(id) ?? Promise.resolve(null)));
+}
+
+function loadAccountOwner(client: IJMAPClient, accountId: string): Promise<Principal | null> {
+  return loadAccountOwners(client, [accountId]).then(([owner]) => owner);
 }
 
 /**
@@ -66,18 +80,79 @@ export function useAnswerView(
   const sharedAccountId = calendar?.isShared ? calendar.accountId ?? null : null;
   const owner = useAccountOwner(client, sharedAccountId, calendar?.accountName);
 
+  return useMemo(
+    () => (event ? answerViewFor({ event, calendar, userEmails, canRsvpSelf, owner, events }) : { targets: [], note: null, answeredBy: null }),
+    [event, calendar, userEmails, canRsvpSelf, owner, events],
+  );
+}
+
+/** The answer bars of an event, with the store's events at hand (useAnswerView, the grid's answers). */
+export function answerViewFor({ event, calendar, userEmails, canRsvpSelf, owner, events }: {
+  event: CalendarEvent;
+  calendar: Calendar | null | undefined;
+  userEmails: string[];
+  canRsvpSelf: boolean;
+  owner: AccountOwner | null;
+  events: CalendarEvent[];
+}): AnswerView {
+  // The same occurrence in the user's own calendar: the store holds a
+  // series as its expanded occurrences.
+  const ownCopy = event.uid
+    ? events.find((e) => e.uid === event.uid && !e.isShared && e.id !== event.id && (e.recurrenceId ?? null) === (event.recurrenceId ?? null)) ?? null
+    : null;
+  return resolveAnswerTargets({ event, calendar, userEmails, canRsvpSelf, owner, ownCopy });
+}
+
+/**
+ * What the grid's menu and reply marker answer: the user's own invitation
+ * in their own calendars, the owner's (and the user's, when invited too)
+ * in a shared calendar whose owner is known, as the bars do (#1760).
+ */
+export function gridAnswerTargets(input: Parameters<typeof answerViewFor>[0]): AnswerTarget[] {
+  if (input.owner && input.calendar?.isShared) return answerViewFor(input).targets;
+  const { event, userEmails, canRsvpSelf } = input;
+  if (!canRsvpSelf) return [];
+  const participantId = getUserParticipantId(event, userEmails);
+  return participantId
+    ? [{ kind: "self", eventId: event.id, participantId, status: event.participants?.[participantId]?.participationStatus ?? null }]
+    : [];
+}
+
+/**
+ * The owners of the shared and group accounts among `calendars`, by account
+ * id, for the grid (#1760). Each is asked once per client, as for the bars.
+ */
+export function useAccountOwners(client: IJMAPClient | null, calendars: readonly Calendar[]): ReadonlyMap<string, AccountOwner> {
+  // Account id and name of each shared account, as one string so a new
+  // calendars array with the same accounts changes nothing.
+  const signature = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const calendar of calendars) {
+      if (calendar.isShared && calendar.accountId && !seen.has(calendar.accountId)) seen.set(calendar.accountId, calendar.accountName ?? "");
+    }
+    return [...seen].map(([id, name]) => `${id}\t${name}`).sort().join("\n");
+  }, [calendars]);
+  const [principals, setPrincipals] = useState<{ client: IJMAPClient; found: Record<string, Principal | null> } | null>(null);
+  useEffect(() => {
+    if (!client || !signature) return;
+    let cancelled = false;
+    const ids = signature.split("\n").map((line) => line.split("\t")[0]);
+    void loadAccountOwners(client, ids).then((found) => {
+      if (!cancelled) setPrincipals({ client, found: Object.fromEntries(ids.map((id, index) => [id, found[index]])) });
+    });
+    return () => { cancelled = true; };
+  }, [client, signature]);
   return useMemo(() => {
-    if (!event) return { targets: [], note: null, answeredBy: null };
-    // The same occurrence in the user's own calendar: the store holds a
-    // series as its expanded occurrences.
-    const ownCopy = event.uid
-      ? events.find((e) => e.uid === event.uid && !e.isShared && e.id !== event.id && (e.recurrenceId ?? null) === (event.recurrenceId ?? null)) ?? null
-      : null;
-    // Stalwart 1.0 lists principals:owner in every account; 0.16 never does.
-    const server016 = !!client && !!sharedAccountId
-      && !client.hasAccountCapability("urn:ietf:params:jmap:principals:owner", sharedAccountId);
-    return resolveAnswerTargets({ event, calendar, userEmails, canRsvpSelf, owner, ownCopy, server016 });
-  }, [event, calendar, userEmails, canRsvpSelf, sharedAccountId, owner, events, client]);
+    const owners = new Map<string, AccountOwner>();
+    if (!signature) return owners;
+    const found = principals && principals.client === client ? principals.found : {};
+    for (const line of signature.split("\n")) {
+      const [id, name] = line.split("\t");
+      const owner = accountOwnerOf(found[id] ?? null, name || undefined);
+      if (owner) owners.set(id, owner);
+    }
+    return owners;
+  }, [signature, principals, client]);
 }
 
 /**

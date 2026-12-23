@@ -1,28 +1,44 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef, useMemo, useId } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo, useId } from "react";
 import { useCloseBesideControls } from "@/hooks/use-close-beside-controls";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { TimeField } from "@/components/ui/time-field";
+import { DateField } from "@/components/ui/date-field";
+import { X, Trash2, Pencil, Repeat, Bell, Flag, Subtask, Mail, ExternalLink, CalendarDue } from "@/components/icons";
 import { IconButton } from "@/components/ui/icon-button";
-import { X, Trash2, CalendarDays, Bell, Flag } from "@/components/icons";
-import { format, parseISO } from "date-fns";
-
-import type { CalendarTask, Calendar, CalendarEventAlert } from "@/lib/jmap/types";
-import { withOwnAlertIds } from "@/lib/calendar-alerts";
-import { PluginSlot } from "@/components/plugins/plugin-slot";
-import { taskToView } from "@/lib/plugin-projection";
-import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { useConfirmDialog } from "@/hooks/use-confirm-dialog";
-import { taskTargets } from "@/lib/calendar-targets";
+import { parseISO } from "date-fns";
+import { formStart, formatDateInput, formatTimeInput } from "@/lib/calendar-event-form-values";
+import type { Calendar, CalendarEventAlert, CalendarTask } from "@/lib/jmap/types";
+import { withOwnAlertIds, offsetToAlertUnit } from "@/lib/calendar-alerts";
+import { RecurrenceEditor } from "./recurrence-editor";
+import {
+  displayNow,
+  getEffectiveTimeZone,
+  isValidTimeZone,
+  moveLocalDateTime,
+} from "@/lib/timezone";
+import { taskDueDisplayDate } from "@/lib/calendar-tasks";
 import { CalendarSelect } from "@/components/calendar/calendar-select";
 import { useAccountStore } from "@/stores/account-store";
+import { PluginSlot } from "@/components/plugins/plugin-slot";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { taskLinkEntries } from "@/lib/task-links";
+import { goInApp } from "@/lib/plugin-sandbox/page-navigation";
+import { findParentTask, subtaskRelatedTo } from "@/lib/task-subtasks";
+import { taskToView } from "@/lib/plugin-projection";
+import { useWritableTaskLists } from "./use-writable-task-lists";
 import { useTaskStore } from "@/stores/task-store";
 import { defaultTaskList } from "@/components/calendar/task-list-view";
+import { useEditorDiscard } from "@/components/calendar/use-editor-discard";
+import { useRecurrenceField, RecurrenceSelect, selectedRecurrenceRule } from "@/components/calendar/recurrence-field";
 
 interface TaskModalProps {
   task?: CalendarTask | null;
+  /** Default all-day due date when creating a task from a clicked calendar day. */
+  defaultDueDate?: Date;
   calendars: Calendar[];
   /** Resolving false keeps the form open (a plugin stopped the save). */
   onSave: (data: Partial<CalendarTask>) => void | boolean | Promise<void | boolean>;
@@ -33,6 +49,12 @@ interface TaskModalProps {
   isMobile?: boolean;
   /** Subscribed feeds are read-only: no tasks go there. */
   isSubscriptionCalendar?: (calendarId: string) => boolean;
+  /** A new task is made as a subtask of this one, in its list (#1048). */
+  parentTask?: CalendarTask | null;
+  /** "Add subtask…" on a task being edited: opens a new task under it. */
+  onAddSubtask?: (parent: CalendarTask) => void;
+  /** Focus the title input on mount (disabled when syncing an already-open panel from the store). */
+  autoFocus?: boolean;
 }
 
 type PriorityLevel = "none" | "high" | "medium" | "low";
@@ -45,6 +67,12 @@ function priorityToLevel(p: number): PriorityLevel {
   return "none";
 }
 
+/** Same LocalDateTime, where a bare date is its midnight. */
+function sameLocalDateTime(a: string, b: string): boolean {
+  const full = (s: string) => (s.length === 10 ? `${s}T00:00:00` : s);
+  return full(a) === full(b);
+}
+
 function levelToPriority(l: PriorityLevel): number {
   switch (l) {
     case "high": return 1;
@@ -54,8 +82,41 @@ function levelToPriority(l: PriorityLevel): number {
   }
 }
 
-export function TaskModal({
+function taskAlertPatch(task: CalendarTask | null | undefined, alertOption: AlertOption) {
+  const data: Partial<CalendarTask> = {};
+  // Merge into the existing map: the control edits the first alert
+  // (the one it displayed) and leaves any others untouched. (#504)
+  const merged: Record<string, CalendarEventAlert> = { ...(task?.alerts ?? {}) };
+  const editedKey = Object.keys(merged)[0] ?? "default-alert";
+  if (alertOption === "none") {
+    delete merged[editedKey];
+  } else {
+    const offset = alertOption === "at_time" ? "PT0S" : `-PT${alertOption}M`;
+    merged[editedKey] = {
+      "@type": "Alert",
+      // Before the task is due: RFC 8984 "end" of a Task is its due,
+      // TRIGGER;RELATED=END in iCalendar. "start" leaves a client
+      // without a reference when the task has no start.
+      trigger: { "@type": "OffsetTrigger", offset, relativeTo: "end" },
+      action: "display",
+      acknowledged: null,
+      relatedTo: null,
+    };
+  }
+  // A task that uses its calendar's default alerts turns them off:
+  // Stalwart 1.0 shows the defaults in `alerts` instead of the task's
+  // own while they are on, and drops alerts under the default ids.
+  const alerts = task?.useDefaultAlerts
+    ? withOwnAlertIds(Object.values(merged), Object.keys(task.alerts ?? {}))
+    : merged;
+  if (task?.useDefaultAlerts) data.useDefaultAlerts = false;
+  data.alerts = Object.keys(alerts).length > 0 ? alerts : null;
+  return data;
+}
+
+function useTaskFields({
   task,
+  defaultDueDate,
   calendars,
   onSave,
   onDelete,
@@ -63,6 +124,9 @@ export function TaskModal({
   onDirtyChange,
   isMobile = false,
   isSubscriptionCalendar,
+  parentTask,
+  onAddSubtask,
+  autoFocus = true,
 }: TaskModalProps) {
   const t = useTranslations("calendar");
   const tUx = useTranslations("ux_pim_calendar");
@@ -83,17 +147,30 @@ export function TaskModal({
   const activeLocalAccountId = useAccountStore((s) => s.activeAccountId);
   const tasks = useTaskStore((s) => s.tasks);
   const taskCalendarId = task ? Object.keys(task.calendarIds)[0] : undefined;
-  const writableCalendars = useMemo(() => taskTargets(calendars, isSubscriptionCalendar, {
-    holdingTasks: tasks.flatMap((x) => Object.keys(x.calendarIds ?? {})),
-  }), [calendars, isSubscriptionCalendar, tasks]);
+  const writableCalendars = useWritableTaskLists(calendars, tasks, isSubscriptionCalendar);
   // A new task goes to the first task-only list of the account on screen (pim-8).
-  const defaultCalendarId = defaultTaskList(writableCalendars, activeLocalAccountId)?.id ?? calendars[0]?.id ?? "";
+  // A new subtask goes into its parent's list.
+  const newParent = task ? null : parentTask ?? null;
+  const parentCalendarId = newParent ? Object.keys(newParent.calendarIds ?? {})[0] : undefined;
+  const defaultCalendarId = parentCalendarId ?? defaultTaskList(writableCalendars, activeLocalAccountId)?.id ?? calendars[0]?.id ?? "";
+  // The task this one is a subtask of: the one it is made under, or the one its relatedTo names.
+  const shownParent = useMemo(() => newParent ?? (task ? findParentTask(task, tasks) : null), [newParent, task, tasks]);
 
   const [title, setTitle] = useState(task?.title ?? "");
   const [description, setDescription] = useState(task?.description ?? "");
-  const [dueDate, setDueDate] = useState(task?.due ? format(parseISO(task.due), "yyyy-MM-dd") : "");
-  const [dueTime, setDueTime] = useState(task?.due && !task.showWithoutTime ? format(parseISO(task.due), "HH:mm") : "");
-  const [showTime, setShowTime] = useState(task?.due ? !task.showWithoutTime : false);
+  const links = useMemo(() => taskLinkEntries(task, typeof window === "undefined" ? "" : window.location.origin), [task]);
+  const [initialDue] = useState(() => {
+    const display = task ? taskDueDisplayDate(task) : (defaultDueDate ?? null);
+    return {
+      date: display ? formatDateInput(display) : "",
+      time: task && display && !task.showWithoutTime ? formatTimeInput(display) : "",
+      showTime: task?.due ? !task.showWithoutTime : false,
+      timeZone: getEffectiveTimeZone(),
+    };
+  });
+  const [dueDate, setDueDate] = useState(initialDue.date);
+  const [dueTime, setDueTime] = useState(initialDue.time);
+  const [showTime, setShowTime] = useState(initialDue.showTime);
   const [priority, setPriority] = useState<PriorityLevel>(priorityToLevel(task?.priority ?? 0));
   const [progress, setProgress] = useState<CalendarTask["progress"]>(task?.progress ?? "needs-action");
   const [calendarId, setCalendarId] = useState(() => {
@@ -102,19 +179,22 @@ export function TaskModal({
   });
   // A task already in a read-only calendar keeps it listed.
   const calendarOptions = calendars.filter((c) => c.id === calendarId || c.id === taskCalendarId || writableCalendars.includes(c));
+
+  const recurrenceField = useRecurrenceField(task?.recurrenceRules?.[0]);
+  const {
+    recurrence, customRule, recurrenceTouched,
+    showRecurrenceEditor, setShowRecurrenceEditor, handleRecurrenceEditorSave, handleRecurrenceEditorCancel,
+  } = recurrenceField;
   const [alertOption, setAlertOption] = useState<AlertOption>(() => {
     if (!task?.alerts) return "none";
     const first = Object.values(task.alerts)[0];
     if (!first || first.trigger["@type"] !== "OffsetTrigger") return "none";
-    const offset = first.trigger.offset;
-    if (offset === "PT0S") return "at_time";
-    const m = offset.match(/-?PT?(\d+)M$/);
-    if (m) return m[1] as AlertOption;
-    const h = offset.match(/-?PT?(\d+)H$/);
-    if (h) return String(parseInt(h[1]) * 60) as AlertOption;
-    const d = offset.match(/-?P(\d+)D/);
-    if (d) return String(parseInt(d[1]) * 1440) as AlertOption;
-    return "none";
+    // Only the simple, non-positive offsets the control can represent.
+    const parsed = offsetToAlertUnit(first.trigger.offset);
+    if (!parsed) return "none";
+    if (parsed.unit === "at_time") return "at_time";
+    const minutes = parsed.value * { minutes: 1, hours: 60, days: 1440, weeks: 10080 }[parsed.unit];
+    return [5, 15, 30, 60, 1440].includes(minutes) ? String(minutes) as AlertOption : "none";
   });
   // The control only shows the first alert (and only simple offset triggers),
   // so writing `alerts` back on every save silently dropped the others. Track
@@ -123,97 +203,131 @@ export function TaskModal({
   const [saving, setSaving] = useState(false);
 
   // A form with changes asks before X, Cancel or Escape drop them (R5).
-  const formState = JSON.stringify({ title, description, dueDate, dueTime, showTime, priority, progress, calendarId, alertOption });
+  const formState = JSON.stringify({ title, description, dueDate, dueTime, showTime, priority, progress, calendarId, alertOption, recurrence, customRule });
   const [initialForm] = useState(formState);
   const isDirty = formState !== initialForm;
-  useEffect(() => { onDirtyChange?.(isDirty); }, [isDirty, onDirtyChange]);
-  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
-  const { dialogProps: discardDialogProps, confirm: confirmDiscard } = useConfirmDialog();
-  const askingRef = useRef(false);
-  const requestClose = useCallback(() => {
-    if (!isDirty) { onClose(); return; }
-    if (askingRef.current) return;
-    askingRef.current = true;
-    void confirmDiscard({
-      title: t("discard.title"),
-      message: t("discard.message"),
-      confirmText: t("discard.confirm"),
-      cancelText: t("discard.keep"),
-      variant: "destructive",
-    }).then((ok) => {
-      askingRef.current = false;
-      if (ok) onClose();
-    });
-  }, [isDirty, onClose, confirmDiscard, t]);
+  const { requestClose, discardDialogProps } = useEditorDiscard(isDirty, onClose, onDirtyChange);
 
+  const autoFocusRef = useRef(autoFocus);
   useEffect(() => {
-    titleRef.current?.focus();
+    if (autoFocusRef.current) titleRef.current?.focus();
   }, []);
 
-  const handleSave = useCallback(async () => {
+  return {
+    task, onSave, onDelete, onClose, isMobile, onAddSubtask, t, tUx, tP2, tCommon, setHeader,
+    closeFirst, id, isEdit, titleRef, pluginTaskProps, writableCalendars, newParent, shownParent,
+    title, setTitle, description, setDescription, links, initialDue, dueDate, setDueDate, dueTime, setDueTime,
+    showTime, setShowTime, priority, setPriority, progress, setProgress, calendarId, setCalendarId,
+    calendarOptions, recurrenceField, recurrence, customRule, recurrenceTouched,
+    showRecurrenceEditor, setShowRecurrenceEditor, handleRecurrenceEditorSave,
+    handleRecurrenceEditorCancel, alertOption, setAlertOption, alertTouched, setAlertTouched,
+    saving, setSaving, requestClose, discardDialogProps,
+  };
+}
+
+type TaskForm = ReturnType<typeof useTaskFields>;
+
+function taskChanges(form: TaskForm) {
+  const {
+    task, isEdit, newParent, title, description, initialDue, dueDate, dueTime, showTime, priority, progress,
+    calendarId, recurrence, customRule, recurrenceTouched, alertOption, alertTouched,
+  } = form;
+
+  let due: string | null = null;
+  let showWithoutTime = true;
+  if (dueDate) {
+    if (showTime && dueTime) {
+      due = `${dueDate}T${dueTime}:00`;
+      showWithoutTime = false;
+    } else {
+      due = dueDate;
+      showWithoutTime = true;
+    }
+  }
+
+  // Keep the original LocalDateTime when the due fields were not edited.
+  // Otherwise translate the displayed wall clock back into the task's zone.
+  const dueChanged =
+    dueDate !== initialDue.date ||
+    dueTime !== initialDue.time ||
+    showTime !== initialDue.showTime;
+
+  if (task && !dueChanged) {
+    due = task.due ?? null;
+    showWithoutTime = task.showWithoutTime;
+  } else if (due && !showWithoutTime && isValidTimeZone(task?.timeZone)) {
+    due = moveLocalDateTime(due, initialDue.timeZone, task.timeZone);
+  }
+
+  const data: Partial<CalendarTask> = {
+    "@type": "Task",
+    title: title.trim(),
+    description: description.trim() || "",
+    due,
+    showWithoutTime,
+    priority: levelToPriority(priority),
+    progress,
+    calendarIds: { [calendarId]: true },
+  };
+  // A task being edited keeps the relatedTo it has, also other apps' links.
+  if (newParent) data.relatedTo = subtaskRelatedTo(newParent);
+
+  // A series repeats from its due date, or from its start when it has
+  // none; without either there is nothing to repeat from.
+  if (recurrenceTouched && (due || task?.start)) {
+    const rule = selectedRecurrenceRule(recurrence, customRule);
+    if (rule) {
+      data.recurrenceRules = [rule];
+    } else if (recurrence === "none" && task?.recurrenceRules?.length) {
+      data.recurrenceRules = null;
+      // Done or moved occurrences belong to the series that goes away.
+      if (task.recurrenceOverrides) data.recurrenceOverrides = null;
+    }
+
+    // An RRULE needs a DTSTART (RFC 5545). When making an existing task
+    // that has no start recurring, anchor start at due.
+    if (data.recurrenceRules?.length && !task?.start && due) {
+      data.start = due;
+    }
+  }
+
+  // A start anchored at the due date moves with it, so the task doesn't
+  // come to span the days between them, or start after it is due.
+  if (task?.start && task.due && due && data.start === undefined && sameLocalDateTime(task.start, task.due) && !sameLocalDateTime(due, task.due)) {
+    data.start = due;
+  }
+
+  if (alertTouched) Object.assign(data, taskAlertPatch(task, alertOption));
+
+  if (isEdit && task) {
+    data.id = task.id;
+  }
+  return data;
+}
+
+function useTaskActions(form: TaskForm) {
+  const {
+    onSave, onClose, title, setSaving, requestClose,
+  } = form;
+
+  const handleSave = async () => {
     if (!title.trim()) return;
+    const due = document.getElementById(`${form.id}-due`) as HTMLInputElement | null;
+    if (due && !due.checkValidity()) {
+      due.focus();
+      return;
+    }
     setSaving(true);
     try {
-      let due: string | null = null;
-      let showWithoutTime = true;
-      if (dueDate) {
-        if (showTime && dueTime) {
-          due = `${dueDate}T${dueTime}:00`;
-          showWithoutTime = false;
-        } else {
-          due = dueDate;
-          showWithoutTime = true;
-        }
-      }
-
-      const data: Partial<CalendarTask> = {
-        "@type": "Task",
-        title: title.trim(),
-        description: description.trim() || "",
-        due,
-        showWithoutTime,
-        priority: levelToPriority(priority),
-        progress,
-        calendarIds: { [calendarId]: true },
-      };
-
-      if (alertTouched) {
-        // Merge into the existing map: the control edits the first alert
-        // (the one it displayed) and leaves any others untouched. (#504)
-        const merged: Record<string, CalendarEventAlert> = { ...(task?.alerts ?? {}) };
-        const editedKey = Object.keys(merged)[0] ?? "default-alert";
-        if (alertOption === "none") {
-          delete merged[editedKey];
-        } else {
-          const offset = alertOption === "at_time" ? "PT0S" : `-PT${alertOption}M`;
-          merged[editedKey] = {
-            "@type": "Alert",
-            trigger: { "@type": "OffsetTrigger", offset, relativeTo: "start" },
-            action: "display",
-            acknowledged: null,
-            relatedTo: null,
-          };
-        }
-        // A task that uses its calendar's default alerts turns them off:
-        // Stalwart 1.0 shows the defaults in `alerts` instead of the task's
-        // own while they are on, and drops alerts under the default ids.
-        const alerts = task?.useDefaultAlerts
-          ? withOwnAlertIds(Object.values(merged), Object.keys(task.alerts ?? {}))
-          : merged;
-        if (task?.useDefaultAlerts) data.useDefaultAlerts = false;
-        data.alerts = Object.keys(alerts).length > 0 ? alerts : null;
-      }
-
-      if (isEdit && task) {
-        data.id = task.id;
-      }
-
-      if ((await onSave(data)) === false) return;
-      onClose();
+      if ((await onSave(taskChanges(form))) !== false) onClose();
     } finally {
       setSaving(false);
     }
-  }, [title, description, dueDate, dueTime, showTime, priority, progress, calendarId, alertOption, alertTouched, isEdit, task, onSave, onClose]);
+  };
+  const saveRef = useRef(handleSave);
+  useLayoutEffect(() => {
+    saveRef.current = handleSave;
+  });
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
@@ -222,9 +336,270 @@ export function TaskModal({
     }
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
-      handleSave();
+      // The due time field hands on its typed time on this Enter, and React
+      // renders it in a microtask queued before this one: save after that,
+      // not with the time from before it.
+      queueMicrotask(() => void saveRef.current());
     }
-  }, [requestClose, handleSave]);
+  }, [requestClose]);
+  return { handleSave, handleKeyDown };
+}
+
+function TaskDetails({ form }: { form: TaskForm }) {
+  const {
+    task, onAddSubtask, t, titleRef, writableCalendars, shownParent, title, setTitle, description,
+    setDescription, links,
+  } = form;
+  return (
+    <>
+      {shownParent && (
+        <p data-testid="task-parent" className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          <Subtask className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
+          <span className="truncate">{t("tasks.subtask_of", { title: shownParent.title || t("tasks.no_title") })}</span>
+        </p>
+      )}
+      {/* Title */}
+      <Input
+        ref={titleRef}
+        value={title}
+        onChange={(e) => setTitle(e.target.value)}
+        placeholder={t("tasks.title_placeholder")}
+        aria-label={t("tasks.title_placeholder")}
+        className="text-base font-medium"
+      />
+
+      {/* Description */}
+      <textarea
+        value={description}
+        onChange={(e) => setDescription(e.target.value)}
+        placeholder={t("tasks.description_placeholder")}
+        aria-label={t("form.description")}
+        rows={3}
+        className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-hidden resize-none"
+      />
+
+      {/* What the task links to: the message it was made from, a web page. */}
+      {links.length > 0 && (
+        <ul data-testid="task-links" className="space-y-1">
+          {links.map((link) => (
+            <li key={link.id} className="flex min-w-0 items-center gap-1.5 text-xs">
+              {link.mailPath
+                ? <Mail className="h-3.5 w-3.5 flex-shrink-0 text-muted-foreground" aria-hidden="true" />
+                : <ExternalLink className="h-3.5 w-3.5 flex-shrink-0 text-muted-foreground" aria-hidden="true" />}
+              <a
+                href={link.href}
+                {...(link.external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+                onClick={link.mailPath ? (e) => { e.preventDefault(); goInApp(link.mailPath as string, link.href); } : undefined}
+                className="truncate text-primary hover:underline underline-offset-2"
+              >
+                {link.label}
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {task && onAddSubtask && writableCalendars.some((c) => task.calendarIds?.[c.id]) && (
+        <Button variant="ghost" size="sm" className="-ms-2" onClick={() => onAddSubtask(task)} data-testid="task-add-subtask">
+          <Subtask className="h-4 w-4 me-1" aria-hidden="true" />
+          {t("tasks.add_subtask")}
+        </Button>
+      )}
+    </>
+  );
+}
+
+function TaskDates({ form }: { form: TaskForm }) {
+  const {
+    task, t, id, dueDate, setDueDate, dueTime, setDueTime, showTime, setShowTime, recurrenceField,
+    recurrence, customRule, showRecurrenceEditor, setShowRecurrenceEditor,
+    handleRecurrenceEditorSave, handleRecurrenceEditorCancel,
+  } = form;
+  return (
+    <>
+      {/* Due Date */}
+      <div className="space-y-2">
+        <label htmlFor={`${id}-due`} id={`${id}-due-label`} className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
+          <CalendarDue className="h-3.5 w-3.5" />
+          {t("tasks.due_date")}
+        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <DateField
+            id={`${id}-due`}
+            labelId={`${id}-due-label`}
+            pickerLabel={t("tasks.due_date")}
+            value={dueDate}
+            onChange={setDueDate}
+            className="w-[10.5rem]"
+            inputClassName="py-1.5"
+          />
+          {dueDate && (
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showTime}
+                onChange={(e) => {
+                  setShowTime(e.target.checked);
+                  // The field shows a time from the start, and that is the one saved.
+                  if (e.target.checked && !dueTime) setDueTime("09:00");
+                }}
+                className="rounded"
+              />
+              {t("tasks.include_time")}
+            </label>
+          )}
+          {showTime && (
+            <TimeField
+              aria-labelledby={`${id}-due-label`}
+              value={dueTime}
+              onChange={setDueTime}
+              className="w-28 rounded-md border border-input bg-background px-3 py-1.5 text-sm"
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Recurrence: a series repeats from its due date (or a start another app set). */}
+      {(dueDate || task?.start) && (
+        <div className="space-y-2">
+          <label htmlFor={`${id}-recurrence`} className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
+            <Repeat className="h-3.5 w-3.5" />
+            {t("recurrence.title")}
+          </label>
+          <div className="flex items-center gap-2">
+            <RecurrenceSelect
+              id={`${id}-recurrence`}
+              field={recurrenceField}
+              className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
+            />
+            {recurrence === "custom" && !showRecurrenceEditor && (
+              <button
+                type="button"
+                onClick={() => setShowRecurrenceEditor(true)}
+                className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                aria-label={t("recurrence.edit_custom")}
+              >
+                <Pencil className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+          {showRecurrenceEditor && (
+            <RecurrenceEditor
+              rule={customRule}
+              eventStart={(() => {
+                const from = dueDate
+                  ? formStart(dueDate, dueTime, !(showTime && dueTime))
+                  : task?.start;
+                const d = from ? parseISO(from) : null;
+                return d && !isNaN(d.getTime()) ? d : displayNow();
+              })()}
+              onSave={handleRecurrenceEditorSave}
+              onCancel={handleRecurrenceEditorCancel}
+            />
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+function TaskOptions({ form }: { form: TaskForm }) {
+  const {
+    t, tUx, tP2, id, priority, setPriority, progress, setProgress, calendarId, setCalendarId,
+    calendarOptions, alertOption, setAlertOption, setAlertTouched,
+  } = form;
+  return (
+    <>
+      {/* Priority */}
+      <div className="space-y-2">
+        <label htmlFor={`${id}-priority`} className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
+          <Flag className="h-3.5 w-3.5" />
+          {t("tasks.priority")}
+        </label>
+        <select
+          id={`${id}-priority`}
+          value={priority}
+          onChange={(e) => setPriority(e.target.value as PriorityLevel)}
+          className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
+        >
+          <option value="none">{t("tasks.priority_none")}</option>
+          <option value="high">{t("tasks.priority_high")}</option>
+          <option value="medium">{t("tasks.priority_medium")}</option>
+          <option value="low">{t("tasks.priority_low")}</option>
+        </select>
+      </div>
+
+      {/* Progress */}
+      <div className="space-y-2">
+        <label htmlFor={`${id}-progress`} className="text-xs font-medium text-muted-foreground">
+          {t("tasks.progress")}
+        </label>
+        <select
+          id={`${id}-progress`}
+          value={progress}
+          onChange={(e) => setProgress(e.target.value as CalendarTask["progress"])}
+          className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
+        >
+          {/* Plain words; the stored values stay the standard's (pim-19). */}
+          <option value="needs-action">{tUx("task_status_not_started")}</option>
+          <option value="in-process">{tUx("task_status_in_progress")}</option>
+          <option value="completed">{t("tasks.progress_completed")}</option>
+          <option value="cancelled">{t("tasks.progress_cancelled")}</option>
+        </select>
+      </div>
+
+      {/* Calendar */}
+      {calendarOptions.length > 1 && (
+        <div className="space-y-2">
+          <label htmlFor={`${id}-calendar`} className="text-xs font-medium text-muted-foreground">
+            {tP2("task_list_label")}
+          </label>
+          <CalendarSelect
+            id={`${id}-calendar`}
+            kind="task"
+            calendars={calendarOptions}
+            value={calendarId}
+            onChange={setCalendarId}
+            className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
+          />
+        </div>
+      )}
+
+      {/* Alert */}
+      <div className="space-y-2">
+        <label htmlFor={`${id}-alert`} className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
+          <Bell className="h-3.5 w-3.5" />
+          {t("tasks.alert")}
+        </label>
+        <select
+          id={`${id}-alert`}
+          value={alertOption}
+          onChange={(e) => {
+            setAlertOption(e.target.value as AlertOption);
+            setAlertTouched(true);
+          }}
+          className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
+        >
+          <option value="none">{t("tasks.alert_none")}</option>
+          <option value="at_time">{t("tasks.alert_at_time")}</option>
+          <option value="5">{t("tasks.alert_5min")}</option>
+          <option value="15">{t("tasks.alert_15min")}</option>
+          <option value="30">{t("tasks.alert_30min")}</option>
+          <option value="60">{t("tasks.alert_1hr")}</option>
+          <option value="1440">{t("tasks.alert_1day")}</option>
+        </select>
+      </div>
+    </>
+  );
+}
+
+export function TaskModal(props: TaskModalProps) {
+  const form = useTaskFields(props);
+  const { handleSave, handleKeyDown } = useTaskActions(form);
+  const {
+    task, onDelete, isMobile, t, tCommon, setHeader, closeFirst, id, isEdit, pluginTaskProps, title,
+    saving, requestClose, discardDialogProps,
+  } = form;
 
   const close = (
     <IconButton label={tCommon("close")} onClick={requestClose}>
@@ -252,143 +627,9 @@ export function TaskModal({
 
       {/* Body */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {/* Title */}
-        <Input
-          ref={titleRef}
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder={t("tasks.title_placeholder")}
-          aria-label={t("tasks.title_placeholder")}
-          className="text-base font-medium"
-        />
-
-        {/* Description */}
-        <textarea
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder={t("tasks.description_placeholder")}
-          aria-label={t("form.description")}
-          rows={3}
-          className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-hidden resize-none"
-        />
-
-        {/* Due Date */}
-        <div className="space-y-2">
-          <label htmlFor={`${id}-due`} id={`${id}-due-label`} className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
-            <CalendarDays className="h-3.5 w-3.5" />
-            {t("tasks.due_date")}
-          </label>
-          <div className="flex items-center gap-2">
-            <input
-              id={`${id}-due`}
-              type="date"
-              value={dueDate}
-              onChange={(e) => setDueDate(e.target.value)}
-              className="rounded-md border border-input bg-background px-3 py-1.5 text-sm"
-            />
-            {dueDate && (
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={showTime}
-                  onChange={(e) => setShowTime(e.target.checked)}
-                  className="rounded"
-                />
-                {t("tasks.include_time")}
-              </label>
-            )}
-            {showTime && (
-              <input
-                type="time"
-                aria-labelledby={`${id}-due-label`}
-                value={dueTime}
-                onChange={(e) => setDueTime(e.target.value)}
-                className="rounded-md border border-input bg-background px-3 py-1.5 text-sm"
-              />
-            )}
-          </div>
-        </div>
-
-        {/* Priority */}
-        <div className="space-y-2">
-          <label htmlFor={`${id}-priority`} className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
-            <Flag className="h-3.5 w-3.5" />
-            {t("tasks.priority")}
-          </label>
-          <select
-            id={`${id}-priority`}
-            value={priority}
-            onChange={(e) => setPriority(e.target.value as PriorityLevel)}
-            className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
-          >
-            <option value="none">{t("tasks.priority_none")}</option>
-            <option value="high">{t("tasks.priority_high")}</option>
-            <option value="medium">{t("tasks.priority_medium")}</option>
-            <option value="low">{t("tasks.priority_low")}</option>
-          </select>
-        </div>
-
-        {/* Progress */}
-        <div className="space-y-2">
-          <label htmlFor={`${id}-progress`} className="text-xs font-medium text-muted-foreground">
-            {t("tasks.progress")}
-          </label>
-          <select
-            id={`${id}-progress`}
-            value={progress}
-            onChange={(e) => setProgress(e.target.value as CalendarTask["progress"])}
-            className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
-          >
-            {/* Plain words; the stored values stay the standard's (pim-19). */}
-            <option value="needs-action">{tUx("task_status_not_started")}</option>
-            <option value="in-process">{tUx("task_status_in_progress")}</option>
-            <option value="completed">{t("tasks.progress_completed")}</option>
-            <option value="cancelled">{t("tasks.progress_cancelled")}</option>
-          </select>
-        </div>
-
-        {/* Calendar */}
-        {calendarOptions.length > 1 && (
-          <div className="space-y-2">
-            <label htmlFor={`${id}-calendar`} className="text-xs font-medium text-muted-foreground">
-              {tP2("task_list_label")}
-            </label>
-            <CalendarSelect
-              id={`${id}-calendar`}
-              kind="task"
-              calendars={calendarOptions}
-              value={calendarId}
-              onChange={setCalendarId}
-              className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
-            />
-          </div>
-        )}
-
-        {/* Alert */}
-        <div className="space-y-2">
-          <label htmlFor={`${id}-alert`} className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
-            <Bell className="h-3.5 w-3.5" />
-            {t("tasks.alert")}
-          </label>
-          <select
-            id={`${id}-alert`}
-            value={alertOption}
-            onChange={(e) => {
-              setAlertOption(e.target.value as AlertOption);
-              setAlertTouched(true);
-            }}
-            className="rounded-md border border-input bg-background px-3 py-1.5 text-sm w-full"
-          >
-            <option value="none">{t("tasks.alert_none")}</option>
-            <option value="at_time">{t("tasks.alert_at_time")}</option>
-            <option value="5">{t("tasks.alert_5min")}</option>
-            <option value="15">{t("tasks.alert_15min")}</option>
-            <option value="30">{t("tasks.alert_30min")}</option>
-            <option value="60">{t("tasks.alert_1hr")}</option>
-            <option value="1440">{t("tasks.alert_1day")}</option>
-          </select>
-        </div>
-
+        <TaskDetails form={form} />
+        <TaskDates form={form} />
+        <TaskOptions form={form} />
         {pluginTaskProps && <PluginSlot name="task-detail-section" className="w-full" extraProps={pluginTaskProps} />}
       </div>
 

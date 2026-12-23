@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -136,24 +137,21 @@ describe('translation', () => {
     return POST(new NextRequest('https://webmail.example/api/translate', { method: 'POST', body: JSON.stringify(body) }));
   };
 
-  it('refuses MyMemory before any request', async () => {
-    await setMode(true);
-    const res = await post({ text: 'Hallo Welt', target: 'en', source: 'de' });
-    expect(res.status).toBe(403);
+  it('sends nothing anywhere without the admin\'s LibreTranslate, with the mode on or off', async () => {
+    for (const on of [true, false]) {
+      await setMode(on);
+      const res = await post({ text: 'Hallo Welt', target: 'en', source: 'de', provider: 'mymemory' });
+      expect(res.status).toBe(503);
+    }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('still uses MyMemory with the mode off, and the admin\'s LibreTranslate with it on', async () => {
-    fetchMock.mockImplementation(async () => Response.json({ responseData: { translatedText: 'Hello world' }, translatedText: 'Hello world' }));
-    await setMode(false);
-    await post({ text: 'Hallo Welt', target: 'en', source: 'de' });
-    expect(calledHosts()).toContain('api.mymemory.translated.net');
-
-    fetchMock.mockClear();
+  it('uses the admin\'s LibreTranslate with the mode on, also for a plugin that names MyMemory', async () => {
+    fetchMock.mockImplementation(async () => Response.json({ translatedText: 'Hello world' }));
     process.env.LIBRETRANSLATE_URL = 'https://translate.corp.example';
     try {
       await setMode(true);
-      await post({ text: 'Hallo Welt', target: 'en', source: 'de', provider: 'libretranslate' });
+      await post({ text: 'Hallo Welt', target: 'en', source: 'de', provider: 'mymemory' });
       expect(calledHosts()).toEqual(['translate.corp.example']);
     } finally {
       delete process.env.LIBRETRANSLATE_URL;
@@ -232,6 +230,11 @@ describe('extension directory', () => {
   });
 });
 
+/** Ids of the plugins /api/plugins hands out to run, without those it lists as stopped. */
+function runnable(list: { id: string; stopped?: string }[]): string[] {
+  return list.filter((p) => !p.stopped).map((p) => p.id);
+}
+
 describe('plugins', () => {
   const plugins = [
     { id: 'offline', name: 'Offline', version: '1.0.0', enabled: true, permissions: ['email:read'] },
@@ -248,11 +251,22 @@ describe('plugins', () => {
     expect(off.plugins.map((p: { id: string }) => p.id)).toEqual(['offline', 'fetcher', 'proxied', 'framer']);
     await setMode(true);
     const on = await (await GET(new NextRequest('https://webmail.example/api/plugins'))).json();
-    expect(on.plugins.map((p: { id: string }) => p.id)).toEqual(['offline']);
+    expect(runnable(on.plugins)).toEqual(['offline']);
+    // The others stay listed as stopped, so browsers keep their data, with nothing a browser could run.
+    expect(on.plugins.filter((p: { stopped?: string }) => p.stopped)).toEqual(['fetcher', 'proxied', 'framer'].map((id) => ({
+      id, name: expect.any(String), version: '1.0.0', refused: true, stopped: 'outside-hosts',
+    })));
   });
 
   it('get no outside frames in the CSP', async () => {
-    registryPlugins.push(...plugins);
+    // Signed as an install signs them, so the CSP takes their frame origins.
+    const { signForInstall, storeSignatures } = await import('@/lib/admin/plugin-bundle-signatures');
+    for (const plugin of plugins) {
+      const code = `module.exports = '${plugin.id}';`;
+      const entry = { ...plugin, bundleHash: createHash('sha256').update(code).digest('hex') };
+      await storeSignatures(plugin.id, await signForInstall(entry, code));
+      registryPlugins.push(entry);
+    }
     const { getEnabledPluginFrameOrigins, invalidateFrameOriginsCache } = await import('@/lib/admin/csp-frame-origins');
     await setMode(false);
     invalidateFrameOriginsCache();
@@ -383,7 +397,8 @@ describe('plugins reaching only servers the admin entered', () => {
     const { GET } = await import('@/app/api/plugins/route');
     await setMode(true);
     const on = await (await GET(new NextRequest('https://webmail.example/api/plugins'))).json();
-    expect(on.plugins.map((p: { id: string }) => p.id)).toEqual(['link-check']);
+    expect(runnable(on.plugins)).toEqual(['link-check']);
+    expect(on.plugins.find((p: { id: string }) => p.id === 'google-only')).toMatchObject({ refused: true, stopped: 'outside-hosts' });
   });
 
   it('get the proxy for the admin-entered server only', async () => {

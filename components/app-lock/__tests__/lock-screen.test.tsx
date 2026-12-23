@@ -7,6 +7,11 @@ import { createVault, deleteVault, FREE_FAILURES } from '@/lib/app-lock/vault';
 import { writeAppLockFile } from '@/lib/app-lock/state';
 
 vi.mock('@/hooks/use-config', () => ({ useConfig: () => ({ appName: 'Bulwark' }) }));
+// The vault's real PBKDF2 at a test's cost: the screen doesn't care how many rounds a PIN takes.
+vi.mock('@/lib/app-lock/crypto', async (original) => ({
+  ...(await original<typeof import('@/lib/app-lock/crypto')>()),
+  PBKDF2_ITERATIONS: 1_000,
+}));
 
 const unlockWithPin = vi.hoisted(() => vi.fn());
 const forgetEverything = vi.hoisted(() => vi.fn());
@@ -15,6 +20,7 @@ const unlockWithHello = vi.hoisted(() => vi.fn());
 const cancelHello = vi.hoisted(() => vi.fn());
 const enableHello = vi.hoisted(() => vi.fn());
 const disableHello = vi.hoisted(() => vi.fn());
+const changeAppLockPin = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/app-lock/controller', async (original) => ({
   ...(await original<typeof import('@/lib/app-lock/controller')>()),
   unlockWithPin,
@@ -24,6 +30,7 @@ vi.mock('@/lib/app-lock/controller', async (original) => ({
   cancelHello,
   enableHello,
   disableHello,
+  changeAppLockPin,
 }));
 
 function setPolicy(required: boolean, minutes: number | null, locked: boolean): void {
@@ -45,7 +52,7 @@ beforeEach(async () => {
   localStorage.clear();
   unlockWithPin.mockReset();
   forgetEverything.mockReset();
-  for (const mock of [unlockWithHello, cancelHello, enableHello, disableHello]) mock.mockReset();
+  for (const mock of [unlockWithHello, cancelHello, enableHello, disableHello, changeAppLockPin]) mock.mockReset();
   helloState.mockReset();
   // A browser, or a shell without Hello: what the tests above expect.
   helloState.mockResolvedValue({ shown: false, on: false });
@@ -68,6 +75,24 @@ describe('the lock screen', () => {
     typeAndSubmit('correct-pin');
     await waitFor(() => expect(unlockWithPin).toHaveBeenCalledWith('correct-pin'));
     expect(screen.getByRole('dialog')).toHaveAttribute('data-app-lock-overlay');
+  });
+
+  it('comes back usable, with nothing to say, when the app locked again while it opened', async () => {
+    (await createVault('correct-pin')).fill(0);
+    // The answer comes late, as on a busy CI runner (#2152).
+    unlockWithPin.mockImplementation(() => new Promise((_, reject) => {
+      setTimeout(() => reject(Object.assign(new Error('x'), { name: 'UnlockStoppedError' })), 300);
+    }));
+    render(<LockScreen phase="locked" />);
+    typeAndSubmit('correct-pin');
+    // The exact label: "unlocking" contains "unlock" too.
+    await waitFor(() => expect(screen.getByTestId('app-lock-unlock')).toHaveTextContent(/^unlock$/));
+    expect(screen.getByTestId('app-lock-pin')).toBeEnabled();
+    expect(screen.getByTestId('app-lock-message')).toBeEmptyDOMElement();
+    // Typing the PIN again works.
+    unlockWithPin.mockResolvedValue(undefined);
+    typeAndSubmit('correct-pin');
+    await waitFor(() => expect(unlockWithPin).toHaveBeenCalledTimes(2));
   });
 
   it('says a wrong PIN was wrong, and empties the field', async () => {
@@ -151,12 +176,23 @@ describe('the lock screen', () => {
       main.onmessage = (event) => {
         if (mainOpen && (event.data as { type: string }).type === 'main-ping') main.postMessage({ type: 'main-pong' });
       };
-      render(<LockScreen phase="locked" />);
-      expect(await screen.findByRole('button', { name: 'open_main' })).toBeInTheDocument();
-      mainOpen = false;
-      main.close();
-      expect(await screen.findByTestId('app-lock-pin', {}, { timeout: 6000 })).toBeInTheDocument();
-    }, 15_000);
+      // The pings and the clock they're judged by; the vault and React keep their own timers.
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      try {
+        render(<LockScreen phase="locked" />);
+        expect(await screen.findByRole('button', { name: 'open_main' })).toBeInTheDocument();
+        // Main still answers: the screen keeps pointing there.
+        await act(() => vi.advanceTimersByTimeAsync(5_000));
+        expect(screen.getByRole('button', { name: 'open_main' })).toBeInTheDocument();
+        expect(screen.queryByTestId('app-lock-pin')).toBeNull();
+        mainOpen = false;
+        main.close();
+        await act(() => vi.advanceTimersByTimeAsync(5_000));
+        expect(await screen.findByTestId('app-lock-pin')).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it('says it\'s saving rather than ask for anything while it locks', () => {
@@ -204,11 +240,6 @@ function setMinimum(value: number, locked = true): void {
 }
 
 describe('the PIN hint', () => {
-  it('says 5 characters', async () => {
-    const en = (await import('@/locales/en/common.json')).default as { appLock: { pin_hint: string } };
-    expect(en.appLock.pin_hint).toBe('At least 5 characters. Letters work too, and a longer PIN is harder to guess.');
-  });
-
   it('the settings\' change dialog takes 5 characters without a policy, and only 8 with one', async () => {
     writeAppLockFile({ on: true, locked: false });
     const { unmount } = render(<AppLockSettings />);
@@ -231,6 +262,35 @@ describe('the PIN hint', () => {
 });
 
 describe('the settings', () => {
+  it('say why a PIN change was refused when the sealing code could not load, and keep the dialog open', async () => {
+    const { SealingCodeMissingError } = await import('@/lib/app-lock/vault');
+    changeAppLockPin.mockRejectedValue(new SealingCodeMissingError());
+    writeAppLockFile({ on: true, locked: false });
+    render(<AppLockSettings />);
+    fireEvent.click(screen.getByRole('button', { name: 'change_pin' }));
+    fireEvent.change(await screen.findByTestId('app-lock-current-pin'), { target: { value: 'correct-pin' } });
+    fireEvent.change(screen.getByTestId('app-lock-new-pin'), { target: { value: '48291' } });
+    fireEvent.change(screen.getByTestId('app-lock-repeat-pin'), { target: { value: '48291' } });
+    fireEvent.click(screen.getByTestId('app-lock-dialog-save'));
+    expect(await screen.findByText('pin_change_code_missing')).toBeInTheDocument();
+    expect(changeAppLockPin).toHaveBeenCalledWith('correct-pin', '48291');
+    expect(screen.getByTestId('app-lock-current-pin')).toBeInTheDocument();
+  });
+
+  it('say another window is busy with the lock when a PIN change could not get to the vault, and keep the dialog open', async () => {
+    const { VaultBusyError } = await import('@/lib/app-lock/vault-lock');
+    changeAppLockPin.mockRejectedValue(new VaultBusyError());
+    writeAppLockFile({ on: true, locked: false });
+    render(<AppLockSettings />);
+    fireEvent.click(screen.getByRole('button', { name: 'change_pin' }));
+    fireEvent.change(await screen.findByTestId('app-lock-current-pin'), { target: { value: 'correct-pin' } });
+    fireEvent.change(screen.getByTestId('app-lock-new-pin'), { target: { value: '48291' } });
+    fireEvent.change(screen.getByTestId('app-lock-repeat-pin'), { target: { value: '48291' } });
+    fireEvent.click(screen.getByTestId('app-lock-dialog-save'));
+    expect(await screen.findByText('vault_busy')).toBeInTheDocument();
+    expect(screen.getByTestId('app-lock-current-pin')).toBeInTheDocument();
+  });
+
   it('say what a PIN protects against here', () => {
     render(<AppLockSettings />);
     expect(screen.getByText('protects_desc')).toBeInTheDocument();

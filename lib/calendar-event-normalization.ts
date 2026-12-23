@@ -1,7 +1,9 @@
 import { parseISO } from 'date-fns';
-import type { CalendarEvent } from '@/lib/jmap/types';
+import type { CalendarEvent, CalendarLocation } from '@/lib/jmap/types';
+import { parseDurationSeconds } from '@/lib/calendar-duration';
+import { isValidTimeZone, toLocalDateTime } from '@/lib/timezone-core';
 
-const DURATION_RE = /^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/;
+const EXPLICIT_OFFSET_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
 
 function isDateOnlyValue(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -20,41 +22,7 @@ function isMidnightValue(value: string): boolean {
   return match[1] === '00' && match[2] === '00' && (match[3] ?? '00') === '00';
 }
 
-export function parseDurationSeconds(duration: string | undefined): number | null {
-  if (!duration) {
-    return null;
-  }
-
-  const match = DURATION_RE.exec(duration);
-  if (!match) {
-    return null;
-  }
-
-  const weeks = parseInt(match[1] || '0', 10);
-  const days = parseInt(match[2] || '0', 10);
-  const hours = parseInt(match[3] || '0', 10);
-  const minutes = parseInt(match[4] || '0', 10);
-  const seconds = parseInt(match[5] || '0', 10);
-
-  return (((weeks * 7 + days) * 24 + hours) * 60 + minutes) * 60 + seconds;
-}
-
-/** A duration in whole minutes, 0 when there is none. */
-export function parseDuration(duration: string | undefined): number {
-  if (!duration) return 0;
-  let totalMinutes = 0;
-  const weekMatch = duration.match(/(\d+)W/);
-  const hourMatch = duration.match(/(\d+)H/);
-  const minMatch = duration.match(/(\d+)M/);
-  const dayMatch = duration.match(/(\d+)D/);
-  if (weekMatch) totalMinutes += parseInt(weekMatch[1]) * 7 * 24 * 60;
-  if (dayMatch) totalMinutes += parseInt(dayMatch[1]) * 24 * 60;
-  if (hourMatch) totalMinutes += parseInt(hourMatch[1]) * 60;
-  if (minMatch) totalMinutes += parseInt(minMatch[1]);
-  return totalMinutes;
-}
-
-export function normalizeAllDayDurationValue(duration: string | undefined): string | undefined {
+function normalizeAllDayDurationValue(duration: string | undefined): string | undefined {
   const totalSeconds = parseDurationSeconds(duration);
   if (totalSeconds === null || totalSeconds < 86400 || totalSeconds % 86400 !== 0) {
     return duration;
@@ -63,9 +31,13 @@ export function normalizeAllDayDurationValue(duration: string | undefined): stri
   return `P${totalSeconds / 86400}D`;
 }
 
-export function isAllDayEventLike(event: Pick<Partial<CalendarEvent>, 'start' | 'duration' | 'showWithoutTime'>): boolean {
+export function isAllDayEventLike(event: Pick<Partial<CalendarEvent>, 'start' | 'duration' | 'showWithoutTime' | 'timeZone'>): boolean {
   if (event.showWithoutTime) {
     return true;
+  }
+
+  if (event.timeZone) {
+    return false;
   }
 
   if (!event.start || !event.duration || !isMidnightValue(event.start)) {
@@ -93,7 +65,7 @@ export function isAllDayEventLike(event: Pick<Partial<CalendarEvent>, 'start' | 
  * Stalwart returns "recurrenceRule" (singular) instead of RFC 8984 "recurrenceRules" (plural).
  * Normalize server responses to match the client's internal type.
  */
-function normalizeStalwartPropertyNames<T extends Partial<CalendarEvent>>(event: T): T {
+export function normalizeStalwartPropertyNames<T extends Partial<CalendarEvent>>(event: T): T {
   const raw = event as Record<string, unknown>;
   let patched = false;
   const updates: Partial<CalendarEvent> = {};
@@ -141,9 +113,36 @@ function withZeroDurationEnd<T extends Partial<CalendarEvent>>(event: T): T {
   return { ...event, duration: 'PT0S', utcEnd: event.utcStart } as T;
 }
 
+/**
+ * A timed event whose `start` still carries `Z` or a UTC offset is an instant,
+ * not a floating wall clock. Convert it into a LocalDateTime in its zone (or
+ * `Etc/UTC` when no zone is set) so servers that strip `Z` on `CalendarEvent/set`
+ * and local readers do not reinterpret the UTC timestamp as local time.
+ */
+function normalizeZonedStart<T extends Partial<CalendarEvent>>(event: T): T {
+  if (event.showWithoutTime || typeof event.start !== 'string' || !EXPLICIT_OFFSET_RE.test(event.start)) {
+    return event;
+  }
+  const instant = new Date(event.start);
+  if (Number.isNaN(instant.getTime())) {
+    return event;
+  }
+  const hasExplicitZone = typeof event.timeZone === 'string' && isValidTimeZone(event.timeZone);
+  const targetZone = hasExplicitZone ? event.timeZone! : 'Etc/UTC';
+  const localStart = toLocalDateTime(event.start, targetZone);
+  if (localStart === event.start && hasExplicitZone) {
+    return event;
+  }
+  return {
+    ...event,
+    start: localStart,
+    ...(hasExplicitZone ? {} : { timeZone: 'Etc/UTC' }),
+  } as T;
+}
+
 export function normalizeCalendarEventLike<T extends Partial<CalendarEvent>>(event: T): T {
   // First normalize Stalwart's singular property names to RFC 8984 plural forms
-  const normalized = normalizeStalwartPropertyNames(event);
+  const normalized = normalizeZonedStart(normalizeStalwartPropertyNames(event));
 
   if (!isAllDayEventLike(normalized)) {
     return withZeroDurationEnd(normalized);
@@ -172,4 +171,20 @@ export function sanitizeOutgoingCalendarEventData<T extends Partial<CalendarEven
     duration: normalizeAllDayDurationValue(normalized.duration),
     timeZone: null,
   } as T;
+}
+/**
+ * The event's locations once the user typed `name` into its one location
+ * field. Only members with a value go out: Stalwart exports a location that
+ * has a description, locationTypes or links member, even a null one, as a
+ * VLOCATION without a LOCATION line, and Google Calendar and Outlook read only
+ * LOCATION, so guests saw no location (#1674). A location the event already
+ * had keeps its key and its other members.
+ */
+export function locationsWithName(
+  name: string,
+  previous?: CalendarEvent['locations'] | null,
+): NonNullable<CalendarEvent['locations']> {
+  const [key, before] = Object.entries(previous ?? {})[0] ?? ['loc1', undefined];
+  const kept = Object.fromEntries(Object.entries(before ?? {}).filter(([, value]) => value !== null && value !== undefined));
+  return { [key]: { ...kept, '@type': 'Location', name } as CalendarLocation };
 }

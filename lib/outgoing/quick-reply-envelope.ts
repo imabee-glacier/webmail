@@ -1,7 +1,7 @@
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
 import type { Email, Identity } from '@/lib/jmap/types';
 import { computeReplyThreadingHeaders } from '@/lib/email-threading';
-import { deliveryAddresses, findDraftIdentityId, findReplyIdentityId } from '@/lib/reply-identity';
+import { deliveryAddresses, findComposeIdentityId, findDraftIdentityId, findReplyIdentityId } from '@/lib/reply-identity';
 import { buildReplyRecipients, isSelfSent } from '@/lib/reply-recipients';
 import { buildReplySubject } from '@/lib/subject-prefix';
 
@@ -25,22 +25,37 @@ export interface QuickReplyEnvelope {
  * offers: this surface is a bare text box with no From row, so a rewritten
  * From would be applied with nothing on screen to show it - or to correct
  * it.
+ *
+ * `pluginIdentityId`: the identity a plugin picked (onSelectReplyIdentity,
+ * lib/plugin-reply-identity.ts), shown under the box. It wins when it is
+ * one of `identities`.
  */
-export function quickReplyEnvelope(email: ReplySource, identities: Identity[]): QuickReplyEnvelope {
+export function quickReplyEnvelope(
+  email: ReplySource,
+  identities: Identity[],
+  pluginIdentityId?: string | null,
+  selfSentEmails?: string[],
+): QuickReplyEnvelope {
   const ownIdentityEmails = identities.map((i) => i.email).filter(Boolean);
+  const selfSent = selfSentEmails ?? ownIdentityEmails;
   const replySource = { from: email.from, replyToAddresses: email.replyTo, to: email.to, cc: email.cc };
-  const recipients = quickReplyRecipients(email, identities).map((r) => r.email);
+  const recipients = quickReplyRecipients(email, identities, selfSentEmails).map((r) => r.email);
   const primaryIdentity = identities[0];
-  const selfSentIdentityId = isSelfSent(replySource, ownIdentityEmails)
+  const selfSentIdentityId = isSelfSent(replySource, selfSent)
     ? findDraftIdentityId(identities, email.from?.[0])
     : null;
-  const sendingIdentityId = selfSentIdentityId ?? findReplyIdentityId(identities, {
-    to: email.to,
-    cc: email.cc,
-    bcc: email.bcc,
-    deliveredTo: deliveryAddresses(email.headers),
-  });
-  const sendingIdentity = (sendingIdentityId ? identities.find((i) => i.id === sendingIdentityId) : undefined) || primaryIdentity;
+  const sendingIdentityId = selfSentIdentityId
+    ?? findReplyIdentityId(identities, {
+      to: email.to,
+      cc: email.cc,
+      bcc: email.bcc,
+      deliveredTo: deliveryAddresses(email.headers),
+    })
+    ?? (selfSentEmails?.[0] ? findComposeIdentityId(identities, selfSentEmails[0]) : null);
+  const pluginIdentity = pluginIdentityId ? identities.find((i) => i.id === pluginIdentityId) : undefined;
+  const sendingIdentity = pluginIdentity
+    || (sendingIdentityId ? identities.find((i) => i.id === sendingIdentityId) : undefined)
+    || primaryIdentity;
   return { recipients, sendingIdentity, primaryIdentity };
 }
 
@@ -48,18 +63,25 @@ export function quickReplyEnvelope(email: ReplySource, identities: Identity[]): 
  * The people a quick reply goes to, with their names, by the same rules as
  * quickReplyEnvelope: for the box's "Reply to Ben Carter…" placeholder.
  */
-export function quickReplyRecipients(email: ReplySource, identities: Identity[]): { name?: string; email: string }[] {
+export function quickReplyRecipients(
+  email: ReplySource,
+  identities: Identity[],
+  selfSentEmails?: string[],
+): { name?: string; email: string }[] {
   const ownIdentityEmails = identities.map((i) => i.email).filter(Boolean);
   const replySource = { from: email.from, replyToAddresses: email.replyTo, to: email.to, cc: email.cc };
-  return buildReplyRecipients(replySource, 'reply', ownIdentityEmails).to
+  return buildReplyRecipients(replySource, 'reply', ownIdentityEmails, selfSentEmails ?? ownIdentityEmails).to
     .filter((r): r is typeof r & { email: string } => Boolean(r.email))
     .map((r) => ({ name: r.name || undefined, email: r.email }));
 }
 
 /**
- * Saves the text typed into a quick reply as a draft reply, before an
- * automatic sign-out (lib/compose-flush-registry.ts). Plain text, threaded
- * like the reply would be; the signature is added when it is sent.
+ * Saves the text of a quick reply as a draft reply: before an automatic
+ * sign-out (lib/compose-flush-registry.ts), or when its send failed after the
+ * reader moved on (lib/outgoing/unsent-quick-reply.ts). Plain text, threaded
+ * like the reply would be (In-Reply-To, References), to the recipients and
+ * from the identity the reply would have had; the signature is added when it
+ * is sent. Resolves to the draft's id.
  */
 export async function saveQuickReplyDraft(input: {
   client: IJMAPClient;
@@ -67,11 +89,15 @@ export async function saveQuickReplyDraft(input: {
   identities: Identity[];
   body: string;
   replyPrefix: string;
-}): Promise<void> {
+  /** The identity a plugin picked for the quick reply, see quickReplyEnvelope. */
+  pluginIdentityId?: string | null;
+  /** Self-sent addresses scoped to the mailbox holding `email` (#2194). */
+  selfSentEmails?: string[];
+}): Promise<string> {
   const { client, email, identities, body, replyPrefix } = input;
-  const { recipients, sendingIdentity } = quickReplyEnvelope(email, identities);
+  const { recipients, sendingIdentity } = quickReplyEnvelope(email, identities, input.pluginIdentityId, input.selfSentEmails);
   const threading = computeReplyThreadingHeaders({ messageId: email.messageId, references: email.references });
-  await client.createDraft(
+  return client.createDraft(
     recipients,
     buildReplySubject(email.subject || '', replyPrefix),
     body,

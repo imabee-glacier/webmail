@@ -1,5 +1,5 @@
 import { Email } from '@/lib/jmap/types';
-import { hasMeaningfulHtmlBody } from '@/lib/signature-utils';
+import { hasMeaningfulHtmlBody } from '@/lib/meaningful-html';
 
 /**
  * Pick the HTML body an email should be rendered from, or null when it should be
@@ -32,6 +32,16 @@ export function getRenderableHtmlBody(
   if (hasDistinctTextBody && !hasMeaningfulHtmlBody(htmlContent)) return null;
 
   return htmlContent;
+}
+
+/** Read the first text/plain body part, optionally excluding a part also listed in htmlBody. */
+export function getPlainTextBody(
+  email: Pick<Email, 'htmlBody' | 'textBody' | 'bodyValues'>, distinctFromHtml = false,
+): string | null {
+  const part = email.textBody?.[0];
+  if (!part?.partId || (part.type || 'text/plain').toLowerCase() !== 'text/plain') return null;
+  if (distinctFromHtml && part.partId === email.htmlBody?.[0]?.partId) return null;
+  return email.bodyValues?.[part.partId]?.value ?? null;
 }
 
 /**

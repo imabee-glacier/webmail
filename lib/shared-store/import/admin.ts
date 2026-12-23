@@ -7,6 +7,7 @@ import {
   adminConfigOptions,
   adminStateOptions,
 } from '@/lib/admin/admin-store';
+import { isConfigReadOnly } from '@/lib/admin/paths';
 import { AUDIT_LOG_OPTIONS } from '@/lib/admin/audit';
 import { INIT_EPOCH } from '../changes';
 
@@ -59,7 +60,15 @@ async function copyDocs(name: string, options: CollectionOptions, ids: string[])
 export const steps: ImportStep[] = [
   {
     name: 'admin-config',
-    run: () => copyDocs(ADMIN_CONFIG_COLLECTION, adminConfigOptions, ['config.json', 'policy.json', 'admin.json', '.config-locked']),
+    run: async () => {
+      if (isConfigReadOnly()) return 0;
+      return copyDocs(ADMIN_CONFIG_COLLECTION, adminConfigOptions, [
+        'config.json', 'policy.json', 'admin.json', '.config-locked', 'delegation.json', 'policy-history.json',
+        'retention-preview.json',
+        ...(await localCollection(ADMIN_CONFIG_COLLECTION, adminConfigOptions).list('case-'))
+          .filter(id => /^case-[a-f0-9]{32}-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/.test(id)),
+      ]);
+    },
   },
   {
     name: 'admin-state',

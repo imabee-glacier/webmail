@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { useThemeStore } from '@/stores/theme-store';
 import { SettingsSection } from './settings-section';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import { Check, Lock, ChevronDown, ChevronUp } from '@/components/icons';
 import { Button } from '@/components/ui/button';
 
@@ -71,7 +71,7 @@ export function ThemesSettings({ embedded }: { embedded?: boolean } = {}) {
 
   useEffect(() => {
     if (forcedThemeId && activeThemeId !== forcedThemeId) {
-      activateTheme(forcedThemeId);
+      activateTheme(forcedThemeId, { chosen: false });
     }
   }, [activeThemeId, activateTheme, forcedThemeId]);
 
@@ -80,7 +80,7 @@ export function ThemesSettings({ embedded }: { embedded?: boolean } = {}) {
     if (activeThemeId) {
       const activeTheme = installedThemes.find(t => t.id === activeThemeId);
       if (activeTheme && isThemeDisabled(activeThemeId, !!activeTheme.builtIn)) {
-        activateTheme(forcedThemeId ?? null);
+        activateTheme(forcedThemeId ?? null, { chosen: false });
       }
     }
   }, [activeThemeId, activateTheme, forcedThemeId, installedThemes, isThemeDisabled]);
@@ -234,7 +234,7 @@ function ThemeCard({ name, author, preview, css, isDark, isDefaultTheme, isActiv
             <div className="flex items-center gap-1 flex-shrink-0">
               {isForceEnabled && (
                 <span className="text-[0.625rem] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 font-medium flex items-center gap-0.5" title={t('admin_enforced')}>
-                  <Lock className="w-2.5 h-2.5" />
+                  <Lock className="w-3 h-3" />
                 </span>
               )}
               {/* The built-in theme is called Default already: a badge saying so again is noise. */}

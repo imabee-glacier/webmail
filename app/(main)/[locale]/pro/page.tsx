@@ -1,18 +1,23 @@
 "use client";
 
 import { useEffect, useMemo, useState, type ComponentType, type DragEvent } from "react";
+import { shortcutKey } from "@/lib/keyboard";
 import { useTranslations } from "next-intl";
 import { NavigationRail } from "@/components/layout/navigation-rail";
+import { type RailItemId } from "@/components/layout/navigation-rail/rail-items";
 import { KeyboardShortcutsModal } from "@/components/keyboard-shortcuts-modal";
 import { SidebarAppsModal } from "@/components/layout/sidebar-apps-modal";
 import { InlineAppView } from "@/components/layout/inline-app-view";
 import { useSidebarApps } from "@/hooks/use-sidebar-apps";
-import { useAuthStore, redirectToLogin } from "@/stores/auth-store";
+import { useAuthStore } from "@/stores/auth-store";
+import { redirectToLogin } from "@/stores/auth/login-redirect";
+import { useAuthGate } from "@/hooks/use-auth-gate";
 import { useEmailStore } from "@/stores/email-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { atLeast, PHONE_BELOW, useDeviceDetection } from "@/hooks/use-media-query";
 import { EmbeddedContext } from "@/hooks/use-is-embedded";
 import { OrgAnnouncement } from "@/components/org/org-announcement";
+import { ImpersonationReturnBar } from "@/components/impersonation/impersonation-return-bar";
 import { PaneSizeContext } from "@/hooks/use-pane-size";
 import { PaneIdContext, ProTabFocusContext } from "@/hooks/use-pane-context";
 import { useDeepLinkUrl } from "@/hooks/use-deep-link-url";
@@ -21,12 +26,13 @@ import { GlobalSearchPalette } from "@/components/global-search/global-search-pa
 import { SearchTabBody } from "@/components/global-search/search-tab-body";
 import { useGlobalSearchStore } from "@/stores/global-search-store";
 import { ProTabBar } from "@/components/pro/pro-tab-bar";
+import { droppedEmailTabs, droppedFolderTab, emailTabPath, mailTabPath, standardPathLeavingPro } from "@/components/pro/pro-tab-address";
+import { tabLogin } from "@/components/pro/pro-tab-login";
+import { EMAIL_SOURCES_DRAG_MIME, parseEmailSourcesPayload, type EmailDragSource } from "@/lib/email-drag-payload";
 import {
   PRO_TAB_DRAG_MIME,
-  EMAIL_IDS_DRAG_MIME,
   MAILBOX_DRAG_MIME,
   dragKindFromTypes,
-  parseEmailIdsPayload,
   parseMailboxDragPayload,
   resolveBodyDropTarget,
   type BodyDropTarget,
@@ -34,7 +40,7 @@ import {
 } from "@/components/pro/pro-shell-drop";
 import { handOffComposeTab, useProTabStore, type ProTab, type ProTabKind, type ProPaneId, type ProSplitSide } from "@/stores/pro-tab-store";
 import { useRouter } from "@/i18n/navigation";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { getPathPrefix } from "@/lib/browser-navigation";
 import { onOpenEmail, proEmailTabOpener } from "@/lib/plugin-sandbox/open-email";
 import { ProSkeleton } from "@/components/boot-skeleton/pro-skeleton";
@@ -55,9 +61,15 @@ const DESKTOP_MIN_WIDTH = PHONE_BELOW;
 // Each surface renders the same component the standard routes do. Deep links
 // reach them through the handoff ProInterfaceRedirect parks (#733), not as
 // props - Pro tabs have no route of their own.
+// The Tasks app is the calendar's task surface (#1698).
+function TasksApp() {
+  return <CalendarApp surface="tasks" />;
+}
+
 const APP_TAB_COMPONENTS: Partial<Record<ProTabKind, ComponentType>> = {
   mail: MailApp,
   calendar: CalendarApp,
+  tasks: TasksApp,
   contacts: ContactsApp,
   files: FilesApp,
   settings: SettingsApp,
@@ -87,31 +99,17 @@ function renderTabBody(tab: ProTab): React.ReactNode {
  * select-all drag can't explode the tab strip.
  */
 function openDroppedEmails(
-  emailIds: string[],
+  sources: EmailDragSource[],
   pane: ProPaneId,
   side: ProSplitSide | undefined,
   fallbackTitle: string,
 ) {
   const { setSplitSide, openEmailTab } = useProTabStore.getState();
-  const known = useEmailStore.getState().emails;
-  const targets = emailIds
-    .map((id) => known.find((e) => e.id === id))
-    .filter((e): e is NonNullable<typeof e> => !!e)
-    .slice(0, 10);
+  const targets = droppedEmailTabs(sources, fallbackTitle).slice(0, 10);
   if (targets.length === 0) return;
   if (side) setSplitSide(side);
   const reuseReader = targets.length === 1;
-  for (const email of targets) {
-    openEmailTab(
-      {
-        accountId: email.accountId ?? '',
-        emailId: email.id,
-        mailboxId: null,
-        title: email.subject?.trim() || fallbackTitle,
-      },
-      { pane, reuseReader },
-    );
-  }
+  for (const data of targets) openEmailTab(data, { pane, reuseReader });
 }
 
 /** Open a dragged sidebar folder as a folder tab in `pane`. */
@@ -121,11 +119,11 @@ function openDroppedFolder(
   side: ProSplitSide | undefined,
 ) {
   const { setSplitSide, openFolderTab } = useProTabStore.getState();
+  // With its login named, the active one's too (droppedFolderTab).
+  const data = droppedFolderTab(payload);
+  if (!data) return;
   if (side) setSplitSide(side);
-  openFolderTab(
-    { accountId: payload.accountId, mailboxId: payload.mailboxId, title: payload.name },
-    { pane },
-  );
+  openFolderTab(data, { pane });
 }
 
 interface PaneProps {
@@ -199,14 +197,10 @@ export default function ProHome() {
   const { isMobile, isDesktop } = useDeviceDetection();
   const router = useRouter();
 
-  const [initialCheckDone, setInitialCheckDone] = useState(
-    () => useAuthStore.getState().isAuthenticated && !!useAuthStore.getState().client
-  );
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const {
     showAppsModal,
     inlineApp,
-    loadedApps,
     handleManageApps,
     handleInlineApp,
     closeInlineApp,
@@ -216,7 +210,6 @@ export default function ProHome() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const client = useAuthStore((s) => s.client);
   const logout = useAuthStore((s) => s.logout);
-  const checkAuth = useAuthStore((s) => s.checkAuth);
   const authLoading = useAuthStore((s) => s.isLoading);
   const quota = useEmailStore((s) => s.quota);
   const isPushConnected = useEmailStore((s) => s.isPushConnected);
@@ -238,23 +231,7 @@ export default function ProHome() {
   const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
   const [bodyDropTarget, setBodyDropTarget] = useState<BodyDropTarget>(null);
 
-  // Auth bootstrap (mirrors standard page)
-  useEffect(() => {
-    const state = useAuthStore.getState();
-    if (state.isAuthenticated && state.client) {
-      setInitialCheckDone(true);
-      return;
-    }
-    checkAuth().finally(() => {
-      setInitialCheckDone(true);
-    });
-  }, [checkAuth]);
-
-  useEffect(() => {
-    if (initialCheckDone && !isAuthenticated && !authLoading) {
-      redirectToLogin();
-    }
-  }, [initialCheckDone, isAuthenticated, authLoading]);
+  const initialCheckDone = useAuthGate(redirectToLogin);
 
   useEffect(() => {
     if (!initialCheckDone || typeof window === "undefined") return;
@@ -268,11 +245,11 @@ export default function ProHome() {
       const { tabs: allTabs, focusedPaneId: pane, activeTabId, activeSplitTabId } = useProTabStore.getState();
       const focusedId = pane === 'split' ? activeSplitTabId : activeTabId;
       const kind = allTabs.find((tab) => tab.id === focusedId)?.kind;
-      const surface = kind === 'calendar' || kind === 'contacts' || kind === 'files' || kind === 'settings'
+      const surface = kind === 'calendar' || kind === 'tasks' || kind === 'contacts' || kind === 'files' || kind === 'settings'
         ? `/${kind}`
         : '/';
       if (!proInterface) {
-        window.location.replace(`${getPathPrefix()}${surface}`);
+        window.location.replace(standardPathLeavingPro(kind, `${getPathPrefix()}${surface}`));
         return;
       }
       // The flags come from a store that a standard page may have left behind
@@ -302,28 +279,31 @@ export default function ProHome() {
   // own, more precise paths via useDeepLinkUrl gated on ProTabFocusContext.
   // replaceState only, and ProInterfaceRedirect doesn't observe it - a reload
   // of the shown URL goes through the redirect's handoff and restores the view.
+  // A message is named with its login and account (pro-tab-address), so a
+  // reload opens that message or nothing.
   const selectedMailbox = useEmailStore((s) => s.selectedMailbox);
-  const selectedEmailId = useEmailStore((s) => s.selectedEmail?.id ?? null);
+  const selectedEmail = useEmailStore((s) => s.selectedEmail);
+  const viewingAccountId = useEmailStore((s) => s.viewingAccountId);
+  const activeAccountId = useAuthStore((s) => s.activeAccountId);
   const mailboxes = useEmailStore((s) => s.mailboxes);
   const accountMailboxes = useEmailStore((s) => s.accountMailboxes);
   const reflectedPath = useMemo(() => {
     if (!isAuthenticated || !client || !focusedActiveTab) return null;
     switch (focusedActiveTab.kind) {
       case 'mail':
-        return appPath(buildMailPath(
-          { mailboxId: selectedMailbox || null, emailId: selectedEmailId, threadId: null },
-          mailboxes,
-        ));
+        return appPath(mailTabPath(selectedMailbox || null, selectedEmail, mailboxes));
       case 'email':
-        return focusedActiveTab.emailData
-          ? appPath(buildMailPath({ mailboxId: null, emailId: focusedActiveTab.emailData.emailId, threadId: null }))
-          : null;
+        return focusedActiveTab.emailData ? appPath(emailTabPath(focusedActiveTab.emailData)) : null;
       case 'folder': {
         const data = focusedActiveTab.folderData;
         if (!data) return null;
-        const list = data.accountId ? accountMailboxes[data.accountId] ?? [] : mailboxes;
-        const path = appPath(buildMailPath({ mailboxId: data.mailboxId, emailId: null, threadId: null }, list));
-        return data.accountId ? `${path}?account=${encodeURIComponent(data.accountId)}` : path;
+        // The folder's login: the store's own list while it is the active
+        // one, else the list kept for it. A tab that names none and has
+        // several logins to choose from has no address of its own.
+        const login = tabLogin(data.accountId);
+        if (!login) return appPath('/pro');
+        const list = login === activeAccountId ? mailboxes : accountMailboxes[login] ?? [];
+        return appPath(buildMailPath({ mailboxId: data.mailboxId, emailId: null, threadId: null, loginId: login }, list));
       }
       case 'compose':
       case 'search':
@@ -334,19 +314,21 @@ export default function ProHome() {
       default:
         return null;
     }
-  }, [isAuthenticated, client, focusedActiveTab, selectedMailbox, selectedEmailId, mailboxes, accountMailboxes]);
+    // viewingAccountId and activeAccountId: the login an open message is named with.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated, client, focusedActiveTab, selectedMailbox, selectedEmail, viewingAccountId, activeAccountId, mailboxes, accountMailboxes]);
   useDeepLinkUrl(reflectedPath);
 
   // Global search shortcuts: Ctrl/⌘+K toggles the palette, Ctrl+Shift+F
-  // opens it (features doc §"Focus global search"). Window-level and keyed on
-  // event.code so they fire from inside inputs and on non-Latin layouts.
+  // opens it (features doc §"Focus global search"). Window-level so they fire
+  // from inside inputs; shortcutKey keeps them on non-Latin layouts.
   useEffect(() => {
     const onSearchShortcut = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
-      if (event.code === 'KeyK' && !event.shiftKey) {
+      if (shortcutKey(event) === 'k' && !event.shiftKey) {
         event.preventDefault();
         useGlobalSearchStore.getState().togglePalette();
-      } else if (event.code === 'KeyF' && event.shiftKey) {
+      } else if (shortcutKey(event) === 'f' && event.shiftKey) {
         event.preventDefault();
         useGlobalSearchStore.getState().openPalette();
       }
@@ -361,14 +343,14 @@ export default function ProHome() {
   const loadingTitle = t('common.loading');
   useEffect(() => onOpenEmail(proEmailTabOpener(loadingTitle)), [loadingTitle]);
 
-  const handleRailNavigate = (itemId: 'mail' | 'calendar' | 'contacts' | 'files' | 'settings') => {
+  const handleRailNavigate = (itemId: RailItemId) => {
     openTab(itemId);
     return true;
   };
 
-  const railActiveItemId: 'mail' | 'calendar' | 'contacts' | 'files' | 'settings' | null =
+  const railActiveItemId: RailItemId | null =
     focusedActiveTab && (
-      focusedActiveTab.kind === 'mail' || focusedActiveTab.kind === 'calendar'
+      focusedActiveTab.kind === 'mail' || focusedActiveTab.kind === 'calendar' || focusedActiveTab.kind === 'tasks'
       || focusedActiveTab.kind === 'contacts' || focusedActiveTab.kind === 'files'
       || focusedActiveTab.kind === 'settings'
     ) ? focusedActiveTab.kind : null;
@@ -461,12 +443,12 @@ export default function ProHome() {
       return;
     }
 
-    const ids = parseEmailIdsPayload(e.dataTransfer.getData(EMAIL_IDS_DRAG_MIME));
-    if (ids.length === 0) return;
+    const sources = parseEmailSourcesPayload(e.dataTransfer.getData(EMAIL_SOURCES_DRAG_MIME));
+    if (sources.length === 0) return;
     if (target.type === 'create-split') {
-      openDroppedEmails(ids, 'split', target.side, emailFallbackTitle);
+      openDroppedEmails(sources, 'split', target.side, emailFallbackTitle);
     } else {
-      openDroppedEmails(ids, target.pane, undefined, emailFallbackTitle);
+      openDroppedEmails(sources, target.pane, undefined, emailFallbackTitle);
     }
   };
 
@@ -519,7 +501,7 @@ export default function ProHome() {
         onActivate={setActiveTab}
         onClose={requestCloseTab}
         onDragStateChange={(dragging, tabId) => setDraggedTabId(dragging ? tabId : null)}
-        onEmailDrop={(ids) => openDroppedEmails(ids, paneId, undefined, emailFallbackTitle)}
+        onEmailDrop={(sources) => openDroppedEmails(sources, paneId, undefined, emailFallbackTitle)}
         onFolderDrop={(payload) => openDroppedFolder(payload, paneId, undefined)}
       />
       <Pane
@@ -552,6 +534,7 @@ export default function ProHome() {
       <div data-pro-shell="" className="flex flex-col h-dvh bg-background overflow-hidden pt-[var(--app-top-inset)]">
         {/* Once for the whole shell: email and folder tabs have no app strip, and split panes would show it twice. */}
         <OrgAnnouncement />
+        <ImpersonationReturnBar />
         <div className="flex flex-1 overflow-hidden">
           {/* Leftmost Navigation Rail - identical to the standard layout */}
           <div
@@ -576,8 +559,7 @@ export default function ProHome() {
 
           {inlineApp && (
             <InlineAppView
-              apps={loadedApps}
-              activeAppId={inlineApp.id}
+              app={inlineApp}
               onClose={closeInlineApp}
               className="flex-1"
             />

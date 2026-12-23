@@ -1,8 +1,10 @@
 'use client';
 
-import { useState } from 'react';
-import { MailCheck, Loader2, CheckCircle, X } from '@/components/icons';
+import { SendUnconfirmedError } from '@/lib/jmap/email-submission';
+import { useEffect, useRef, useState } from 'react';
+import { MailCheck, Loader2, CheckCircle } from '@/components/icons';
 import { useTranslations } from 'next-intl';
+import { ReaderNotice, ReaderNoticeAction } from './reader-banners';
 
 interface ReadReceiptBannerProps {
   /** Address that requested the receipt (Disposition-Notification-To). */
@@ -15,64 +17,58 @@ interface ReadReceiptBannerProps {
 
 export function ReadReceiptBanner({ requestedBy, onSend, onIgnore }: ReadReceiptBannerProps) {
   const t = useTranslations('email_viewer.read_receipt');
-  const [state, setState] = useState<'idle' | 'sending' | 'sent'>('idle');
+  const errors = useTranslations('errors');
+  const [state, setState] = useState<'idle' | 'sending' | 'sent' | 'unconfirmed'>('idle');
+  const status = useRef<HTMLDivElement>(null);
+  // Set by the user's Send: only that hands focus to the confirmation.
+  const focusWhenSent = useRef(false);
 
-  // Matches the host's "External Content" banner row: a round tinted icon chip,
-  // a small muted label, a foreground message, and neutral bordered actions.
+  // The Send button that had focus is gone: the confirmation takes focus
+  // and is read out, instead of focus falling back to the page. Once, when
+  // it is sent; never again when the reader draws it anew (a sync, a toast)
+  // while the user types elsewhere.
+  useEffect(() => {
+    if (state !== 'sent' || !focusWhenSent.current) return;
+    focusWhenSent.current = false;
+    status.current?.focus();
+  }, [state]);
+
   if (state === 'sent') {
     return (
-      <div className="flex items-center gap-3 py-1">
-        <div className="w-10 h-10 rounded-full bg-success/15 text-success flex items-center justify-center flex-shrink-0 shadow-sm">
-          <CheckCircle className="w-5 h-5" />
-        </div>
-        <span className="text-sm text-muted-foreground">{t('sent')}</span>
+      <div role="status" tabIndex={-1} ref={status} className="outline-none">
+        <ReaderNotice icon={CheckCircle} tone="success" label={t('label')}>{t('sent')}</ReaderNotice>
       </div>
     );
   }
 
   return (
-    <div className="flex items-start gap-3 py-1">
-      <div className="w-10 h-10 rounded-full bg-info/15 text-info flex items-center justify-center flex-shrink-0 shadow-sm">
-        <MailCheck className="w-5 h-5" />
-      </div>
-      <div className="flex-1 min-w-0 space-y-2">
-        <div>
-          <div className="text-[0.6875rem] font-semibold text-muted-foreground">
-            Read receipt
-          </div>
-          <div className="text-sm font-medium text-foreground break-words">
-            {t('prompt')}
-          </div>
-          <div className="text-xs text-muted-foreground break-all">
-            Requested by <span className="text-foreground">{requestedBy}</span>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-          <button
+    <ReaderNotice
+      icon={MailCheck}
+      label={t('label')}
+      actions={(
+        <>
+          <ReaderNoticeAction
             onClick={async () => {
               setState('sending');
               try {
                 await onSend();
+                focusWhenSent.current = true;
                 setState('sent');
-              } catch {
-                setState('idle');
+              } catch (error) {
+                setState(error instanceof SendUnconfirmedError ? 'unconfirmed' : 'idle');
               }
             }}
             disabled={state === 'sending'}
-            className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground px-3 py-1.5 rounded-md border border-border hover:bg-muted transition-colors min-h-[36px] disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {state === 'sending' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <MailCheck className="w-3.5 h-3.5" />}
-            {t('send')}
-          </button>
-          <button
-            onClick={onIgnore}
-            className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground px-3 py-1.5 rounded-md border border-border hover:bg-muted transition-colors min-h-[36px]"
-          >
-            <X className="w-3.5 h-3.5" />
-            {t('ignore')}
-          </button>
-        </div>
-      </div>
-    </div>
+            {state === 'sending' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {state === 'unconfirmed' ? errors('retry') : t('send')}
+          </ReaderNoticeAction>
+          <ReaderNoticeAction onClick={onIgnore}>{t('ignore')}</ReaderNoticeAction>
+        </>
+      )}
+    >
+      {t('prompt')}
+      <span className="block text-xs break-all">{t('requested_by', { address: requestedBy })}</span>
+    </ReaderNotice>
   );
 }

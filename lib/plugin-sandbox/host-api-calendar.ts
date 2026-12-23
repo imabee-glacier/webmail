@@ -13,14 +13,17 @@ import type {
 } from '../plugin-types';
 import type {
   Calendar, CalendarEvent, CalendarEventAlert, CalendarLink, CalendarParticipant, CalendarRecurrenceRule,
-  CalendarRelation, CalendarTask, ContactCard,
+  CalendarRelation, CalendarTask,
 } from '../jmap/types';
 import type { IJMAPClient } from '../jmap/client-interface';
+import type { ApiMethods } from './api-method';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { useTaskStore } from '@/stores/task-store';
 import { useIdentityStore } from '@/stores/identity-store';
 import { useSettingsStore } from '@/stores/settings-store';
+import { useAccountStore } from '@/stores/account-store';
 import { useContactStore } from '@/stores/contact-store';
+import { resolveBirthdayLogin } from '@/lib/birthday-address-books';
 import {
   BIRTHDAY_CALENDAR_ID,
   createBirthdayCalendar,
@@ -32,13 +35,14 @@ import { pluginHasPermission } from './permissions';
 import { eventToView, taskToView } from '../plugin-projection';
 import { expandRecurringEvents } from '../recurrence-expansion';
 import { buildParticipantMap } from '../calendar-participants';
-import { parseDurationSeconds } from '../calendar-event-normalization';
+import { locationsWithName } from '../calendar-event-normalization';
+import { parseDurationSeconds } from '@/lib/calendar-duration';
 import { parseAlertOffset, withOwnAlertIds } from '../calendar-alerts';
 import { plainDescriptionFields } from '../calendar-description';
 import { patchPath } from '../jmap/patch-object';
 import { isValidEmail } from '../validation';
 import { getEffectiveTimeZone } from '../timezone';
-import { generateUUID } from '../utils';
+import { generateUUID } from '../uuid';
 import {
   isPlainRecord, readBoolean, readId, readInteger, readObject, readString, sessionClient,
 } from './host-api-input';
@@ -244,16 +248,20 @@ async function birthdayCalendarName(): Promise<string> {
   return 'Birthdays';
 }
 
-async function ensureContacts(client: IJMAPClient): Promise<ContactCard[]> {
+async function ensureBirthdayContacts(client: IJMAPClient) {
   const store = useContactStore.getState();
-  if (!store.contactsLoaded && store.contacts.length === 0 && client?.supportsContacts?.()) {
-    try {
-      await store.fetchContacts(client);
-    } catch {
-      // Ignore network errors; proceed with current contacts
+  if (client?.supportsContacts?.()) {
+    const tasks: Promise<unknown>[] = [];
+    if (!store.contactsLoaded && store.contacts.length === 0) {
+      tasks.push(store.fetchContacts(client).catch(() => {}));
     }
+    if (store.addressBooks.length === 0) {
+      tasks.push(store.fetchAddressBooks(client).catch(() => {}));
+    }
+    if (tasks.length > 0) await Promise.all(tasks);
   }
-  return useContactStore.getState().contacts;
+  const next = useContactStore.getState();
+  return { contacts: next.contacts, addressBooks: next.addressBooks };
 }
 
 export async function doCalendarListCalendars(plugin?: InstalledPlugin): Promise<CalendarView[]> {
@@ -304,15 +312,20 @@ export async function doCalendarGetEvents(options: unknown, plugin?: InstalledPl
     .filter((e) => !calendarIds || Object.keys(e.calendarIds || {}).some((id) => e.calendarIds[id] && calendarIds.has(id)));
 
   const canReadContacts = plugin ? pluginHasPermission(plugin, 'contacts:read') : false;
-  const { showBirthdayCalendar } = useSettingsStore.getState();
+  const { showBirthdayCalendar, birthdayAddressBooks } = useSettingsStore.getState();
   if (showBirthdayCalendar && canReadContacts && (!calendarIds || calendarIds.has(BIRTHDAY_CALENDAR_ID))) {
-    const contacts = await ensureContacts(client);
+    const { contacts, addressBooks } = await ensureBirthdayContacts(client);
+    const activeLogin = resolveBirthdayLogin(useAccountStore.getState().activeAccountId, client);
     // A birthday lasts its whole day. Keep the ones whose day overlaps the
     // range the way the server does for regular events: the day ends after
     // `from` and starts before `to`, so `to` itself is excluded.
     const rangeStart = parseISO(start);
     const rangeEnd = parseISO(end);
-    const birthdays = generateBirthdayEvents(contacts, subDays(rangeStart, 1).toISOString(), end)
+    const birthdays = generateBirthdayEvents(contacts, subDays(rangeStart, 1).toISOString(), end, {
+      addressBooks,
+      choices: birthdayAddressBooks,
+      activeLogin,
+    })
       .filter((b) => {
         const dayStart = parseISO(b.start);
         return dayStart < rangeEnd && addDays(dayStart, 1) > rangeStart;
@@ -359,13 +372,18 @@ export async function doCalendarGetEvent(id: unknown, plugin?: InstalledPlugin):
   const eventId = readId(id, method);
   if (eventId.startsWith('birthday-')) {
     const canReadContacts = plugin ? pluginHasPermission(plugin, 'contacts:read') : false;
-    const { showBirthdayCalendar } = useSettingsStore.getState();
+    const { showBirthdayCalendar, birthdayAddressBooks } = useSettingsStore.getState();
     if (!showBirthdayCalendar || !canReadContacts) return null;
     const client = sessionClient(method);
-    const contacts = await ensureContacts(client);
+    const { contacts, addressBooks } = await ensureBirthdayContacts(client);
+    const activeLogin = resolveBirthdayLogin(useAccountStore.getState().activeAccountId, client);
     const match = eventId.match(/^birthday-(.+)-(\d{4})$/);
     const year = match ? parseInt(match[2], 10) : new Date().getFullYear();
-    const birthdays = generateBirthdayEvents(contacts, `${year}-01-01T00:00:00`, `${year}-12-31T23:59:59`);
+    const birthdays = generateBirthdayEvents(contacts, `${year}-01-01T00:00:00`, `${year}-12-31T23:59:59`, {
+      addressBooks,
+      choices: birthdayAddressBooks,
+      activeLogin,
+    });
     const found = birthdays.find((b) => b.id === eventId);
     return found ? eventToView(found) : null;
   }
@@ -432,16 +450,6 @@ function recurrenceOf(value: unknown, method: string): CalendarEvent['recurrence
   return [createRecurrenceRule(r.frequency as CalendarRecurrenceRule['frequency'], overrides)];
 }
 
-function locationsOf(location: string): CalendarEvent['locations'] {
-  if (!location) return null;
-  return {
-    loc1: {
-      '@type': 'Location', name: location, description: null, locationTypes: null,
-      coordinates: null, timeZone: null, links: null, relativeTo: null,
-    },
-  } as CalendarEvent['locations'];
-}
-
 /** Attendees as stored on the event, with the user as organizer. No invitations are sent. */
 function participantsOf(value: unknown, method: string): Pick<CalendarEvent, 'participants' | 'organizerCalendarAddress'> {
   if (!Array.isArray(value)) throw new Error(`${method}: participants must be an array`);
@@ -499,7 +507,7 @@ export async function doCalendarCreateEvent(input: unknown, pluginId = 'unknown'
   }
   if (data.location !== undefined) {
     const location = readString(data.location, method, 'location', MAX_LOCATION, { trim: true });
-    if (location) event.locations = locationsOf(location);
+    if (location) event.locations = locationsWithName(location);
   }
   if (data.participants !== undefined) {
     const p = participantsOf(data.participants, method);
@@ -527,9 +535,7 @@ export async function doCalendarUpdateEvent(id: unknown, patch: unknown): Promis
   if (data.description !== undefined) {
     updates.description = readString(data.description, method, 'description', MAX_DESCRIPTION, { trim: true });
   }
-  if (data.location !== undefined) {
-    updates.locations = locationsOf(readString(data.location, method, 'location', MAX_LOCATION, { trim: true }));
-  }
+  const location = data.location !== undefined ? readString(data.location, method, 'location', MAX_LOCATION, { trim: true }) : undefined;
   if (data.participants !== undefined) Object.assign(updates, participantsOf(data.participants, method));
   if (data.repeat !== undefined) updates.recurrenceRules = recurrenceOf(data.repeat, method);
 
@@ -540,6 +546,8 @@ export async function doCalendarUpdateEvent(id: unknown, patch: unknown): Promis
   const existing = await eventForMutation(client, method, eventId);
   // A plugin writes plain text, also over an HTML description.
   if (updates.description !== undefined) Object.assign(updates, plainDescriptionFields(existing, updates.description));
+  // The location keeps the members it had besides its name.
+  if (location !== undefined) updates.locations = location ? locationsWithName(location, existing.locations) : null;
 
   const timeKeys = ['start', 'end', 'duration', 'timeZone', 'isAllDay'] as const;
   if (timeKeys.some((k) => data[k] !== undefined)) {
@@ -570,7 +578,7 @@ export async function doCalendarDeleteEvent(id: unknown): Promise<void> {
 // ─── Tasks ────────────────────────────────────────────────────
 
 const TASK_FIELDS = [
-  'title', 'description', 'due', 'priority', 'calendarId', 'alerts', 'links', 'relatedTo',
+  'title', 'description', 'due', 'priority', 'calendarId', 'alerts', 'links', 'relatedTo', 'keywords',
 ] as const;
 /** Most alerts a plugin may give a task. */
 export const MAX_PLUGIN_TASK_ALERTS = 5;
@@ -578,6 +586,8 @@ export const MAX_PLUGIN_TASK_ALERTS = 5;
 export const MAX_PLUGIN_TASK_LINKS = 10;
 /** Most relations a plugin may give a task. */
 export const MAX_PLUGIN_TASK_RELATIONS = 10;
+/** Most keywords a plugin may give a task. */
+export const MAX_PLUGIN_TASK_KEYWORDS = 10;
 const MAX_HREF = 2048;
 const MAX_LINK_TITLE = 500;
 const MAX_RELATED_UID = 998;
@@ -595,7 +605,7 @@ const RELATED_UID_RE = /^(?:<[!-;=?-~]+>|[!-;=?-~]+)$/;
 const CONTROL_RE = /\p{Cc}/u;
 
 /** The maps a plugin edits on a task, each keyed as JSCalendar keys it. */
-const TASK_MAPS = ['alerts', 'links', 'relatedTo'] as const;
+const TASK_MAPS = ['alerts', 'links', 'relatedTo', 'keywords'] as const;
 type TaskMap = typeof TASK_MAPS[number];
 
 /**
@@ -753,10 +763,20 @@ function relatedToOf(value: unknown, method: string): MapChange<CalendarRelation
     });
 }
 
+/** A task's keywords: `{ keyword: true }` sets one, null removes it. */
+function keywordsOf(value: unknown, method: string): MapChange<true> {
+  return readMapChange(value, method, 'keywords', MAX_PLUGIN_TASK_KEYWORDS, (k) => MEMBER_ID_RE.test(k),
+    '1-64 letters, digits or . _ -', (entry, field) => {
+      if (entry !== true) throw new Error(`${method}: ${field} must be true, or null to remove it`);
+      return true;
+    });
+}
+
 interface TaskMapChanges {
   alerts?: MapChange<CalendarEventAlert>;
   links?: MapChange<CalendarLink>;
   relatedTo?: MapChange<CalendarRelation>;
+  keywords?: MapChange<true>;
 }
 
 /** The plugin's map changes, read and checked before anything is asked of the server. */
@@ -765,6 +785,7 @@ function mapChangesOf(data: Record<string, unknown>, method: string): TaskMapCha
   if (data.alerts !== undefined) changes.alerts = alertsOf(data.alerts, method);
   if (data.links !== undefined) changes.links = linksOf(data.links, method);
   if (data.relatedTo !== undefined) changes.relatedTo = relatedToOf(data.relatedTo, method);
+  if (data.keywords !== undefined) changes.keywords = keywordsOf(data.keywords, method);
   return changes;
 }
 
@@ -814,6 +835,7 @@ function updateMaps(method: string, task: CalendarTask, changes: TaskMapChanges)
     alerts: MAX_PLUGIN_TASK_ALERTS,
     links: MAX_PLUGIN_TASK_LINKS,
     relatedTo: MAX_PLUGIN_TASK_RELATIONS,
+    keywords: MAX_PLUGIN_TASK_KEYWORDS,
   };
   for (const name of TASK_MAPS) {
     const change = changes[name] as MapChange<unknown> | undefined;
@@ -879,11 +901,26 @@ function isDone(task: CalendarTask): boolean {
 
 export async function doTasksList(options: unknown): Promise<TaskView[]> {
   const method = 'tasks.list';
-  const opts = readObject(options, method, 'options', ['includeCompleted'], true);
+  const opts = readObject(options, method, 'options', ['includeCompleted', 'calendarIds'], true);
   const includeCompleted = opts.includeCompleted === undefined
     ? false
     : readBoolean(opts.includeCompleted, method, 'includeCompleted');
-  const tasks = await sessionClient(method).getCalendarTasks();
+  // Without calendarIds every calendar of every account the user may read
+  // is listed, and Stalwart has no filter for tasks: each object comes,
+  // events too. A plugin that wants only some task lists names them.
+  let calendarIds: string[] | undefined;
+  if (opts.calendarIds !== undefined) {
+    if (!Array.isArray(opts.calendarIds) || opts.calendarIds.length === 0 || opts.calendarIds.length > 100) {
+      throw new Error(`${method}: calendarIds must be an array of 1 to 100 ids`);
+    }
+    const named = opts.calendarIds.map((id, i) => readId(id, method, `calendarIds[${i}]`));
+    // The birthday calendar comes from listCalendars but holds no tasks and
+    // isn't on the server. An empty list would mean every calendar to the
+    // client, so a call that names only it gets no tasks.
+    calendarIds = [...new Set(named)].filter((id) => id !== BIRTHDAY_CALENDAR_ID);
+    if (calendarIds.length === 0) return [];
+  }
+  const tasks = await sessionClient(method).getCalendarTasks(calendarIds);
   return tasks
     .filter((t) => includeCompleted || !isDone(t))
     .slice(0, MAX_PLUGIN_TASKS)
@@ -919,7 +956,7 @@ async function requireTask(client: IJMAPClient, method: string, id: string): Pro
 }
 
 /**
- * The task with its alerts, links and relations as the server
+ * The task with its alerts, links, relations and keywords as the server
  * holds them now: the store's copy may be older, and a map the task seems
  * not to have is written whole, which would drop what the server gained.
  */
@@ -931,6 +968,7 @@ async function withServerMaps(client: IJMAPClient, task: CalendarTask): Promise<
     alerts: server.alerts ?? null,
     links: server.links ?? null,
     relatedTo: server.relatedTo ?? null,
+    keywords: server.keywords ?? null,
     useDefaultAlerts: server.useDefaultAlerts,
   };
 }
@@ -1040,3 +1078,22 @@ export async function doTasksDelete(id: unknown): Promise<void> {
   await requireTask(client, method, taskId);
   await useTaskStore.getState().deleteTask(client, taskId);
 }
+
+/**
+ * Calendar events and tasks. Reads go to the server; writes go through the
+ * calendar and task stores so their plugin hooks run. None of them sends
+ * invitations.
+ */
+export const CALENDAR_METHODS: ApiMethods = {
+  'calendar.listCalendars': { permission: 'calendar:read', run: (plugin) => doCalendarListCalendars(plugin) },
+  'calendar.getEvents': { permission: 'calendar:read', run: (plugin, args) => doCalendarGetEvents(args[0], plugin) },
+  'calendar.getEvent': { permission: 'calendar:read', run: (plugin, args) => doCalendarGetEvent(args[0], plugin) },
+  'calendar.createEvent': { permission: 'calendar:write', run: (plugin, args) => doCalendarCreateEvent(args[0], plugin.id) },
+  'calendar.updateEvent': { permission: 'calendar:write', run: (_plugin, args) => doCalendarUpdateEvent(args[0], args[1]) },
+  'tasks.list': { permission: 'tasks:read', run: (_plugin, args) => doTasksList(args[0]) },
+  'tasks.get': { permission: 'tasks:read', run: (_plugin, args) => doTasksGet(args[0]) },
+  'tasks.create': { permission: 'tasks:write', run: (_plugin, args) => doTasksCreate(args[0]) },
+  'tasks.update': { permission: 'tasks:write', run: (_plugin, args) => doTasksUpdate(args[0], args[1]) },
+  'tasks.setComplete': { permission: 'tasks:write', run: (_plugin, args) => doTasksSetComplete(args[0], args[1]) },
+  'tasks.acknowledgeAlert': { permission: 'tasks:write', run: (_plugin, args) => doTasksAcknowledgeAlert(args[0], args[1], args[2]) },
+};

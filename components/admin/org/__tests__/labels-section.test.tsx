@@ -1,6 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => {
+  const { createTranslator } = await import('use-intl/core');
+  const messages = (await import('@/locales/en/common.json')).default;
+  return {
+    useTranslations: (namespace?: string) => createTranslator({ locale: 'en', messages, namespace: namespace as never }),
+    useLocale: () => 'en',
+    useFormatter: () => ({ dateTime: (d: Date | string) => String(d), relativeTime: (d: Date | string) => String(d), number: (n: number) => String(n) }),
+  };
+});
+
 // Organisation > Classification: presets, the list editor, default and
 // required, the extra header, the VS-NfD warning, and a scope that has its
 // own scheme as a whole (labels merge as one section).
@@ -29,7 +40,7 @@ import { DEFAULT_POLICY } from '@/lib/admin/types';
 
 const POLICY = {
   restrictions: {}, features: {}, defaults: {}, themePolicy: {},
-  forceEnabledPlugins: [], approvedPlugins: [], forceEnabledThemes: [],
+  forceEnabledPlugins: [], forceEnabledThemes: [],
   organisation: {},
   scopes: [{ id: 'gov', label: 'Gov', match: { domains: ['gov.example'] }, policy: {} }],
 };
@@ -75,6 +86,16 @@ describe('Classification section', () => {
     expect(labels.required).toBe(true);
     // What the server keeps of it is the same.
     expect(sanitizeOrganisationPolicy(puts[0].organisation).labels.list[2].subjectPrefix).toBe('[Confidential]');
+  });
+
+  it('saves the encryption requirement only on the chosen label', async () => {
+    await renderSection();
+    fireEvent.change(screen.getByTestId('org-labels-preset'), { target: { value: 'generic' } });
+    fireEvent.click(within(screen.getAllByTestId('org-label-item')[2]).getByText('Confidential'));
+    fireEvent.click(screen.getByTestId('org-label-encryption'));
+    await act(async () => { await latest!.save(); });
+    const { labels } = sanitizeOrganisationPolicy(puts[0].organisation);
+    expect(labels.list.filter(l => l.requireEncryption).map(l => l.id)).toEqual(['confidential']);
   });
 
   it('offers no grade above VS-NfD in the German preset', async () => {

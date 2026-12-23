@@ -1,10 +1,13 @@
 "use client";
 
 import { spamApplicableIn } from "@/lib/spam-applicable";
+import { useSelectionBatchActions } from "@/components/email/use-selection-batch-actions";
 import { Email, ThreadGroup } from "@/lib/jmap/types";
-import { MemoizedThreadListItem, listMailboxRole } from "./thread-list-item";
+import { MemoizedThreadListItem, type ListFolder } from "./thread-list-item";
+import { useRowSlots } from "./list-row-slots";
 import { ListColumnsHeader } from "./list-columns";
 import { useListboxFocus } from "./list-a11y";
+import { useListHeadHint } from "./use-list-head-hint";
 import { useStableHandlers } from "@/hooks/use-stable-handlers";
 import type { Attachment } from "@/lib/jmap/types";
 import type { LoadListAttachments } from "@/lib/list-attachments";
@@ -18,51 +21,58 @@ import { useMessageActionShortcut } from "./message-action-shortcuts";
 import { ViewSourceDialog } from "./view-source-dialog";
 import { useCopyToAccount, useEmailExport, requestPrint } from "@/hooks/use-message-file-actions";
 import { BatchTagButton } from "./batch-tag-button";
-import { cn, cleanPreview } from "@/lib/utils";
-import { Trash2, Mail, MailX, MailOpen, Loader2, SearchX, AlertTriangle, CalendarClock, ShieldCheck, ShieldAlert, Archive, MoreVertical, X, FolderX, Fish, FolderInput } from "@/components/icons";
+import { cn } from "@/lib/cn";
+import { cleanMailListPreview } from "@/lib/mail-list-preview";
+import { Trash2, Mail, MailX, MailOpen, Loader2, SearchX, AlertTriangle, CalendarClock, ShieldCheck, ShieldAlert, Archive, MoreVertical, X, FolderX, FolderInput, FishHook } from "@/components/icons";
 import { createPortal } from "react-dom";
 import { ContextMenu } from "@/components/ui/context-menu";
 import { MoveFolderList, moveMenuIsEmpty, useMoveMenu } from "./move-target-list";
 import { useChooseMoveFolder } from "./move-to-dialog";
+import { pointAnchorRect } from "@/components/ui/anchored-popover";
 import { resolveMoveOwnerAccountId } from "@/lib/move-targets";
-import { getMailboxPath } from "@/lib/utils";
 import { emptyFolderLabelKey, emptyFolderPrompt } from "@/lib/empty-folder-text";
+import { currentStoreEpoch } from "@/lib/store-epoch";
 import { usePluginSlotOffers } from "@/hooks/use-plugin-slot-offers";
 import { useAccountStore } from "@/stores/account-store";
 import { usePhishingReport } from "@/hooks/use-phishing-report";
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
+import { memo, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, type MouseEvent as ReactMouseEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
-import { batchToastTitle, selectionRowCount } from "@/lib/selection-toast";
+import { selectionRowCount } from "@/lib/selection-toast";
 import { Spinner } from "@/components/ui/spinner";
 import { EmptyState } from "@/components/ui/empty-state";
 import { useArchiveActionEnabled } from "@/lib/archive-gate";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { useEmailStore, resolveEmailBlobContext, ArchiveMailboxNotFoundError, resolveSelectedEmails, bulkDeleteIsPermanent, shouldConfirmBulkDelete, removalFolder, canRemoveFromFolder, restoreBatchesForSelection, type ListRow , type CrossAccountMoveReceipt } from "@/stores/email-store";
+import { useEmailStore } from "@/stores/email-store";
+import { reloadCurrentEmailList } from "@/stores/email/reload-list";
+import { resolveEmailBlobContext } from "@/stores/email/routing";
+import { resolveSelectedEmails } from "@/stores/email/source-batches";
+import { removalFolder, canRemoveFromFolder } from "@/stores/email/moves";
+import { type ListRow } from "@/stores/email/types";
 import { useRemoveFromFolder } from "@/hooks/use-remove-from-folder";
 import { useShallow } from "zustand/react/shallow";
 import { useAuthStore } from "@/stores/auth-store";
 import { useOpenEmailInWindow } from "@/hooks/use-popouts-available";
-import { useIsDesktop } from "@/hooks/use-media-query";
 import { useIsEmbedded } from "@/hooks/use-is-embedded";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useListRowShape } from "@/hooks/use-list-row-shape";
 import { MailListRowsSkeleton, type MailRowShape } from "@/components/boot-skeleton/mail-skeleton";
-import type { Density } from "@/lib/density";
+import { densityShowsAttachmentChips, type Density } from "@/lib/density";
 import { useUIStore } from "@/stores/ui-store";
 import { useMessageListTabsStore } from "@/stores/message-list-tabs-store";
-import { emailKeyFor, groupEmailsByThread, sortThreadGroups, threadKeyFor, getEmailTagIds } from "@/lib/thread-utils";
+import { emailKeyFor, groupEmailsByThread, sortThreadGroups, threadKeyFor, getThreadTagIds } from "@/lib/thread-utils";
+import { listRowWhere } from "@/stores/email/row-where";
+import { rowMessages } from "@/lib/conversation-row";
 import { useContextMenu } from "@/hooks/use-context-menu";
 import { useConfirmDialog } from "@/hooks/use-confirm-dialog";
+import { isFullCatalogReady, waitForFullCatalog } from "@/i18n/catalog-ready";
 import { useTranslations } from "next-intl";
 import { RowTranslatorsProvider } from "./row-translators";
 import { localizeMailboxName } from "@/lib/mailbox-label";
 import { toast } from "@/stores/toast-store";
-import { confirmMailRemoval } from "@/lib/mail-removal-confirm";
-import { markSelectionReadWithUndo, runBatchEmailAction, setSelectionStarredWithUndo, setSelectionTagWithUndo, toastWithUndo, undoLabels, undoMoveAction } from "@/lib/email-action-toast";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { measureVisibleRow } from "@/lib/virtual-row-measure";
-import { TagDisplayContext, useMeasuredTagDisplay } from "@/hooks/use-tag-display";
+import { TagDisplaySourceContext, useMeasuredTagDisplaySource } from "@/hooks/use-tag-display";
 import { SearchChips } from "@/components/search/search-chips";
 import { isFilterEmpty, DEFAULT_SEARCH_FILTERS } from "@/lib/jmap/search-utils";
 import { getRuleAccountAddresses, resolveQuickRuleTarget } from "@/lib/filters/quick-rule-target";
@@ -70,16 +80,26 @@ import { emitThreadExpand } from "@/lib/plugin-thread-expand";
 import { normalizeAddress } from "@/lib/filters/quick-rules";
 import { PluginSlot } from "@/components/plugins/plugin-slot";
 import { PluginListFilters, useFolderListFiltered } from "./plugin-list-filters";
-import { PluginActions, useFolderAccountKind } from "@/components/plugins/plugin-actions";
+import { TeamListFilters } from "@/components/team-mailboxes/team-list-filters";
+import { UNIFIED_TEAM_FILTER_KEY, useTeamListFilter } from "@/lib/team-mailboxes/list-filter";
+import { PluginActions, PluginMenuSection, useFolderAccountKind } from "@/components/plugins/plugin-actions";
 import { useUnreadFirstSection } from "@/hooks/use-unread-first-section";
 import { useTimeoutWhileMounted } from "@/hooks/use-timeout-while-mounted";
-import { unreadSectionRowCount } from "@/lib/unread-first";
+import { unreadSectionRowCount, unreadSectionSize, unreadSectionStep } from "@/lib/unread-first";
 import type { OpenableEmail } from "@/lib/plugin-sandbox/open-email";
 import { MvListSectionHeader } from "./mv-list-section-header";
+import { ListDateGroupHeader, LIST_DATE_GROUP_HEADER_HEIGHT } from "./list-date-group-header";
+import { sortChoiceFor } from "./mail-list-menus";
+import { listDateGroupLabel, sectionThreadsByDate, type ListDateSection } from "@/lib/list-date-groups";
+import { getEffectiveTimeZone, getWallClock } from "@/lib/timezone";
+import { getEffectiveLocale } from "@/i18n/detect-locale";
+import { resolveDateLocale } from "@/lib/date-format";
 import { PluginSearchResults } from "./plugin-search-results";
-import { commonTagScope } from "@/hooks/use-account-tags";
 import { FolderRetentionLine } from "./retention-notice";
+import { useMoveFolders, useMoveUnavailableHint } from "@/hooks/use-move-folders";
 import { canExport, canPrint } from "@/lib/device-policy";
+import "@/lib/mail-list-motion";
+import { noteMailContentPainted } from "@/lib/plugin-sandbox/start-gate";
 
 interface EmailListProps {
   emails: Email[];
@@ -106,25 +126,37 @@ interface EmailListProps {
   onReply?: (email: Email) => void;
   onReplyAll?: (email: Email) => void;
   onForward?: (email: Email) => void;
+  onReplyWithAttachments?: (email: Email, all: boolean) => void;
   onForwardAsAttachment?: (email: Email) => void;
   onBatchForwardAsAttachment?: () => void;
   /** The empty search state's "Clear search". */
   onClearSearch?: () => void;
   /** The empty Drafts folder's "Compose". */
   onCompose?: () => void;
-  onMarkAsRead?: (email: Email, read: boolean) => void;
-  onToggleStar?: (email: Email) => void;
-  onTogglePinned?: (email: Email) => void;
-  onDelete?: (email: Email) => void;
-  onArchive?: (email: Email) => void;
-  /** `emailKey` (emailKeyFor of the row) tells namesakes in other accounts apart. */
-  onSetTag?: (emailId: string, tagId: string | null, emailKey?: string) => void;
-  onMoveToMailbox?: (emailId: string, mailboxId: string, emailKey?: string) => void;
-  onMarkAsSpam?: (email: Email) => void;
-  onUndoSpam?: (email: Email) => void;
+  /** Retries loading the message list after a load error. */
+  onRetry?: () => void;
+  /** A row was ticked or unticked by hand (checkbox, Ctrl/Shift+click, a click in selection mode). */
+  onRowTick?: (email: Email) => void;
+  /** `conversation`: every message of a conversation row, which the change covers. */
+  onMarkAsRead?: (email: Email, read: boolean, conversation?: Email[]) => void;
+  /** `conversation`: every message of a conversation row; a starred row unstars them all (#1985). */
+  onToggleStar?: (email: Email, conversation?: Email[]) => void;
+  onTogglePinned?: (email: Email, conversation?: Email[]) => void;
+  onDelete?: (email: Email, conversation?: Email[]) => void;
+  onArchive?: (email: Email, conversation?: Email[]) => void;
+  /**
+   * `emailKey` (emailKeyFor of the row) tells namesakes in other accounts apart.
+   * `conversation`: every message of a conversation row, which the change covers.
+   */
+  onSetTag?: (emailId: string, tagId: string | null, emailKey?: string, conversation?: Email[]) => void;
+  onMoveToMailbox?: (emailId: string, mailboxId: string, emailKey?: string, conversation?: Email[]) => void;
+  onMarkAsSpam?: (email: Email, conversation?: Email[]) => void;
+  onUndoSpam?: (email: Email, conversation?: Email[]) => void;
   onOpenAttachment?: (email: Email, attachment: Attachment) => void;
   loadAttachments?: LoadListAttachments;
   onEditDraft?: (email: Email) => void;
+  /** In Sent: a new message filled in as this one went out (#1781). */
+  onEditAsNew?: (email: Email) => void;
   isScheduledView?: boolean;
   onLoadMoreScheduled?: () => void;
   onCancelScheduledForEdit?: (email: Email) => void | Promise<void>;
@@ -144,12 +176,15 @@ interface EmailListProps {
 }
 
 /**
- * What the virtual list draws: a row, or in the "Unread first" inbox a
- * section's header and the line an empty Unread section shows.
+ * What the virtual list draws: a row, in the "Unread first" inbox a
+ * section's header and the line an empty Unread section shows, or with
+ * "Group by date" a date group's header.
  */
 type ListItem =
   | { kind: 'row'; thread: ThreadGroup }
   | { kind: 'header'; section: 'unread' | 'rest' }
+  // `id` tells apart two runs of the same group, should the order ever split one.
+  | { kind: 'date-header'; group: ListDateSection['key']; id: string }
   | { kind: 'unread-empty' };
 
 /** The most messages "Select all N conversations" loads to tick them (mail-p2-11). */
@@ -157,6 +192,11 @@ const SELECT_ALL_LIMIT = 5000;
 
 /** Below this width the batch toolbar drops its labels (see batchNarrow). */
 const BATCH_TOOLBAR_WIDE = 640;
+
+/** Rows drawn beyond each edge of the screen, so scrolling never shows a gap. */
+const LIST_OVERSCAN = 5;
+/** The same for the list's first draw, which waits for every row it draws. */
+const FIRST_DRAW_OVERSCAN = 1;
 
 // Declared out here so re-renders of the list keep the same element. Inside
 // EmailList every render made a new component, which remounted the skeleton
@@ -167,10 +207,19 @@ function LoadingSkeleton({ shape, density, preview }: { shape: MailRowShape; den
   return <MailListRowsSkeleton shape={shape} density={density} preview={preview} className="contents" />;
 }
 
+/** No folded date groups. */
+const NO_GROUPS: ReadonlySet<string> = new Set();
+
+/**
+ * How long the last folder's rows stay on screen while the next folder loads
+ * before the skeleton rows replace them.
+ */
+const SWITCH_SKELETON_DELAY_MS = 300;
+
 /** Rows per page in simple mode's paged list. */
 const LIST_PAGE_SIZE = 50;
 
-export function EmailList({
+export const EmailList = memo(function EmailList({
   emails,
   selectedEmailKey,
   onEmailSelect,
@@ -187,10 +236,13 @@ export function EmailList({
   onReply,
   onReplyAll,
   onForward,
+  onReplyWithAttachments,
   onForwardAsAttachment,
   onBatchForwardAsAttachment,
   onClearSearch,
   onCompose,
+  onRetry,
+  onRowTick,
   onMarkAsRead,
   onToggleStar,
   onTogglePinned,
@@ -203,6 +255,7 @@ export function EmailList({
   loadAttachments,
   onMoveToMailbox,
   onEditDraft,
+  onEditAsNew,
   isScheduledView = false,
   hideBatchToolbar = false,
   onLoadMoreScheduled,
@@ -214,33 +267,28 @@ export function EmailList({
   const t = useTranslations('email_list');
   const tContextMenu = useTranslations('context_menu');
   const openInWindow = useOpenEmailInWindow();
-  const tSpam = useTranslations('email_viewer.spam');
-  const tNotifications = useTranslations('notifications');
-  const tSelection = useTranslations('selectionView');
-  const tViewer = useTranslations('email_viewer');
   const tSidebar = useTranslations('sidebar');
   const tListExtra = useTranslations('mail_list_extra');
   const tRoot = useTranslations();
+  const tNotifications = useTranslations('notifications');
   const tUnread = useTranslations('account_unread');
   const mountainViewList = useSettingsStore((state) => state.interfaceLayout === 'mountain-view');
-  const isDesktopPane = useIsDesktop();
   const isEmbeddedList = useIsEmbedded();
-  const undo = undoLabels(tNotifications);
-  const tRemove = useTranslations('email_list.confirm_remove');
-  const { client } = useAuthStore(useShallow((state) => ({ client: state.client })));
+
+  const { client, activeAccountId } = useAuthStore(useShallow((state) => ({
+    client: state.client,
+    activeAccountId: state.activeAccountId,
+  })));
   const {
     selectedEmailKeys,
     selectAllEmails: _selectAllEmails,
     clearSelection,
-    batchDelete,
-    batchMoveToMailbox,
-    batchArchive,
-    batchMarkAsSpam,
-    batchUndoSpam,
     loadMoreEmails,
     hasMoreEmails,
     isLoadingMore,
     mailboxes,
+    accountMailboxes,
+    viewingAccountId,
     selectedMailbox,
     emptyMailbox,
     expandedThreadIds,
@@ -251,6 +299,7 @@ export function EmailList({
     autoMarkExpandedThreadAsRead,
     collapseAllThreads,
     threadEmailCounts,
+    draftThreads,
     searchFilters,
     setSearchFilters,
     clearSearchFilters,
@@ -258,19 +307,17 @@ export function EmailList({
     searchQuery,
     isUnifiedView,
     unifiedRole,
+    listError,
   } = useEmailStore(useShallow((state) => ({
     selectedEmailKeys: state.selectedEmailKeys,
     selectAllEmails: state.selectAllEmails,
     clearSelection: state.clearSelection,
-    batchDelete: state.batchDelete,
-    batchMoveToMailbox: state.batchMoveToMailbox,
-    batchArchive: state.batchArchive,
-    batchMarkAsSpam: state.batchMarkAsSpam,
-    batchUndoSpam: state.batchUndoSpam,
     loadMoreEmails: state.loadMoreEmails,
     hasMoreEmails: state.hasMoreEmails,
     isLoadingMore: state.isLoadingMore,
     mailboxes: state.mailboxes,
+    accountMailboxes: state.accountMailboxes,
+    viewingAccountId: state.viewingAccountId,
     selectedMailbox: state.selectedMailbox,
     emptyMailbox: state.emptyMailbox,
     expandedThreadIds: state.expandedThreadIds,
@@ -281,6 +328,7 @@ export function EmailList({
     autoMarkExpandedThreadAsRead: state.autoMarkExpandedThreadAsRead,
     collapseAllThreads: state.collapseAllThreads,
     threadEmailCounts: state.threadEmailCounts,
+    draftThreads: state.draftThreads,
     searchFilters: state.searchFilters,
     setSearchFilters: state.setSearchFilters,
     clearSearchFilters: state.clearSearchFilters,
@@ -288,17 +336,57 @@ export function EmailList({
     searchQuery: state.searchQuery,
     isUnifiedView: state.isUnifiedView,
     unifiedRole: state.unifiedRole,
+    listError: state.listError,
   })));
+
+  // Folders of the account currently being browsed: folder ids repeat across
+  // logins (e.g. every Stalwart account has Trash id "d"), so looking up
+  // `selectedMailbox` in `state.mailboxes` would read the primary account's
+  // folder count when viewing a secondary account (#2214).
+  const viewMailboxes = useMemo(
+    () => (viewingAccountId
+      ? (accountMailboxes[viewingAccountId] ?? (viewingAccountId === activeAccountId ? mailboxes : []))
+      : mailboxes),
+    [viewingAccountId, accountMailboxes, mailboxes, activeAccountId],
+  );
+
+  const handleRetry = useCallback(() => {
+    if (onRetry) {
+      onRetry();
+      return;
+    }
+    if (client) reloadCurrentEmailList(client, { isScheduledView });
+  }, [onRetry, client, isScheduledView]);
 
   // In aggregate role-views (e.g. "All Junk") the selected mailbox is virtual, so
   // there is no concrete mailbox to read the role from. Fall back to the unified
   // role so contextual actions (e.g. mark-as-spam ↔ not-spam) behave as if inside
   // that role's folder.
   const effectiveMailboxRole =
-    mailboxes.find(m => m.id === selectedMailbox)?.role
+    viewMailboxes.find(m => m.id === selectedMailbox)?.role
     ?? (isUnifiedView ? (unifiedRole ?? undefined) : undefined);
   // Spam is pointless on your own outgoing mail, as in the context menu.
   const spamApplicable = spamApplicableIn(effectiveMailboxRole);
+  // Conversations with a reply saved as a draft (#1798). Not in Drafts,
+  // whose rows are the drafts.
+  const replyDraftThreadIds = useMemo(
+    () => (effectiveMailboxRole === 'drafts' ? new Set<string>() : new Set(draftThreads.values())),
+    [draftThreads, effectiveMailboxRole],
+  );
+
+  // The folder the rows on screen were fetched for, taken when the rows
+  // change. A click on another folder changes the selection at once while
+  // the old rows stay until the new ones come: with the selected folder the
+  // rows re-rendered then, in the click's own render pass, and drew their
+  // senders as the new folder's recipients (or the other way round).
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- taken with the rows, on purpose
+  const rowsView = useMemo(() => ({ mailboxId: selectedMailbox, isUnifiedView, unifiedRole }), [emails]);
+  const rowsRole = viewMailboxes.find((m) => m.id === rowsView.mailboxId)?.role
+    ?? (rowsView.isUnifiedView ? (rowsView.unifiedRole ?? undefined) : undefined);
+  // By value: rowsView is a new object with every page of rows, and a new
+  // folder object drew every row on screen again for each page loaded while
+  // scrolling a large folder.
+  const listFolder = useMemo<ListFolder>(() => ({ mailboxId: rowsView.mailboxId, role: rowsRole }), [rowsView.mailboxId, rowsRole]);
 
   const disableThreading = useSettingsStore((state) => state.disableThreading);
   // The order the current folder view was fetched in (#718), so thread
@@ -310,11 +398,9 @@ export function EmailList({
   // The row opened last stays where it was clicked while that order would
   // move it (e.g. read in "unread first").
   const listHold = useEmailStore((state) => state.listHold);
-  const viewingAccountId = useEmailStore((state) => state.viewingAccountId);
   const selectedKeyword = useEmailStore((state) => state.selectedKeyword);
   const selectedKeywordAccountId = useEmailStore((state) => state.selectedKeywordAccountId);
   const searchMailboxId = useEmailStore((state) => state.searchMailboxId);
-  const activeAccountId = useAuthStore((state) => state.activeAccountId);
   const activeTabId = useMessageListTabsStore((state) => state.activeTabId);
 
   const allThreadGroups = useMemo(() => {
@@ -331,6 +417,19 @@ export function EmailList({
   const unreadCollapsed = useSettingsStore((state) => state.mvUnreadSectionCollapsed);
   const restCollapsed = useSettingsStore((state) => state.mvEverythingElseCollapsed);
   const updateSetting = useSettingsStore((state) => state.updateSetting);
+  // Paging through the Unread section (#1791): the arrows next to its count.
+  const unreadPageSize = useSettingsStore((state) => unreadSectionSize(state.mvUnreadSectionSize));
+  const pageUnreadSection = useEmailStore((state) => state.pageUnreadSection);
+  const unreadPaging = useMemo(() => {
+    if (!unreadSection || !client) return null;
+    const newer = unreadSectionStep(unreadSection, unreadPageSize, 'newer') !== null;
+    const older = unreadSectionStep(unreadSection, unreadPageSize, 'older') !== null;
+    if (!newer && !older) return null;
+    return {
+      onNewer: newer ? () => pageUnreadSection(client, 'newer') : undefined,
+      onOlder: older ? () => pageUnreadSection(client, 'older') : undefined,
+    };
+  }, [unreadSection, unreadPageSize, client, pageUnreadSection]);
   const sections = useMemo(() => {
     if (!unreadSection) return null;
     const unread: ThreadGroup[] = [];
@@ -340,11 +439,93 @@ export function EmailList({
     }
     return { unread, rest };
   }, [allThreadGroups, unreadSection]);
-  const threadGroups = useMemo(() => (
-    sections
-      ? [...(unreadCollapsed ? [] : sections.unread), ...(restCollapsed ? [] : sections.rest)]
-      : allThreadGroups
-  ), [sections, unreadCollapsed, restCollapsed, allThreadGroups]);
+
+  // What the list shows: another folder, tag, account, unified view or
+  // plugin tab, or another search, is another view.
+  const searching = !!searchQuery.trim() || !isFilterEmpty(searchFilters);
+  const placeKey = JSON.stringify([
+    activeAccountId,
+    viewingAccountId,
+    selectedMailbox,
+    selectedKeyword,
+    selectedKeywordAccountId,
+    isUnifiedView && (crossView ?? unifiedRole),
+    isScheduledView,
+    activeTabId,
+  ]);
+  const viewKey = JSON.stringify([
+    placeKey,
+    // The scope only matters while a search runs; the dropdown alone does not
+    // change the list.
+    searching && [searchQuery, searchFilters, searchMailboxId],
+  ]);
+
+  // Rows loaded for the folder (tag, account, view) that was open before
+  // belong to that folder. While the next one loads they stay as they are
+  // for a moment, so a quick switch shows no spinner, and then give way to
+  // the skeleton rows. A reload of the open folder (after a delete or move)
+  // keeps its rows under the loading overlay. A new search in the same
+  // folder counts as a reload: its results replace the old ones in place.
+  // Rows belong to the folder that was open when they arrived; the folder
+  // changes a moment before its load starts, with the old rows still shown.
+  const [shownRows, setShownRows] = useState({ emails, placeKey });
+  if (!isLoading && emails !== shownRows.emails) setShownRows({ emails, placeKey });
+  const switchingPlace = isLoading && emails.length > 0 && placeKey !== shownRows.placeKey;
+  const [skeletonPlaceKey, setSkeletonPlaceKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (!switchingPlace) {
+      setSkeletonPlaceKey(null);
+      return;
+    }
+    const timer = setTimeout(() => setSkeletonPlaceKey(placeKey), SWITCH_SKELETON_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [switchingPlace, placeKey]);
+  // The first list drawn (rows, or the empty folder) lets the plugins start (start-gate.ts).
+  useEffect(() => { if (!isLoading) noteMailContentPainted(); }, [isLoading]);
+  const showSkeleton = isLoading && (emails.length === 0 || (switchingPlace && skeletonPlaceKey === placeKey));
+  const showLoadingOverlay = isLoading && emails.length > 0 && !switchingPlace;
+
+  // "Group by date": headers for Today, Yesterday, the weekdays, Last week,
+  // Last month and Older, only while the list runs by date. Search, filter
+  // and cross-account lists are always newest first. The "Unread first"
+  // sections, the Scheduled view and simple mode's paged list keep their rows.
+  const groupListByDate = useSettingsStore((state) => state.groupListByDate);
+  const paged = useSettingsStore((state) => state.simpleMode && state.simpleModePagedList);
+  const timeZoneSetting = useSettingsStore((state) => state.timeZone);
+  const dateLocale = useSettingsStore((state) => state.dateLocale);
+  const listDateOrder = searchQuery || crossView || !isFilterEmpty(searchFilters) ? 'newest' : sortChoiceFor(fetchedListOrder);
+  const dateGrouped = groupListByDate && !unreadSection && !isScheduledView && !paged
+    && (listDateOrder === 'newest' || listDateOrder === 'oldest');
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- follows the setting
+  const dateTimeZone = useMemo(() => getEffectiveTimeZone(), [timeZoneSetting]);
+  // Weekday names follow the date locale setting, else the UI language.
+  const uiLocale = getEffectiveLocale();
+  const dateGroupLocale = resolveDateLocale(dateLocale, uiLocale === 'en' ? 'en-US' : uiLocale);
+  // The groups move on at midnight, with the first render after it.
+  const today = dateGrouped ? Object.values(getWallClock(new Date(), dateTimeZone)).slice(0, 3).join('-') : '';
+  const dateSections = useMemo(
+    () => (dateGrouped
+      ? sectionThreadsByDate(allThreadGroups, { now: new Date(), timeZone: dateTimeZone, oldestFirst: listDateOrder === 'oldest' })
+      : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `today` stands for the date taken inside
+    [dateGrouped, allThreadGroups, dateTimeZone, listDateOrder, today],
+  );
+  // Folded date groups, for the view they were folded in: another folder,
+  // search or tab opens with every group open.
+  const [foldedDates, setFoldedDates] = useState<{ view: string; groups: ReadonlySet<string> }>({ view: '', groups: NO_GROUPS });
+  const collapsedDateGroups = foldedDates.view === viewKey ? foldedDates.groups : NO_GROUPS;
+  const toggleDateGroup = useCallback((group: string) => {
+    setFoldedDates((prev) => {
+      const groups = new Set(prev.view === viewKey ? prev.groups : []);
+      if (!groups.delete(group)) groups.add(group);
+      return { view: viewKey, groups };
+    });
+  }, [viewKey]);
+  const threadGroups = useMemo(() => {
+    if (sections) return [...(unreadCollapsed ? [] : sections.unread), ...(restCollapsed ? [] : sections.rest)];
+    if (dateSections) return dateSections.flatMap((section) => (collapsedDateGroups.has(section.key) ? [] : section.threads));
+    return allThreadGroups;
+  }, [sections, unreadCollapsed, restCollapsed, dateSections, collapsedDateGroups, allThreadGroups]);
   const { items, itemOfThread } = useMemo(() => {
     const items: ListItem[] = [];
     const itemOfThread: number[] = [];
@@ -354,6 +535,16 @@ export function EmailList({
         items.push({ kind: 'row', thread });
       }
     };
+    if (dateSections) {
+      const runs = new Map<string, number>();
+      for (const section of dateSections) {
+        const run = runs.get(section.key) ?? 0;
+        runs.set(section.key, run + 1);
+        items.push({ kind: 'date-header', group: section.key, id: run ? `${section.key}:${run}` : section.key });
+        if (!collapsedDateGroups.has(section.key)) addRows(section.threads);
+      }
+      return { items, itemOfThread };
+    }
     if (!sections) {
       addRows(threadGroups);
       return { items, itemOfThread };
@@ -366,7 +557,7 @@ export function EmailList({
     items.push({ kind: 'header', section: 'rest' });
     if (!restCollapsed) addRows(sections.rest);
     return { items, itemOfThread };
-  }, [sections, threadGroups, unreadCollapsed, restCollapsed]);
+  }, [sections, dateSections, collapsedDateGroups, threadGroups, unreadCollapsed, restCollapsed]);
   const sectionRowCount = useMemo(() => unreadSectionRowCount(emails, unreadSection), [emails, unreadSection]);
   const totalEmails = useEmailStore((state) => state.totalEmails);
 
@@ -383,6 +574,23 @@ export function EmailList({
   const contextMenuEmail = contextMenu.data
     ? emails.find((email) => emailKeyFor(email) === emailKeyFor(contextMenu.data!)) ?? contextMenu.data
     : null;
+  // A conversation row's menu marks the whole conversation read or unread, and
+  // offers what its bold type says: unread while any message is (#1683).
+  const [menuConversationKey, setMenuConversationKey] = useState<string | null>(null);
+  const openRowContextMenu = useCallback((e: ReactMouseEvent, email: Email, conversationKey?: string) => {
+    setMenuConversationKey(conversationKey ?? null);
+    openContextMenu(e, email);
+  }, [openContextMenu]);
+  const openMenuFrom: typeof openContextMenuFrom = (...args) => {
+    setMenuConversationKey(null);
+    openContextMenuFrom(...args);
+  };
+  const contextMenuConversation = menuConversationKey && contextMenuEmail
+    ? allThreadGroups.find((group) => group.threadKey === menuConversationKey
+      && group.emails.some((email) => emailKeyFor(email) === emailKeyFor(contextMenuEmail))) ?? null
+    : null;
+  // The conversation rule for what the menu's own row actions take (lib/conversation-row.ts).
+  const rowWhere = () => listRowWhere(client);
   /**
    * Whose sender the menu's Rules entry uses: every selected message, or the
    * row's own message. A thread row whose newest message is the user's own
@@ -410,7 +618,7 @@ export function EmailList({
 
   // "Copy to" lists the folders of the other connected accounts. Only with
   // more than one account connected; the menu's own account is left out.
-  const { copyTargets, copyToAccount } = useCopyToAccount(contextMenuEmail, contextMenu.isOpen);
+  const { ownTarget, copyTargets, copyToAccount } = useCopyToAccount(contextMenuEmail, contextMenu.isOpen);
   // Export, Print and View source from the row (R6), as the reader has them.
   const exportEmail = useEmailExport();
   const [sourceEmail, setSourceEmail] = useState<Email | null>(null);
@@ -418,8 +626,11 @@ export function EmailList({
   const [isProcessing, setIsProcessing] = useState(false);
   // The selection view's More actions opens only that part of the selection's menu.
   const [menuSection, setMenuSection] = useState<'all' | 'more' | 'rules'>('all');
+  // The selection bar's ⋮ lists the bar's plugin buttons that didn't fit, at its end.
+  const [menuFromBatchBar, setMenuFromBatchBar] = useState(false);
+  const batchBarRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!contextMenu.isOpen) setMenuSection('all');
+    if (!contextMenu.isOpen) { setMenuSection('all'); setMenuFromBatchBar(false); }
   }, [contextMenu.isOpen]);
   const later = useTimeoutWhileMounted();
   const parentRef = useRef<HTMLDivElement>(null);
@@ -450,8 +661,8 @@ export function EmailList({
     return () => observer.disconnect();
   }, []);
   // A narrow list (folder sidebar open, phones) has no room for the batch
-  // toolbar's labels: plugin buttons go behind one "more" button and "Clear
-  // selection" becomes an icon, instead of wrapping into each other.
+  // toolbar's labels: "Clear selection" becomes an icon, instead of wrapping
+  // into the other buttons. Plugin buttons fold by the room left (PluginActions `fold`).
   const [batchNarrow, setBatchNarrow] = useState(false);
   useEffect(() => {
     const toolbar = batchToolbarRef.current;
@@ -464,15 +675,15 @@ export function EmailList({
     return () => observer.disconnect();
   }, []);
   // One tag treatment for the whole list, measured from the scroll container.
-  const tagDisplay = useMeasuredTagDisplay(parentRef);
+  const tagDisplay = useMeasuredTagDisplaySource(parentRef);
   const density = useSettingsStore((state) => state.density);
+  // Row heights follow the font size too (see measuredRowHeights).
+  const fontSize = useSettingsStore((state) => state.fontSize);
   const showPreview = useSettingsStore((state) => state.showPreview);
   const showVerificationCodes = useSettingsStore((state) => state.showVerificationCodes);
+  const showAttachmentChips = useSettingsStore((state) => state.showAttachmentChips);
   const { oneLine: isFocusedMailLayout, columns: listColumns } = useListRowShape();
-  const showRecipientColumn = useEmailStore((state) => {
-    const role = listMailboxRole(state);
-    return role === 'sent' || role === 'drafts';
-  });
+  const showRecipientColumn = listFolder.role === 'sent' || listFolder.role === 'drafts';
   const footerHasMore = hasMore ?? hasMoreEmails;
   const footerIsLoadingMore = isLoadingMoreItems ?? isLoadingMore;
   const isMobile = useUIStore((state) => state.isMobile);
@@ -490,35 +701,67 @@ export function EmailList({
         }
       }
     }
-    setListRows(rows);
-  }, [threadGroups, expandedThreadIds, threadEmailsCache, isMobile, conversationInReader, setListRows]);
-  useEffect(() => () => setListRows(null), [setListRows]);
+    setListRows(rows, emails);
+  }, [emails, threadGroups, expandedThreadIds, threadEmailsCache, isMobile, conversationInReader, setListRows]);
+  useEffect(() => () => setListRows(null, null), [setListRows]);
 
   // The virtualizer's guesses follow the rows' shape (see useListRowShape).
+
+  // What kind of row an item is, as far as its height goes; null for the
+  // section headers and notes.
+  const rowShapeOf = useCallback((index: number): { key: string; emptyPreview: boolean; chips: boolean } | null => {
+    const item = items[index];
+    if (item?.kind !== 'row') return null;
+    const latest = item.thread.latestEmail;
+    const emptyPreview = !cleanMailListPreview(latest.preview) && !latest.searchSnippet?.preview;
+    // A compact one-line Mountain View row shows its code before the subject,
+    // not on a chip line (#2031).
+    const codeOnChipLine = !(mountainViewList && isFocusedMailLayout && !densityShowsAttachmentChips(density));
+    const hasCode = codeOnChipLine && showVerificationCodes && !!listVerificationCode(latest);
+    const chips = hasCode || (showAttachmentChips && densityShowsAttachmentChips(density) && !!onOpenAttachment && listRowShowsChips(latest, loadAttachments));
+    return { key: `${isFocusedMailLayout}|${density}|${fontSize}|${showPreview}|${emptyPreview}|${chips}`, emptyPreview, chips };
+  }, [density, fontSize, isFocusedMailLayout, mountainViewList, showPreview, showVerificationCodes, showAttachmentChips, items, onOpenAttachment, loadAttachments]);
+  // The height rows of each kind measured at last. A new list (another
+  // folder, a search) is placed with them, so its rows need no correction
+  // when they are measured: a guess a pixel off moved every row and drew
+  // the list a second time after each folder switch.
+  const measuredRowHeights = useRef(new Map<string, number>());
 
   const estimateSize = useCallback((index: number) => {
     const item = items[index];
     if (item?.kind === 'header' || item?.kind === 'unread-empty') return 48;
+    if (item?.kind === 'date-header') return LIST_DATE_GROUP_HEADER_HEIGHT;
+    const shape = rowShapeOf(index);
+    const measured = shape ? measuredRowHeights.current.get(shape.key) : undefined;
+    if (measured !== undefined) return measured;
     if (isFocusedMailLayout) {
-      return { 'extra-compact': 28, compact: 40, regular: 56, comfortable: 64 }[density];
+      return { 'extra-compact': 28, compact: 40, regular: 56, 'regular-no-avatars': 56, comfortable: 64 }[density];
     }
     // Rows the list has not measured yet are placed by this guess, and each
     // one it gets wrong shifts the list when it is measured on the way back
     // up after a jump down (scrollbar drag, End). So guess per row.
-    const latest = item?.kind === 'row' ? item.thread.latestEmail : undefined;
-    let size = { 'extra-compact': 32, compact: 60, regular: 84, comfortable: 104 }[density];
-    if (showPreview && density !== 'extra-compact') {
-      // A mail without a preview draws a one-line "No preview available",
-      // a line (23px) shorter than a real one. Only comfortable rows show a
-      // second preview line (mail-15).
-      const emptyPreview = !!latest && !cleanPreview(latest.preview) && !latest.searchSnippet?.preview;
-      size += emptyPreview || density !== 'comfortable' ? 36 - 23 : 36;
+    // The rows' heights as Chromium lays them out (line heights, so the same
+    // at any zoom): a guess off by a pixel moved every row when it was measured
+    // and drew the first list a second time.
+    let size = { 'extra-compact': 53, compact: 57, regular: 73, 'regular-no-avatars': 73, comfortable: 81 }[density];
+    if (showPreview && (density === 'regular' || density === 'regular-no-avatars' || density === 'comfortable')) {
+      // A preview line; comfortable rows show a second one (mail-15). A mail
+      // without a preview draws one line, "No preview available".
+      size += density === 'comfortable' && !shape?.emptyPreview ? 45.5 : 22.75;
     }
-    // The chip row (attachments, verification code): a 22px chip plus 6px margin.
-    const hasCode = !!latest && showVerificationCodes && !!listVerificationCode(latest);
-    if (latest && (hasCode || (onOpenAttachment && listRowShowsChips(latest, loadAttachments)))) size += 28;
+    // The chip row (attachments, verification code).
+    if (shape?.chips) size += 24;
     return size;
-  }, [density, isFocusedMailLayout, showPreview, showVerificationCodes, items, onOpenAttachment, loadAttachments]);
+  }, [density, isFocusedMailLayout, showPreview, items, rowShapeOf]);
+
+  const measureRow = useCallback((element: HTMLDivElement, entry: ResizeObserverEntry | undefined, instance: Parameters<typeof measureVisibleRow<HTMLDivElement>>[2]) => {
+    const size = measureVisibleRow(element, entry, instance);
+    if (size > 0) {
+      const shape = rowShapeOf(instance.indexFromElement(element));
+      if (shape) measuredRowHeights.current.set(shape.key, size);
+    }
+    return size;
+  }, [rowShapeOf]);
 
   // Stable per list, so the virtualizer does not rebuild every row's
   // measurement on each scroll render.
@@ -527,6 +770,7 @@ export function EmailList({
       const item = items[index];
       if (item?.kind === 'row') return item.thread.threadKey;
       if (item?.kind === 'header') return `section:${item.section}`;
+      if (item?.kind === 'date-header') return `date:${item.id}`;
       return item ? 'section:unread-empty' : String(index);
     },
     [items],
@@ -534,37 +778,39 @@ export function EmailList({
 
   // Each row's place among the rows (headers and notes don't count).
   const rowPosOfItem = useMemo(() => new Map(itemOfThread.map((item, i) => [item, i + 1])), [itemOfThread]);
+  // The rows below the screen come right after the first rows are drawn: the
+  // first screen after sign-in waits only for the rows it shows. Scrolling
+  // never sees the difference, the five extra rows are there by then.
+  const [overscanFull, setOverscanFull] = useState(false);
+  const hasItems = items.length > 0;
+  useEffect(() => {
+    if (overscanFull || !hasItems) return;
+    let timer = 0;
+    // After the frame that shows them.
+    const frame = requestAnimationFrame(() => { timer = window.setTimeout(() => setOverscanFull(true), 0); });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }, [overscanFull, hasItems]);
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => parentRef.current,
     estimateSize,
-    overscan: 5,
+    overscan: overscanFull ? LIST_OVERSCAN : FIRST_DRAW_OVERSCAN,
     getItemKey,
     // Keep sub-pixel row heights. The default measurer rounds them, so a
     // row could start up to half a pixel inside the one above it and paint
     // over that row's divider (at 125% or 150% display scaling).
-    measureElement: measureVisibleRow,
+    measureElement: measureRow,
   });
 
 
   // Another folder, tag, account, unified view or plugin tab - or another
-  // search - opens at the top. The scroll container outlives the switch, so
-  // the new list would otherwise open wherever the last one was scrolled to.
-  // Refreshes, new mail and loading more keep the view and so the position.
-  const searching = !!searchQuery.trim() || !isFilterEmpty(searchFilters);
-  const viewKey = JSON.stringify([
-    activeAccountId,
-    viewingAccountId,
-    selectedMailbox,
-    selectedKeyword,
-    selectedKeywordAccountId,
-    isUnifiedView && (crossView ?? unifiedRole),
-    isScheduledView,
-    activeTabId,
-    // The scope only matters while a search runs; the dropdown alone does not
-    // change the list.
-    searching && [searchQuery, searchFilters, searchMailboxId],
-  ]);
+  // search - opens at the top (viewKey). The scroll container outlives the
+  // switch, so the new list would otherwise open wherever the last one was
+  // scrolled to. Refreshes, new mail and loading more keep the view and so
+  // the position.
   const shownViewKey = useRef(viewKey);
   useLayoutEffect(() => {
     if (shownViewKey.current === viewKey) return;
@@ -583,7 +829,14 @@ export function EmailList({
   const folderAccountKind = useFolderAccountKind();
   // A filter chip or a category tab on: the folder itself may well have mail.
   const pluginFilterOn = useFolderListFiltered(effectiveMailboxRole ?? null, folderAccountKind);
-  const listNarrowed = pluginFilterOn || useMessageListTabsStore.getState().getCategoryFilter(effectiveMailboxRole) !== null;
+  const activeTeamFilter = useTeamListFilter((s) => s.active);
+  const selectedIsShared = !!viewMailboxes.find((m) => m.id === selectedMailbox)?.isShared;
+  const teamFilterOn = activeTeamFilter !== null && (
+    isUnifiedView
+      ? activeTeamFilter.teamKey === UNIFIED_TEAM_FILTER_KEY
+      : selectedIsShared && activeTeamFilter.teamKey !== UNIFIED_TEAM_FILTER_KEY
+  );
+  const listNarrowed = pluginFilterOn || teamFilterOn || useMessageListTabsStore.getState().getCategoryFilter(effectiveMailboxRole) !== null;
   // "Remove from this folder" (#615): offered for a selection only when every
   // selected message is also in another folder.
   const removeFromFolder = useRemoveFromFolder();
@@ -595,6 +848,17 @@ export function EmailList({
   // The rows the selection covers: what the bar, the pane and the toasts
   // count (mail-18). A conversation row ticks all its loaded messages.
   const selectionRows = selectionRowCount(selectedEmailsForRemoval, selectedEmailKeys.size, disableThreading);
+  // "Move to" offers the folders of the login the messages are in
+  // (moveFoldersFor): for a selection only while every message is in one.
+  const selectionFolders = useMoveFolders(selectedEmailsForRemoval);
+  const contextMoveEmails = useMemo(
+    () => (contextMenuEmail && selectedEmailKeys.has(emailKeyFor(contextMenuEmail)) && selectedEmailsForRemoval.length > 0
+      ? selectedEmailsForRemoval
+      : contextMenuEmail ? [contextMenuEmail] : []),
+    [contextMenuEmail, selectedEmailKeys, selectedEmailsForRemoval],
+  );
+  const contextFolders = useMoveFolders(contextMoveEmails);
+  const moveUnavailableHint = useMoveUnavailableHint();
   // Report phishing for the selection, one report per message (enterprise pack).
   const selectionPhishing = usePhishingReport(selectedEmailsForRemoval, effectiveMailboxRole);
   const tPhishing = useTranslations('phishing_report');
@@ -614,193 +878,24 @@ export function EmailList({
     [selectedMailbox, effectiveMailboxRole],
   );
   const isSearching = !!searchQuery || !isFilterEmpty(searchFilters);
+  // What stands above the rows, for the skeleton of the next load of this address.
+  useListHeadHint(parentRef, !hasSelection && !isSearching);
   const emptySlotProps = useMemo(() => ({ ...listSlotProps, searching: isSearching }), [listSlotProps, isSearching]);
 
-  // The store reports a refused message (a read-only shared folder) through
-  // its error; the rest of the selection is marked.
-  // A toast with Undo (and Ctrl+Z) puts the messages back as they were.
-  const markSelectionRead = (read: boolean) => client
-    ? markSelectionReadWithUndo(client, read, {
-        success: tNotifications(read ? 'emails_marked_read' : 'emails_marked_unread', { count: selectedEmailKeys.size }),
-        error: tNotifications('error_updating'),
-        labels: undo,
-      })
-    : Promise.resolve();
-
-  const handleBatchMarkAsRead = async (read: boolean) => {
-    if (!client || isProcessing) return;
-    setIsProcessing(true);
-    try {
-      await markSelectionRead(read);
-    } finally {
-      later(() => setIsProcessing(false), 500);
-    }
-  };
-
-  // What the tag picker shows for the selection: a tag on every selected
-  // message is checked, one on only some of them is drawn as partial.
-  const selectionTags = useMemo(() => {
-    const selected = emails.filter((email) => selectedEmailKeys.has(emailKeyFor(email)));
-    const counts = new Map<string, number>();
-    for (const email of selected) {
-      for (const tagId of getEmailTagIds(email.keywords)) counts.set(tagId, (counts.get(tagId) ?? 0) + 1);
-    }
-    const all: string[] = [];
-    const some: string[] = [];
-    for (const [tagId, count] of counts) (count === selected.length ? all : some).push(tagId);
-    // A selection within one group account offers that account's shared tags.
-    return { all, some, scope: commonTagScope(selected) };
-  }, [emails, selectedEmailKeys]);
-
-  // A tag every selected message has comes off; any other goes onto all of
-  // them. The selection stays, so several tags can be changed in a row.
-  const handleBatchToggleTag = async (tagId: string) => {
-    if (!client) return;
-    try {
-      const add = !selectionTags.all.includes(tagId);
-      await setSelectionTagWithUndo(client, tagId, add, {
-        describe: (count) => tNotifications(add ? 'emails_tagged' : 'tag_removed_count', { count }),
-        labels: undo,
-      });
-    } catch (error) {
-      console.error("Failed to tag emails:", error);
-      toast.error(tNotifications('error_updating'));
-    }
-  };
-
-  const handleBatchSetStarred = async (starred: boolean) => {
-    if (!client || isProcessing) return;
-    setIsProcessing(true);
-    try {
-      await setSelectionStarredWithUndo(client, starred, {
-        success: tSelection(starred ? 'starred' : 'unstarred'),
-        error: tNotifications('error_updating'),
-        labels: undo,
-      });
-    } finally {
-      later(() => setIsProcessing(false), 500);
-    }
-  };
-
-  const handleBatchUndoSpam = async () => {
-    if (!client || isProcessing) return;
-    setIsProcessing(true);
-    try {
-      const emailIds = resolveSelectedEmails(useEmailStore.getState()).map(e => e.id);
-      const restore = restoreBatchesForSelection(client);
-      if (await batchUndoSpam(client, emailIds)) {
-        toastWithUndo(tSpam('toast_not_spam_batch', { count: emailIds.length }), undoMoveAction(client, restore, undo));
-      }
-    } catch {
-      toast.error(tSpam('error_not_spam'));
-    } finally {
-      later(() => setIsProcessing(false), 500);
-    }
-  };
-
-  const handleBatchMarkAsSpam = async () => {
-    if (!client || isProcessing) return;
-    setIsProcessing(true);
-    try {
-      const emailIds = resolveSelectedEmails(useEmailStore.getState()).map(e => e.id);
-      const restore = restoreBatchesForSelection(client);
-      if (await batchMarkAsSpam(client, emailIds)) {
-        toastWithUndo(tSpam('toast_batch', { count: emailIds.length }), undoMoveAction(client, restore, undo));
-      }
-    } catch {
-      toast.error(tSpam('error'));
-    } finally {
-      later(() => setIsProcessing(false), 500);
-    }
-  };
-
-  const handleBatchArchive = async () => {
-    if (!client || isProcessing) return;
-    if (!(await confirmMailRemoval('archive', selectedEmailKeys.size, confirmDialog, tRemove))) return;
-    setIsProcessing(true);
-    const rows = selectionRows;
-    const restore = restoreBatchesForSelection(client);
-    try {
-      await runBatchEmailAction(() => batchArchive(client), {
-        success: batchToastTitle(tRoot, 'archive', rows, disableThreading),
-        error: tNotifications('error_archiving'),
-        describeError: (error) => error instanceof ArchiveMailboxNotFoundError
-          ? tViewer('archive_mailbox_not_found')
-          : undefined,
-        undo: undoMoveAction(client, restore, undo),
-      });
-    } finally {
-      later(() => setIsProcessing(false), 500);
-    }
-  };
-
-  const handleBatchMoveToMailbox = async (mailboxId: string) => {
-    if (!client || isProcessing) return;
-    setIsProcessing(true);
-    const rows = selectionRows;
-    // Undo puts the messages back; those a mixed-account list moved to
-    // another account move back the same way (the receipts).
-    const restore = restoreBatchesForSelection(client);
-    const receipts: CrossAccountMoveReceipt[] = [];
-    try {
-      const destination = mailboxes.find((m) => m.id === mailboxId);
-      await runBatchEmailAction(() => batchMoveToMailbox(client, mailboxId, undefined, receipts), {
-        // "3 conversations moved to Family" (mail-18).
-        success: batchToastTitle(tRoot, 'move', rows, disableThreading, destination ? getMailboxPath(destination, mailboxes) : undefined),
-        error: tNotifications('move_failed'),
-        undo: undoMoveAction(client, restore, undo, receipts),
-      });
-    } finally {
-      later(() => setIsProcessing(false), 500);
-    }
-  };
-
-  const handleBatchDelete = async () => {
-    if (!client || isProcessing) return;
-
-    const currentMailbox = mailboxes.find(m => m.id === selectedMailbox);
-    const isInTrash = bulkDeleteIsPermanent(currentMailbox);
-
-    if (shouldConfirmBulkDelete(currentMailbox)) {
-      const confirmed = await confirmDialog({
-        // One wording for a delete for good (mail-p3-5).
-        title: isInTrash
-          ? tRoot('mail_p3_actions.delete_forever_batch_title', { count: selectedEmailKeys.size })
-          : t('batch_actions.delete_confirm_title'),
-        message: isInTrash
-          ? tRoot('mail_p3_actions.delete_forever_batch_message', { count: selectedEmailKeys.size })
-          : t('batch_actions.delete_confirm_message', { count: selectedEmailKeys.size }),
-        confirmText: isInTrash
-          ? tRoot('reader_actions.delete_forever')
-          : t('batch_actions.delete'),
-        variant: "destructive",
-      });
-      if (!confirmed) return;
-    } else if (!(await confirmMailRemoval('delete', selectedEmailKeys.size, confirmDialog, tRemove))) {
-      return;
-    }
-
-    setIsProcessing(true);
-    const rows = selectionRows;
-    const restore = isInTrash ? null : restoreBatchesForSelection(client);
-    try {
-      await runBatchEmailAction(() => batchDelete(client, isInTrash), {
-        success: batchToastTitle(tRoot, isInTrash ? 'delete' : 'trash', rows, disableThreading),
-        error: tNotifications('error_deleting'),
-        undo: undoMoveAction(client, restore, undo),
-      });
-    } finally {
-      later(() => setIsProcessing(false), 500);
-    }
-  };
+  const {
+    handleBatchArchive, handleBatchDelete, handleBatchMarkAsRead, handleBatchMarkAsSpam, handleBatchMoveToMailbox, handleBatchSetStarred, handleBatchToggleTag, handleBatchUndoSpam, markSelectionRead, selectionTags,
+  } = useSelectionBatchActions({
+    client, confirmDialog, disableThreading, emails, isProcessing, later, selectedEmailKeys, selectionFolders, selectionRows, setIsProcessing,
+  });
 
   // Move on the selection bar (mail-10): the folders the selection's own
   // context menu offers, with the selection's account first (#1149).
   const moveMenu = useContextMenu<null>();
-  const selectionMoveModel = useMoveMenu(mailboxes, {
+  const selectionMoveModel = useMoveMenu(selectionFolders.mailboxes, {
     currentMailboxId: selectedMailbox,
-    ownerAccountId: resolveMoveOwnerAccountId(selectedEmailsForRemoval[0], mailboxes, selectedMailbox),
+    ownerAccountId: resolveMoveOwnerAccountId(selectedEmailsForRemoval[0], selectionFolders.mailboxes, selectedMailbox),
     emails: selectedEmailsForRemoval,
+    heading: selectionFolders.owner,
   });
   const chooseMoveFolder = useChooseMoveFolder();
   // One read/unread button: "Mark as read" while any selected message is unread.
@@ -810,12 +905,13 @@ export function EmailList({
   const shortcutOf = useMessageActionShortcut();
   const selectionUnread = selectedEmailsForRemoval.filter((email) => !email.keywords?.$seen).length;
   const selectionRestoreTo = effectiveMailboxRole === 'trash' && hasSelection
-    ? restoreTargetForAll(selectedEmailsForRemoval, mailboxes, selectedMailbox)
+    ? restoreTargetForAll(selectedEmailsForRemoval, selectionFolders.mailboxes, selectedMailbox)
     : undefined;
   const selectionActions = useSelectionActionList({
     emails: selectedEmailsForRemoval,
     currentMailboxRole: effectiveMailboxRole,
     canMove: !moveMenuIsEmpty(selectionMoveModel),
+    moveUnavailableHint: hasSelection ? moveUnavailableHint(selectionFolders.unavailable) : undefined,
     canRemoveFromFolder: selectionCanLeaveFolder,
     canTag: !isScheduledView,
     onRestore: selectionRestoreTo ? () => void handleBatchMoveToMailbox(selectionRestoreTo) : undefined,
@@ -893,7 +989,7 @@ export function EmailList({
     ? t('batch_actions.selected_messages', { count: selectedEmailKeys.size })
     : tListExtra('selected_conversations', { count: selectionRows });
 
-  const currentMailbox = mailboxes.find(m => m.id === selectedMailbox);
+  const currentMailbox = viewMailboxes.find(m => m.id === selectedMailbox);
   const isEmptyableFolder = currentMailbox?.role === 'trash' || currentMailbox?.role === 'junk';
 
   // Every loaded row ticked and more on the server: offer the rest, as Gmail
@@ -951,32 +1047,47 @@ export function EmailList({
     if (!client || isProcessing || !currentMailbox) return;
 
     // "Empty Trash" / "Empty Spam" with the count, as the folder menu asks (mail-p3-5).
-    const prompt = emptyFolderPrompt(currentMailbox, false);
+    const epoch = currentStoreEpoch();
+    const emptyCount = Math.max(
+      currentMailbox.totalEmails ?? 0,
+      inPlainFolder ? totalEmails : 0,
+      inPlainFolder ? emails.length : 0,
+    );
+    const prompt = emptyFolderPrompt({ ...currentMailbox, totalEmails: emptyCount }, false);
+    if (!isFullCatalogReady()) await waitForFullCatalog();
     const confirmed = await confirmDialog({
       title: tRoot(prompt.title),
       message: tRoot(prompt.message, prompt.values),
       confirmText: tRoot(prompt.confirm),
       variant: "destructive",
     });
-    if (!confirmed) return;
+    if (!confirmed || currentStoreEpoch() !== epoch) return;
 
     setIsProcessing(true);
     try {
       await emptyMailbox(client, currentMailbox.id);
+    } catch {
+      if (currentStoreEpoch() === epoch) toast.error(tRoot('mailbox_context_menu.toast_error_empty'));
     } finally {
       later(() => setIsProcessing(false), 500);
     }
   };
 
+  // The parent may pass a new onLoadMoreScheduled on every render (MailApp
+  // passes an inline one), and each new handleLoadMore restarts the wait for
+  // the next page below: renders for unrelated changes, a folder count pushed
+  // by the server say, would put the next page off for as long as they kept
+  // coming.
+  const { onLoadMoreScheduled: loadMoreScheduled } = useStableHandlers({ onLoadMoreScheduled });
   const handleLoadMore = useCallback(() => {
     if (isScheduledView) {
-      onLoadMoreScheduled?.();
+      loadMoreScheduled?.();
       return;
     }
     if (client && hasMoreEmails && !isLoadingMore && !isLoading) {
       loadMoreEmails(client);
     }
-  }, [client, hasMoreEmails, isLoadingMore, isLoading, isScheduledView, loadMoreEmails, onLoadMoreScheduled]);
+  }, [client, hasMoreEmails, isLoadingMore, isLoading, isScheduledView, loadMoreEmails, loadMoreScheduled]);
 
   // The messages of a thread as the list knows them, for onThreadExpand.
   const threadMembers = useCallback((threadKey: string): Email[] => (
@@ -1023,9 +1134,10 @@ export function EmailList({
       }
       onEmailSelect?.(email);
     },
+    onTick: onRowTick,
     onEmailDoubleClick,
     onPrefetch: onEmailPrefetch,
-    onContextMenu: openContextMenu,
+    onContextMenu: openRowContextMenu,
     onOpenConversation,
     onToggleStar,
     onMarkAsRead,
@@ -1051,17 +1163,59 @@ export function EmailList({
   // Debounce to prevent rapid cascade when thread grouping reduces item
   // count below the viewport size (e.g. 2400 emails → fewer thread groups).
   const virtualItems = virtualizer.getVirtualItems();
+  // See useRowSlots: new messages update the rows on screen instead of replacing them.
+  const rowSlots = useRowSlots(virtualItems.map((item) => ({ index: item.index, key: String(item.key) })));
+  // A ref per row key: a kept row that now shows another message gets a new
+  // ref, so the virtualizer measures it for that message. With one shared
+  // ref React never called it again, and a row that came out taller than
+  // the guess (no preview line, a larger font, another browser) kept the
+  // old height while the rows below overlapped it.
+  const measureRefs = useRef(new Map<string, (node: HTMLDivElement | null) => void>());
+  const measureRefFor = (key: string) => {
+    const refs = measureRefs.current;
+    let ref = refs.get(key);
+    if (!ref) {
+      ref = (node) => {
+        // The virtualizer still files a kept row under the message it showed
+        // before. Drawn again in another row, that message would make it stop
+        // watching this one, which then kept its height while its content
+        // grew (a code chip) and the row below covered it.
+        const filed = virtualizer.elementsCache;
+        if (node && filed) {
+          filed.forEach((el, k) => { if (el === node && String(k) !== key) filed.delete(k); });
+        }
+        virtualizer.measureElement(node);
+      };
+      refs.set(key, ref);
+      if (refs.size > 4 * virtualItems.length + 200) {
+        const shown = new Set(virtualItems.map((item) => String(item.key)));
+        for (const k of refs.keys()) if (!shown.has(k) && k !== key) refs.delete(k);
+      }
+    }
+    return ref;
+  };
   const lastVirtualItemIndex = virtualItems[virtualItems.length - 1]?.index;
   const loadMoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // An empty list has no last row to reach. Rows deleted, moved or filed
+  // away one at a time, here or on another device, can empty it while the
+  // server still holds more, so it then asks for the next page itself. Once
+  // each time it runs empty: a page whose rows a plugin hides all would leave
+  // it empty, and it would ask for that page again and again.
+  const loadWhenEmptiedRef = useRef(false);
 
-  // A folded "Everything else" has nothing below to load into.
-  const loadsMore = !(sections && restCollapsed);
+  // A folded "Everything else", or a folded last date group, has nothing
+  // below to load into.
+  const lastDateSection = dateSections?.[dateSections.length - 1];
+  const loadsMore = !(sections && restCollapsed) && !(lastDateSection && collapsedDateGroups.has(lastDateSection.key));
   useEffect(() => {
-    if (lastVirtualItemIndex === undefined || !loadsMore) return;
-    if (lastVirtualItemIndex >= items.length - 5) {
+    if (items.length > 0) loadWhenEmptiedRef.current = true;
+    if (!loadsMore) return;
+    const emptied = items.length === 0 && loadWhenEmptiedRef.current;
+    if (emptied || (lastVirtualItemIndex !== undefined && lastVirtualItemIndex >= items.length - 5)) {
       // Clear any pending timer so we don't stack calls
       if (loadMoreTimerRef.current) clearTimeout(loadMoreTimerRef.current);
       loadMoreTimerRef.current = setTimeout(() => {
+        if (emptied) loadWhenEmptiedRef.current = false;
         handleLoadMore();
         loadMoreTimerRef.current = null;
       }, 150);
@@ -1120,6 +1274,10 @@ export function EmailList({
               onToggle={() => updateSetting('mvUnreadSectionCollapsed', !unreadCollapsed)}
               shown={sectionRowCount}
               total={unreadSection.total}
+              position={unreadSection.position ?? 0}
+              paged={!!unreadPaging}
+              onNewer={unreadPaging?.onNewer}
+              onOlder={unreadPaging?.onOlder}
             />
           ) : (
             <MvListSectionHeader
@@ -1130,6 +1288,13 @@ export function EmailList({
               total={totalEmails}
             />
           )
+        )}
+        {listItem?.kind === 'date-header' && (
+          <ListDateGroupHeader
+            title={listDateGroupLabel(listItem.group, t, dateGroupLocale)}
+            collapsed={collapsedDateGroups.has(listItem.group)}
+            onToggle={() => toggleDateGroup(listItem.group)}
+          />
         )}
         {listItem?.kind === 'unread-empty' && (
           <p className="flex h-12 items-center border-b border-border px-6 text-sm text-muted-foreground">
@@ -1146,6 +1311,7 @@ export function EmailList({
           onToggleExpand={toggleExpandFor(thread.threadKey)}
           onCollapseAllThreads={rowHandlers.onCollapseAllThreads}
           onEmailSelect={rowHandlers.onEmailSelect}
+          onTick={rowHandlers.onTick}
           onEmailDoubleClick={rowHandlers.onEmailDoubleClick}
           onPrefetch={rowHandlers.onPrefetch}
           onContextMenu={rowHandlers.onContextMenu}
@@ -1159,6 +1325,8 @@ export function EmailList({
           onUndoSpam={rowHandlers.onUndoSpam}
           onOpenAttachment={rowHandlers.onOpenAttachment}
           loadAttachments={loadAttachments}
+          listFolder={listFolder}
+          hasReplyDraft={replyDraftThreadIds.has(thread.latestEmail.threadId) && !thread.latestEmail.keywords?.$draft}
         />}
       </>
     );
@@ -1166,7 +1334,7 @@ export function EmailList({
 
   // Simple mode's paged list (SR-21): pages of 50 rows with Previous and
   // Next instead of endless scrolling, which a screen reader handles better.
-  const paged = useSettingsStore((state) => state.simpleMode && state.simpleModePagedList);
+  // (`paged` is read above, with the date groups.)
   const [page, setPage] = useState(0);
   const pageCount = Math.max(1, Math.ceil(itemOfThread.length / LIST_PAGE_SIZE));
   const pageItems = useMemo(
@@ -1205,17 +1373,16 @@ export function EmailList({
     `${items.length}:${renderedRows[0]?.index ?? -1}-${renderedRows[renderedRows.length - 1]?.index ?? -1}:${expandedThreadIds.size}:${paged ? page : -1}`,
   );
 
-  // Room under the last row for the round Compose button, which would otherwise
-  // sit on that row's actions. Only phones and Pro panes have that button:
-  // Mountain View and the desktop have Compose in the folder sidebar
-  // (mail-p3-11). A spacer and not padding on the list: padding is a minimum
-  // height the list can't go under, and on a short screen it pushed the rows
-  // over the tab bar.
-  const composeButtonRoom = !mountainViewList && (!isDesktopPane || isEmbeddedList) ? <div aria-hidden="true" className="h-20" /> : null;
+  // Room under the last row for the floating Compose button of a Pro pane or
+  // a phone, which would otherwise sit on that row's actions. On a desktop
+  // Compose heads the app rail. A spacer and not padding on the list: padding
+  // is a minimum height the list can't go under.
+  const composeButtonRoom = isMobile || (!mountainViewList && isEmbeddedList)
+    ? <div aria-hidden="true" className="h-20" /> : null;
 
   return (
     <RowTranslatorsProvider>
-    <TagDisplayContext.Provider value={tagDisplay}>
+    <TagDisplaySourceContext.Provider value={tagDisplay}>
     <div className={cn("flex flex-col min-h-0", className)}>
       {/* Batch Actions Toolbar */}
       <div
@@ -1230,13 +1397,23 @@ export function EmailList({
       >
         {/* Only drawn while shown: collapsed it would still render every button. */}
         {hasSelection && !isScheduledView && !hideBatchToolbar && (
-        <div className={cn("py-2 border-b bg-accent/30 border-border flex items-center justify-between gap-2", batchNarrow ? "px-2" : "px-4")} data-batch-narrow={batchNarrow ? "" : undefined}>
+        <div ref={batchBarRef} data-batch-bar="" className={cn("py-2 border-b bg-accent/30 border-border flex items-center justify-between gap-2", batchNarrow ? "px-2" : "px-4")} data-batch-narrow={batchNarrow ? "" : undefined}>
           <div className="flex items-center gap-2 min-w-0 animate-in fade-in slide-in-from-left-3 duration-300">
             {/* "5 conversations": the bar is narrow beside its buttons. */}
             <span className="text-sm font-medium text-foreground whitespace-nowrap truncate" title={selectionTitle}>
               {disableThreading ? selectionTitle : tListExtra('conversation_count', { count: selectionRows })}
             </span>
           </div>
+          {/* Plugin buttons in the room the bar's own leave; what doesn't fit is in its ⋮. */}
+          <PluginActions
+            surface="message-bulk-actions"
+            context={bulkActionContext}
+            accountKind={folderAccountKind}
+            mailboxRole={effectiveMailboxRole ?? null}
+            compact
+            fold
+            className={cn("justify-end", batchNarrow ? "gap-0" : "gap-0.5")}
+          />
           <div className={cn("flex items-center flex-shrink-0 animate-in fade-in slide-in-from-right-3 duration-300", batchNarrow ? "gap-0" : "gap-0.5")}>
             {/* Archive, Delete, Move, Mark read/unread, Tag, then what
                 fits a wide bar. The rest is in its ⋮, the selection's
@@ -1269,7 +1446,7 @@ export function EmailList({
                 disabled={isProcessing}
                 data-testid="batch-report-phishing"
               >
-                <Fish />
+                <FishHook />
               </IconButton>
             )}
             <IconButton
@@ -1279,22 +1456,13 @@ export function EmailList({
               disabled={isProcessing || selectedEmailsForRemoval.length === 0}
               onClick={(e) => {
                 const anchor = selectedEmailsForRemoval[0];
-                if (anchor) openContextMenuFrom(e.currentTarget, anchor, 'end');
+                if (!anchor) return;
+                setMenuFromBatchBar(true);
+                openMenuFrom(e.currentTarget, anchor, 'end');
               }}
             >
               {isProcessing ? <Spinner size="sm" /> : <MoreVertical />}
             </IconButton>
-            {hasSelection && (
-              <PluginActions
-                surface="message-bulk-actions"
-                context={bulkActionContext}
-                accountKind={folderAccountKind}
-                mailboxRole={effectiveMailboxRole ?? null}
-                compact
-                overflow={batchNarrow}
-                className="flex-nowrap"
-              />
-            )}
             <div className={cn("w-px h-6 bg-border", batchNarrow ? "mx-0.5" : "mx-1")} />
             {/* The bar's buttons share one height (R1): 32px icons, and the
                 text button at xs when there is room for it. */}
@@ -1388,6 +1556,15 @@ export function EmailList({
           onChange={() => { clearSelection(); if (client) void useEmailStore.getState().fetchEmails(client); }}
         />
       )}
+      {/* Team mailboxes: Open, Assigned to me, Mentions me, With notes (team folder or unified view with a team). */}
+      {!isSearching && !selectedKeyword && !isScheduledView && (isUnifiedView || selectedMailbox) && (
+        <TeamListFilters
+          unified={isUnifiedView}
+          loginId={viewingAccountId ?? activeAccountId}
+          accountId={currentMailbox?.isShared ? currentMailbox.accountId : undefined}
+          onChange={() => { clearSelection(); if (client) void useEmailStore.getState().fetchEmails(client); }}
+        />
+      )}
 
       <PluginSlot name="message-list-header" className="w-full" extraProps={listSlotProps} />
 
@@ -1395,6 +1572,27 @@ export function EmailList({
 
       {listColumns && (
         <ListColumnsHeader density={density} selecting={hasSelection} showRecipient={showRecipientColumn} />
+      )}
+
+      {listError && emails.length > 0 && !isLoading && (
+        <div
+          role="alert"
+          data-testid="email-list-error-banner"
+          className="px-4 py-2 border-b border-border bg-muted/30 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0 text-sm text-muted-foreground">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-destructive" />
+            <span className="truncate">{tNotifications('error_loading')}</span>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleRetry}
+            className="shrink-0 whitespace-nowrap text-xs"
+          >
+            {tRoot('errors.retry')}
+          </Button>
+        </div>
       )}
 
       {/* Email List */}
@@ -1413,8 +1611,8 @@ export function EmailList({
         style={listColumns ? { scrollbarGutter: 'stable' } : undefined}
       >
         {/* Loading overlay */}
-        {isLoading && emails.length > 0 && (
-          <div className="absolute inset-0 bg-background/50 z-10 flex items-center justify-center animate-in fade-in duration-150">
+        {showLoadingOverlay && (
+          <div data-testid="email-list-loading" className="absolute inset-0 bg-background/50 z-10 flex items-center justify-center animate-in fade-in duration-150">
             <div className="flex items-center gap-2 text-sm text-muted-foreground bg-background/90 px-4 py-2 rounded-full shadow-sm border border-border">
               <Loader2 className="w-4 h-4 animate-spin" />
               <span>{t('loading')}</span>
@@ -1422,7 +1620,7 @@ export function EmailList({
           </div>
         )}
 
-        {isLoading && emails.length === 0 ? (
+        {showSkeleton ? (
           <div data-testid="email-list-skeleton">
             <LoadingSkeleton
               shape={isFocusedMailLayout ? (mountainViewList ? 'mv' : 'one-line') : 'stacked'}
@@ -1431,21 +1629,35 @@ export function EmailList({
             />
           </div>
         ) : emails.length === 0 && !isLoading ? (
-          <div className="flex flex-col items-center justify-center h-full">
-            {/* R9: an empty search offers Clear search; Drafts, which the
-                user fills, offers Compose. */}
-            <EmptyState
-              icon={isScheduledView ? CalendarClock : isSearching ? SearchX : MailX}
-              title={isScheduledView ? t('no_scheduled_emails') : isSearching ? t('no_search_results') : t('no_emails')}
-              description={isScheduledView ? t('no_scheduled_emails_description') : isSearching ? t('no_search_results_description') : listNarrowed ? undefined : t('no_emails_description')}
-              actions={!isScheduledView && isSearching && onClearSearch ? (
-                <Button size="sm" variant="outline" onClick={onClearSearch}>{tSidebar('clear_search')}</Button>
-              ) : !isScheduledView && !isSearching && effectiveMailboxRole === 'drafts' && onCompose ? (
-                <Button size="sm" onClick={onCompose}>{tSidebar('compose')}</Button>
-              ) : undefined}
-            />
-            <PluginSlot name="message-list-empty" className="mt-4 w-full max-w-md px-4" extraProps={emptySlotProps} />
-          </div>
+          listError ? (
+            <div className="flex flex-col items-center justify-center h-full" role="alert" data-testid="email-list-error">
+              <EmptyState
+                icon={AlertTriangle}
+                title={tNotifications('error_loading')}
+                description={listError}
+                actions={(
+                  <Button size="sm" variant="outline" onClick={handleRetry}>{tRoot('errors.retry')}</Button>
+                )}
+              />
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center h-full">
+              {/* R9: an empty search offers Clear search; Drafts, which the
+                  user fills, offers Compose. An empty folder says so once,
+                  not as "No messages found" over "This mailbox is empty". */}
+              <EmptyState
+                icon={isScheduledView ? CalendarClock : isSearching ? SearchX : MailX}
+                title={isScheduledView ? t('no_scheduled_emails') : isSearching ? t('no_search_results') : listNarrowed ? t('no_emails') : t('no_emails_description')}
+                description={isScheduledView ? t('no_scheduled_emails_description') : isSearching ? t('no_search_results_description') : undefined}
+                actions={!isScheduledView && isSearching && onClearSearch ? (
+                  <Button size="sm" variant="outline" onClick={onClearSearch}>{tSidebar('clear_search')}</Button>
+                ) : !isScheduledView && !isSearching && effectiveMailboxRole === 'drafts' && onCompose ? (
+                  <Button size="sm" onClick={onCompose}>{tSidebar('compose')}</Button>
+                ) : undefined}
+              />
+              <PluginSlot name="message-list-empty" className="mt-4 w-full max-w-md px-4" extraProps={emptySlotProps} />
+            </div>
+          )
         ) : (
           paged ? (
             <>
@@ -1483,7 +1695,7 @@ export function EmailList({
               // Rows report where they are in the whole list (useListboxFocus);
               // -1 while more can still load.
               data-setsize={footerHasMore ? -1 : itemOfThread.length}
-              className={cn("transition-opacity duration-200", isLoading && "opacity-50")}
+              className={cn("transition-opacity duration-200", showLoadingOverlay && "opacity-50")}
               style={{
                 height: `${virtualizer.getTotalSize()}px`,
                 width: '100%',
@@ -1495,11 +1707,11 @@ export function EmailList({
                 const thread = listItem?.kind === 'row' ? listItem.thread : null;
                 return (
                   <div
-                    key={virtualItem.key}
+                    key={rowSlots.get(String(virtualItem.key)) ?? virtualItem.key}
                     data-index={virtualItem.index}
                     role="presentation"
                     data-pos={thread ? rowPosOfItem.get(virtualItem.index) : undefined}
-                    ref={virtualizer.measureElement}
+                    ref={measureRefFor(String(virtualItem.key))}
                     style={{
                       position: 'absolute',
                       // `top`, not translateY: layout snaps it to device
@@ -1515,19 +1727,15 @@ export function EmailList({
               })}
             </div>
 
-            {loadsMore && <div className="py-4 flex justify-center">
-              {footerIsLoadingMore && footerHasMore && (
+            {/* The list's end needs no caption: the rows stop. */}
+            {loadsMore && footerIsLoadingMore && footerHasMore && (
+              <div className="py-4 flex justify-center">
                 <div className="flex items-center gap-2 text-sm text-muted-foreground">
                   <Loader2 className="w-4 h-4 animate-spin" />
                   <span>{t('loading_more')}</span>
                 </div>
-              )}
-              {!footerHasMore && emails.length > 0 && (
-                <div className="text-sm text-muted-foreground border-t border-border pt-6">
-                  {t('no_more_emails')}
-                </div>
-              )}
-            </div>}
+              </div>
+            )}
             {composeButtonRoom}
           </>
           )
@@ -1548,7 +1756,7 @@ export function EmailList({
               model={selectionMoveModel}
               onPick={(mailboxId) => { moveMenu.closeContextMenu(); void handleBatchMoveToMailbox(mailboxId); }}
               onChooseFolder={chooseMoveFolder
-                ? () => { moveMenu.closeContextMenu(); chooseMoveFolder({ emails: selectedEmailsForRemoval, onMove: (mailboxId) => void handleBatchMoveToMailbox(mailboxId) }); }
+                ? () => { const anchorRect = pointAnchorRect(moveMenu.contextMenu.position.x, moveMenu.contextMenu.position.y); moveMenu.closeContextMenu(); chooseMoveFolder({ emails: selectedEmailsForRemoval, onMove: (mailboxId) => void handleBatchMoveToMailbox(mailboxId), anchorRect }); }
                 : undefined}
             />
           </div>
@@ -1566,7 +1774,7 @@ export function EmailList({
             const anchor = selectedEmailsForRemoval[0];
             if (!anchor) return;
             setMenuSection('rules');
-            openContextMenuFrom(button, anchor, 'start');
+            openMenuFrom(button, anchor, 'start');
           }}
           shortcutOf={(entry) => (entry.key === 'star' ? undefined : shortcutOf(entry.key, entry.testId === 'ctx-mark-read'))}
           onMove={(button) => moveMenu.openContextMenuFrom(button, null, 'start')}
@@ -1574,7 +1782,7 @@ export function EmailList({
             const anchor = selectedEmailsForRemoval[0];
             if (!anchor) return;
             setMenuSection('more');
-            openContextMenuFrom(button, anchor, 'start');
+            openMenuFrom(button, anchor, 'start');
           }}
           onClear={clearSelection}
           tags={{ selectedIds: selectionTags.all, partialIds: selectionTags.some, scope: selectionTags.scope, onToggle: handleBatchToggleTag }}
@@ -1592,7 +1800,9 @@ export function EmailList({
           isOpen={contextMenu.isOpen}
           onClose={closeContextMenu}
           menuRef={menuRef}
-          mailboxes={mailboxes}
+          mailboxes={contextFolders.mailboxes}
+          moveHeading={contextFolders.owner}
+          moveUnavailableHint={moveUnavailableHint(contextFolders.unavailable)}
           selectedMailbox={selectedMailbox}
           currentMailboxRole={effectiveMailboxRole}
           isMultiSelect={selectedEmailKeys.has(emailKeyFor(contextMenuEmail))}
@@ -1601,30 +1811,36 @@ export function EmailList({
           onReply={() => onReply?.(contextMenuEmail!)}
           onReplyAll={() => onReplyAll?.(contextMenuEmail!)}
           onForward={() => onForward?.(contextMenuEmail!)}
+          onReplyWithAttachments={onReplyWithAttachments ? (all) => onReplyWithAttachments(contextMenuEmail!, all) : undefined}
           onForwardAsAttachment={() => onForwardAsAttachment?.(contextMenuEmail!)}
           onFindFromSender={onFindFromSender && contextMenuEmail.from?.[0]?.email
             ? () => onFindFromSender({ name: contextMenuEmail!.from![0].name || '', email: contextMenuEmail!.from![0].email })
             : undefined}
           onBatchForwardAsAttachment={onBatchForwardAsAttachment}
-          onMarkAsRead={(read) => onMarkAsRead?.(contextMenuEmail!, read)}
-          onToggleStar={() => onToggleStar?.(contextMenuEmail!)}
-          onTogglePinned={onTogglePinned ? () => onTogglePinned(contextMenuEmail!) : undefined}
-          onDelete={() => onDelete?.(contextMenuEmail!)}
-          onArchive={() => onArchive?.(contextMenuEmail!)}
-          onSetTag={(color) => onSetTag?.(contextMenuEmail!.id, color, emailKeyFor(contextMenuEmail!))}
-          onMoveToMailbox={(mailboxId) => onMoveToMailbox?.(contextMenuEmail!.id, mailboxId, emailKeyFor(contextMenuEmail!))}
-          onRemoveFromFolder={() => void removeFromFolder([contextMenuEmail!])}
-          onMarkAsSpam={() => onMarkAsSpam?.(contextMenuEmail!)}
-          onUndoSpam={() => onUndoSpam?.(contextMenuEmail!)}
+          unread={contextMenuConversation ? contextMenuConversation.hasUnread : undefined}
+          onMarkAsRead={(read) => onMarkAsRead?.(contextMenuEmail!, read, contextMenuConversation?.emails)}
+          starred={contextMenuConversation ? contextMenuConversation.hasStarred : undefined}
+          onToggleStar={() => onToggleStar?.(contextMenuEmail!, contextMenuConversation?.emails)}
+          onTogglePinned={onTogglePinned ? () => onTogglePinned(contextMenuEmail!, contextMenuConversation?.emails) : undefined}
+          onDelete={() => onDelete?.(contextMenuEmail!, contextMenuConversation?.emails)}
+          onArchive={() => onArchive?.(contextMenuEmail!, contextMenuConversation?.emails)}
+          tagIds={contextMenuConversation ? getThreadTagIds(contextMenuConversation.emails) : undefined}
+          onSetTag={(color) => onSetTag?.(contextMenuEmail!.id, color, emailKeyFor(contextMenuEmail!), contextMenuConversation?.emails)}
+          onMoveToMailbox={(mailboxId) => onMoveToMailbox?.(contextMenuEmail!.id, mailboxId, emailKeyFor(contextMenuEmail!), contextMenuConversation?.emails)}
+          onRemoveFromFolder={() => void removeFromFolder(contextMenuConversation ? rowMessages(contextMenuConversation.emails, 'removeFromFolder', rowWhere()) : [contextMenuEmail!])}
+          onMarkAsSpam={() => onMarkAsSpam?.(contextMenuEmail!, contextMenuConversation?.emails)}
+          onUndoSpam={() => onUndoSpam?.(contextMenuEmail!, contextMenuConversation?.emails)}
           onEditDraft={() => onEditDraft?.(contextMenuEmail!)}
+          onEditAsNew={onEditAsNew ? () => onEditAsNew(contextMenuEmail!) : undefined}
           onCancelScheduledForEdit={onCancelScheduledForEdit ? () => onCancelScheduledForEdit(contextMenuEmail!) : undefined}
           onCancelScheduledSend={onCancelScheduledSend ? () => void onCancelScheduledSend(contextMenuEmail!) : undefined}
           onRescheduleScheduled={onRescheduleScheduled ? () => onRescheduleScheduled(contextMenuEmail!) : undefined}
           copyTargets={copyTargets}
+          copyOwn={ownTarget}
           onCopyToAccount={async (accountId, mailboxId) => {
             const emails = selectedEmailKeys.has(emailKeyFor(contextMenuEmail!)) && selectedEmailKeys.size > 1
               ? resolveSelectedEmails(useEmailStore.getState())
-              : [contextMenuEmail!];
+              : contextMenuConversation ? rowMessages(contextMenuConversation.emails, 'copy', rowWhere()) : [contextMenuEmail!];
             await copyToAccount(emails, accountId, mailboxId);
           }}
           onOpenInWindow={openInWindow && contextMenuEmail ? () => openInWindow(contextMenuEmail) : undefined}
@@ -1647,6 +1863,16 @@ export function EmailList({
           onBatchMarkAsRead={(read) => markSelectionRead(read)}
           onBatchSetStarred={(starred) => void handleBatchSetStarred(starred)}
           section={menuSection}
+          extraEntries={menuFromBatchBar ? (
+            <PluginMenuSection
+              surface="message-bulk-actions"
+              context={bulkActionContext}
+              accountKind={folderAccountKind}
+              mailboxRole={effectiveMailboxRole ?? null}
+              root={batchBarRef}
+              onRan={closeContextMenu}
+            />
+          ) : undefined}
           batchTagIds={selectionTags.all}
           batchPartialTagIds={selectionTags.some}
           batchTagScope={selectionTags.scope}
@@ -1684,7 +1910,7 @@ export function EmailList({
         );
       })()}
     </div>
-    </TagDisplayContext.Provider>
+    </TagDisplaySourceContext.Provider>
     </RowTranslatorsProvider>
   );
-}
+});

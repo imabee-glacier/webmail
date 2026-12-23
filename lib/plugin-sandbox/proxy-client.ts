@@ -5,7 +5,8 @@
 
 import type { InstalledPlugin } from '../plugin-types';
 import { apiFetch, withBasePath } from '../browser-navigation';
-import { requestConnect, forgetCredentials, credentialOverview } from './connect-dialog';
+import { getActiveAccountSlotHeaders } from '../auth/active-account-slot';
+import { requestConnect, deleteCredentials, credentialOverview } from './connect-dialog';
 
 /** Where streamed chunks and upload progress go: the iframe that asked. */
 export interface StreamSink {
@@ -44,6 +45,8 @@ export interface ProxyResult {
 }
 
 const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
+/** Names the signed-in login the server answers as: the host's to set, never the plugin's. */
+const SLOT_HEADER = 'x-jmap-cookie-slot';
 const STREAM_ID_RE = /^[a-z0-9]{6,40}$/;
 const running = new Map<string, Map<string, AbortController>>();
 
@@ -72,6 +75,7 @@ function checkInit(raw: unknown): ProxyInit {
       if (!HEADER_NAME_RE.test(name) || typeof value !== 'string' || value.length > 8192 || /[\r\n]/.test(value)) {
         throw new Error(`Invalid header "${name}"`);
       }
+      if (name.toLowerCase() === SLOT_HEADER) continue;
       out.headers[name] = value;
     }
   }
@@ -181,7 +185,9 @@ export async function proxyFetch(plugin: InstalledPlugin, args: unknown[], sink:
 
   const query = new URLSearchParams({ plugin: plugin.id, credential: credentialId, url: target });
   const url = withBasePath(`/api/plugin-proxy?${query}`);
-  const headers: Record<string, string> = { ...(init.headers ?? {}) };
+  // The login on screen, as the app's own requests send it: without a slot the
+  // server would answer as the first signed-in login.
+  const headers: Record<string, string> = { ...(init.headers ?? {}), ...getActiveAccountSlotHeaders() };
   if (init.capture) headers['x-bulwark-capture'] = JSON.stringify(init.capture);
 
   const controller = new AbortController();
@@ -269,7 +275,7 @@ export async function proxyConnect(plugin: InstalledPlugin, args: unknown[]): Pr
   const { id, spec } = credentialSpec(plugin, args[0]);
   if (spec.scope !== 'user') throw new Error(`"${id}" is set up by the administrator`);
   const opts = (args[1] && typeof args[1] === 'object' ? args[1] : {}) as Record<string, unknown>;
-  const mode = opts.mode === 'signin' ? 'signin' : 'password';
+  const mode = spec.appPassword ? 'appPassword' : opts.mode === 'signin' ? 'signin' : 'password';
   return requestConnect({
     pluginId: plugin.id,
     pluginName: plugin.name,
@@ -297,5 +303,6 @@ export async function proxyAccounts(plugin: InstalledPlugin): Promise<{ credenti
 /** `api.proxy.disconnect(credentialId)`. */
 export async function proxyDisconnect(plugin: InstalledPlugin, args: unknown[]): Promise<boolean> {
   const { id } = credentialSpec(plugin, args[0]);
-  return forgetCredentials(plugin.id, id);
+  // The plugin asked itself: no onDisconnect back to it.
+  return deleteCredentials(plugin.id, id);
 }

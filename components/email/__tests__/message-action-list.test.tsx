@@ -29,6 +29,11 @@ const { EmailContextMenu } = await import('../email-context-menu');
 const { usePrintRequestStore, requestPrint } = await import('@/hooks/use-message-file-actions');
 const { emailKeyFor } = await import('@/lib/thread-utils');
 const { useMessageActionList } = await import('../message-actions');
+const { useIdentityStore } = await import('@/stores/identity-store');
+const { useCalendarStore } = await import('@/stores/calendar-store');
+const { usePolicyStore } = await import('@/stores/policy-store');
+const { useSaveAsTemplateStore } = await import('@/stores/save-as-template-store');
+const { DEFAULT_POLICY } = await import('@/lib/admin/types');
 
 const email = {
   id: 'e1',
@@ -141,7 +146,7 @@ describe("the reader's ⋮ in groups", () => {
       'move_to', '|',
       'mark_unread', 'pin', 'tag', '|',
       'mark_as_spam', '|',
-      'copy_message', 'copy_conversation', '|',
+      'save_as_template', 'copy_message', 'copy_conversation', '|',
       'reader_view', '|',
       'export_email', 'print', 'view_source',
     ]);
@@ -157,6 +162,20 @@ describe("the reader's ⋮ in groups", () => {
     }));
     const labels = result.current.map((entry) => (entry.kind === 'separator' ? '|' : entry.label));
     expect(labels.slice(-7)).toEqual(['|', 'reader_view', '|', 'export_email', 'print', '|', 'other']);
+  });
+
+  it('is Save as… in the desktop app, which saves through the OS dialog, and the same action', () => {
+    const onExport = vi.fn();
+    window.bulwarkDesktop = { version: 1, platform: 'win32', saveAs: { begin: vi.fn(), write: vi.fn(), end: vi.fn() } } as never;
+    try {
+      const { result } = renderHook(() => useMessageActionList({ email, onExport }));
+      const entries = result.current.filter((entry) => entry.kind === 'item' && entry.key === 'export');
+      expect(entries.map((entry) => (entry.kind === 'item' ? entry.label : ''))).toEqual(['menu_save_as']);
+      if (entries[0].kind === 'item') entries[0].run?.();
+      expect(onExport).toHaveBeenCalledTimes(1);
+    } finally {
+      delete window.bulwarkDesktop;
+    }
   });
 });
 
@@ -227,5 +246,274 @@ describe('Print from the row', () => {
     renderViewer();
     expect(fakeWindow.print).not.toHaveBeenCalled();
     expect(usePrintRequestStore.getState().request?.key).toBe('someone-else');
+  });
+});
+
+// #1781: Edit as new, for sent mail only.
+describe('Edit as new', () => {
+  const labels = (role: string | undefined, onEditAsNew?: () => void, keywords: Record<string, boolean> = { $seen: true }) => {
+    const { result } = renderHook(() => useMessageActionList({
+      email: { ...email, keywords } as Email,
+      currentMailboxRole: role,
+      onReply: () => {},
+      onEditAsNew,
+    }));
+    return result.current.map((entry) => (entry.kind === 'separator' ? '|' : entry.label));
+  };
+
+  it('follows Forward in Sent and runs the handler', () => {
+    const onEditAsNew = vi.fn();
+    const { result } = renderHook(() => useMessageActionList({ email, currentMailboxRole: 'sent', onEditAsNew }));
+    const entries = result.current.filter((entry) => entry.kind === 'item');
+    const keys = entries.map((entry) => (entry.kind === 'item' ? entry.key : ''));
+    expect(keys.indexOf('edit_as_new')).toBe(keys.indexOf('forward_as_attachment') + 1);
+    const entry = entries.find((e) => e.kind === 'item' && e.key === 'edit_as_new');
+    if (entry?.kind === 'item') entry.run();
+    expect(onEditAsNew).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not offered outside Sent, for a draft, or without a handler', () => {
+    expect(labels('sent', vi.fn())).toContain('edit_as_new');
+    expect(labels('inbox', vi.fn())).not.toContain('edit_as_new');
+    expect(labels(undefined, vi.fn())).not.toContain('edit_as_new');
+    expect(labels('sent', vi.fn(), { $draft: true })).not.toContain('edit_as_new');
+    expect(labels('sent')).not.toContain('edit_as_new');
+  });
+
+  it("is in the row menu's top level in Sent", () => {
+    const onEditAsNew = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <EmailContextMenu
+        email={{ ...email, mailboxIds: { sent: true } } as Email}
+        position={{ x: 10, y: 10 }}
+        isOpen
+        onClose={onClose}
+        menuRef={{ current: null }}
+        mailboxes={[...mailboxes, { id: 'sent', name: 'Sent', role: 'sent', parentId: null, myRights: { mayAddItems: true } } as unknown as Mailbox]}
+        selectedMailbox="sent"
+        currentMailboxRole="sent"
+        onEditAsNew={onEditAsNew}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('ctx-edit-as-new'));
+    expect(onEditAsNew).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("is in the reader's ⋮ in Sent", () => {
+    const onEditAsNew = vi.fn();
+    renderViewer({ currentMailboxRole: 'sent', onEditAsNew });
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
+    const menu = screen.getByRole('menu', { name: 'more_actions' });
+    fireEvent.click(within(menu).getByTestId('ctx-edit-as-new'));
+    expect(onEditAsNew).toHaveBeenCalledTimes(1);
+  });
+});
+
+// #1579: a new event in the calendar, filled in from the message.
+describe('Create event', () => {
+  afterEach(() => {
+    useCalendarStore.setState({ supportsCalendar: false });
+    sessionStorage.clear();
+  });
+
+  const entryOf = (message: Email) => {
+    const { result } = renderHook(() => useMessageActionList({ email: message, onReply: () => {} }));
+    return result.current.find((entry) => entry.kind === 'item' && entry.key === 'create_event');
+  };
+
+  it('parks a draft from the message for the calendar', () => {
+    useCalendarStore.setState({ supportsCalendar: true });
+    const entry = entryOf(email);
+    expect(entry).toBeTruthy();
+    if (entry?.kind === 'item') entry.run();
+    const parked = JSON.parse(sessionStorage.getItem('bulwark:pending-event-draft') ?? '{}');
+    expect(parked.draft).toMatchObject({ title: 'Hello' });
+    // The text, then the line with the link back (its words come from the locale).
+    expect(parked.draft.description).toBe('Hello\n\nlink_line');
+  });
+
+  it('is not offered without a calendar, or on a draft', () => {
+    expect(entryOf(email)).toBeUndefined();
+    useCalendarStore.setState({ supportsCalendar: true });
+    expect(entryOf({ ...email, keywords: { $draft: true } } as Email)).toBeUndefined();
+  });
+});
+
+// #1885: the reader's ⋮ deletes the whole conversation, right under Delete.
+describe('Delete conversation', () => {
+  const items = (role: string, onDeleteConversation?: () => void) => {
+    const { result } = renderHook(() => useMessageActionList({ email, currentMailboxRole: role, onDelete: () => {}, onDeleteConversation }));
+    return result.current.flatMap((entry) => (entry.kind === 'item' ? [entry] : []));
+  };
+
+  it('follows Delete, says "forever" in Trash, and runs the handler', () => {
+    const onDeleteConversation = vi.fn();
+    const inbox = items('inbox', onDeleteConversation);
+    const keys = inbox.map((entry) => entry.key);
+    expect(keys.indexOf('delete_conversation')).toBe(keys.indexOf('delete') + 1);
+    const entry = inbox.find((e) => e.key === 'delete_conversation')!;
+    expect(entry.label).toBe('delete_conversation');
+    expect(entry.destructive).toBe(true);
+    entry.run();
+    expect(onDeleteConversation).toHaveBeenCalledTimes(1);
+    expect(items('trash', vi.fn()).find((e) => e.key === 'delete_conversation')!.label).toBe('delete_conversation_forever');
+  });
+
+  it('is not offered without a handler', () => {
+    expect(items('inbox').some((e) => e.key === 'delete_conversation')).toBe(false);
+  });
+
+  it("is in the reader's ⋮ on a desktop, where Delete is on the toolbar", () => {
+    const onDeleteConversation = vi.fn();
+    renderViewer({ onDeleteConversation });
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
+    const menu = screen.getByRole('menu', { name: 'more_actions' });
+    expect(within(menu).queryByTestId('ctx-delete')).toBeNull();
+    fireEvent.click(within(menu).getByTestId('ctx-delete-conversation'));
+    expect(onDeleteConversation).toHaveBeenCalledTimes(1);
+  });
+
+  it("is in the phone's More panel", () => {
+    device.isMobile = true;
+    const onDeleteConversation = vi.fn();
+    renderViewer({ onDeleteConversation });
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
+    const panel = screen.getByRole('menu', { name: 'more_actions' });
+    fireEvent.click(within(panel).getByTestId('panel-delete_conversation'));
+    expect(onDeleteConversation).toHaveBeenCalledTimes(1);
+  });
+
+  it("is not in a list row's menu", () => {
+    render(
+      <EmailContextMenu
+        rowMenu
+        email={email}
+        position={{ x: 10, y: 10 }}
+        isOpen
+        onClose={vi.fn()}
+        menuRef={{ current: null }}
+        mailboxes={mailboxes}
+        selectedMailbox="inbox"
+        currentMailboxRole="inbox"
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('ctx-delete')).toBeTruthy();
+    expect(screen.queryByTestId('ctx-delete-conversation')).toBeNull();
+  });
+});
+
+// The reader's ⋮ moves the whole conversation, right under Move.
+describe('Move conversation', () => {
+  const entries = (onMoveConversation?: () => void) => {
+    const { result } = renderHook(() => useMessageActionList({ email, currentMailboxRole: 'inbox', canMove: true, onMoveConversation }));
+    return result.current;
+  };
+
+  it('follows Move and runs the handler', () => {
+    const onMoveConversation = vi.fn();
+    const list = entries(onMoveConversation);
+    const keys = list.map((entry) => (entry.kind === 'separator' ? null : entry.key));
+    expect(keys.indexOf('move_conversation')).toBe(keys.indexOf('move') + 1);
+    const entry = list.find((e) => e.kind === 'item' && e.key === 'move_conversation');
+    expect(entry?.kind === 'item' && entry.label).toBe('move_conversation');
+    if (entry?.kind === 'item') entry.run();
+    expect(onMoveConversation).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not offered without a handler', () => {
+    expect(entries().some((e) => e.kind === 'item' && e.key === 'move_conversation')).toBe(false);
+  });
+
+  it("is in the reader's ⋮ on a desktop", () => {
+    const onMoveConversation = vi.fn();
+    renderViewer({ onMoveConversation });
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
+    const menu = screen.getByRole('menu', { name: 'more_actions' });
+    fireEvent.click(within(menu).getByTestId('ctx-move-conversation'));
+    expect(onMoveConversation).toHaveBeenCalledTimes(1);
+  });
+
+  it("is in the phone's More panel", () => {
+    device.isMobile = true;
+    const onMoveConversation = vi.fn();
+    renderViewer({ onMoveConversation });
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
+    const panel = screen.getByRole('menu', { name: 'more_actions' });
+    fireEvent.click(within(panel).getByTestId('panel-move_conversation'));
+    expect(onMoveConversation).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Save as template from a message: the menus ask; the host in the layout reads it.
+describe('Save as template', () => {
+  const entryOf = (message: Email) => {
+    const { result } = renderHook(() => useMessageActionList({ email: message, onReply: () => {} }));
+    return result.current.find((entry) => entry.kind === 'item' && entry.key === 'save_as_template');
+  };
+
+  afterEach(() => {
+    usePolicyStore.setState({ policy: DEFAULT_POLICY });
+    useSaveAsTemplateStore.getState().close();
+  });
+
+  it('asks the host to save the message as a template', () => {
+    const entry = entryOf(email);
+    expect(entry).toBeTruthy();
+    if (entry?.kind === 'item') entry.run();
+    expect(useSaveAsTemplateStore.getState().pending?.email).toBe(email);
+  });
+
+  it("is in the reader's ⋮ and in the row menu's More actions", () => {
+    renderViewer();
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
+    fireEvent.click(within(screen.getByRole('menu', { name: 'more_actions' })).getByTestId('ctx-save-as-template'));
+    expect(useSaveAsTemplateStore.getState().pending?.email.id).toBe('e1');
+  });
+
+  it('is not offered where the admin hid personal templates', () => {
+    usePolicyStore.setState({ policy: { ...DEFAULT_POLICY, restrictions: { personalTemplates: { hidden: true } } } });
+    expect(entryOf(email)).toBeUndefined();
+  });
+});
+
+// #2264: a reply that takes the message's files along.
+describe('Reply with attachments', () => {
+  const file = { blobId: 'f1', name: 'offer.pdf', type: 'application/pdf', size: 10, disposition: 'attachment' };
+  const logo = { blobId: 'l1', name: 'logo.png', type: 'image/png', size: 10, disposition: 'inline', cid: 'logo' };
+  const keys = (over: object, onReplyWithAttachments: ((all: boolean) => void) | undefined = vi.fn()) => {
+    const { result } = renderHook(() => useMessageActionList({ email: { ...email, ...over } as Email, onReplyWithAttachments }));
+    return result.current.flatMap((entry) => (entry.kind === 'item' && entry.key.endsWith('with_attachments') ? [entry] : []));
+  };
+
+  it('offers both on a message with a file and more people on it, and says which one ran', () => {
+    const run = vi.fn();
+    const entries = keys({ attachments: [logo, file], cc: [{ email: 'carol@example.com' }] }, run);
+    expect(entries.map((entry) => entry.key)).toEqual(['reply_with_attachments', 'reply_all_with_attachments']);
+    entries.forEach((entry) => entry.run());
+    expect(run.mock.calls).toEqual([[false], [true]]);
+  });
+
+  it('leaves out Reply all where it would reach nobody else', () => {
+    useIdentityStore.setState({ identities: [{ id: 'i1', email: 'bob@example.com', name: 'Bob' }] } as never);
+    expect(keys({ attachments: [file] }).map((entry) => entry.key)).toEqual(['reply_with_attachments']);
+    useIdentityStore.setState({ identities: [] } as never);
+  });
+
+  it('needs a file: pictures of the text, a draft or no attachment offer nothing', () => {
+    expect(keys({})).toEqual([]);
+    expect(keys({ attachments: [logo], hasAttachment: true })).toEqual([]);
+    expect(keys({
+      attachments: [{ ...logo, type: 'application/octet-stream', disposition: null }],
+      htmlBody: [{ partId: '1', type: 'text/html' }], bodyValues: { '1': { value: '<img src="cid:logo">' } },
+    })).toEqual([]);
+    expect(keys({ attachments: [file], keywords: { $draft: true } })).toEqual([]);
+  });
+
+  it("goes by the server's flag on a list row whose parts aren't loaded", () => {
+    expect(keys({ attachments: undefined, hasAttachment: true })).not.toEqual([]);
+    expect(keys({ attachments: undefined, hasAttachment: false })).toEqual([]);
   });
 });

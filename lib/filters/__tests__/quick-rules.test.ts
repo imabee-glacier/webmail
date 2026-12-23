@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import type { FilterRule } from '@/lib/jmap/sieve-types';
 import {
+  addSendersToRule,
   applyQuickRule,
   buildPrefillRule,
   buildPresetRule,
@@ -10,6 +11,7 @@ import {
   extractListId,
   findJunkMailbox,
   insertRuleAtTop,
+  isSpamBypassedStatus,
   mailboxSievePath,
   replaceOrInsertRule,
   ruleTargetMailboxIds,
@@ -17,9 +19,11 @@ import {
   sharedDomain,
   sharedListId,
   stripSubjectPrefixes,
+  takesSenders,
   type QuickRuleSubject,
   type Translate,
 } from '../quick-rules';
+import { generateScript } from '@/lib/sieve/generator';
 
 /** Renders "key {a=1,b=2}" so assertions can see what was asked for. */
 const t: Translate = (key, values) =>
@@ -50,13 +54,99 @@ function rule(overrides: Partial<FilterRule>): FilterRule {
   };
 }
 
-describe('collectSenders', () => {
-  it('keeps the display name and lower-cases the address', () => {
-    expect(collectSenders([from('Anna@Acme.com', 'Anna Schmidt')], own)).toEqual([
-      { email: 'anna@acme.com', name: 'Anna Schmidt' },
+describe('addSendersToRule', () => {
+  it('extends an existing exact From condition without changing the rest of the rule', () => {
+    const original = rule({ matchType: 'any', name: 'Receipts' });
+    const result = addSendersToRule(original, [
+      { email: 'ANNA@ACME.COM' },
+      { email: 'bob@acme.com' },
     ]);
+    expect(result.added).toEqual(['bob@acme.com']);
+    expect(result.rule).toMatchObject({
+      id: original.id,
+      name: original.name,
+      enabled: original.enabled,
+      matchType: 'any',
+      actions: original.actions,
+      stopProcessing: original.stopProcessing,
+      conditions: [{ field: 'from', comparator: 'address_is', value: ['anna@acme.com', 'bob@acme.com'] }],
+    });
+    expect(original.conditions[0].value).toBe('anna@acme.com');
   });
 
+  it('adds a From condition as an alternative to a single other condition', () => {
+    const original = rule({
+      matchType: 'all',
+      conditions: [{ field: 'subject', comparator: 'contains', value: 'invoice' }],
+    });
+    const result = addSendersToRule(original, [{ email: 'bob@acme.com' }]);
+    expect(result.added).toEqual(['bob@acme.com']);
+    // "all" of one condition is the same as "any"; "all" of two would only
+    // match Bob's invoices and drop everyone else's.
+    expect(result.rule.matchType).toBe('any');
+    expect(result.rule.conditions).toEqual([
+      { field: 'subject', comparator: 'contains', value: 'invoice' },
+      { field: 'from', comparator: 'address_is', value: 'bob@acme.com' },
+    ]);
+    expect(generateScript([result.rule])).toContain(
+      'if anyof(header :contains "Subject" "invoice", address :is "From" "bob@acme.com") {',
+    );
+  });
+
+  it('adds a From condition to a rule that matches any of several conditions', () => {
+    const original = rule({
+      matchType: 'any',
+      conditions: [
+        { field: 'subject', comparator: 'contains', value: 'invoice' },
+        { field: 'to', comparator: 'contains', value: 'billing@' },
+      ],
+    });
+    const result = addSendersToRule(original, [{ email: 'bob@acme.com' }]);
+    expect(result.rule.matchType).toBe('any');
+    expect(result.rule.conditions).toHaveLength(3);
+  });
+
+  it('leaves a rule that needs all of several conditions alone, unless it lists senders', () => {
+    const both = rule({
+      matchType: 'all',
+      conditions: [
+        { field: 'subject', comparator: 'contains', value: 'invoice' },
+        { field: 'to', comparator: 'contains', value: 'billing@' },
+      ],
+    });
+    expect(takesSenders(both)).toBe(false);
+    expect(addSendersToRule(both, [{ email: 'bob@acme.com' }])).toEqual({ rule: both, added: [] });
+    expect(takesSenders(rule({ matchType: 'any', conditions: [] }))).toBe(false);
+
+    const listed = rule({
+      matchType: 'all',
+      conditions: [
+        { field: 'from', comparator: 'address_is', value: 'anna@acme.com' },
+        { field: 'subject', comparator: 'contains', value: 'invoice' },
+      ],
+    });
+    expect(takesSenders(listed)).toBe(true);
+    const result = addSendersToRule(listed, [{ email: 'bob@acme.com' }]);
+    expect(result.rule.matchType).toBe('all');
+    expect(generateScript([result.rule])).toContain(
+      'if allof(address :is "From" ["anna@acme.com", "bob@acme.com"], header :contains "Subject" "invoice") {',
+    );
+  });
+
+  it('deduplicates case-insensitively and reports when every sender is already present', () => {
+    const original = rule({ conditions: [{
+      field: 'from', comparator: 'address_is', value: ['anna@acme.com', 'bob@acme.com'],
+    }] });
+    const result = addSendersToRule(original, [
+      { email: 'ANNA@ACME.COM' },
+      { email: 'Bob@Acme.com' },
+    ]);
+    expect(result.rule).toBe(original);
+    expect(result.added).toEqual([]);
+  });
+});
+
+describe('collectSenders', () => {
   it('leaves the name out when the message has none', () => {
     expect(collectSenders([from('anna@acme.com')], own)).toEqual([{ email: 'anna@acme.com' }]);
   });
@@ -174,6 +264,29 @@ describe('preset rules', () => {
     expect(r.matchType).toBe('all');
     expect(buildPrefillRule(subjectFor([]), t, 'id').conditions).toEqual([]);
   });
+
+  it('also moves mail marked as spam when it is made from a message in Spam or a spam-bypassed message (#2076)', () => {
+    expect(buildPrefillRule(several, t, 'id', { fromSpam: true }).includeSpam).toBe(true);
+    expect(buildPrefillRule({ ...several, includeSpam: true }, t, 'id').includeSpam).toBe(true);
+    expect(buildPrefillRule(several, t, 'id').includeSpam).toBeUndefined();
+  });
+
+  it('sets includeSpam on move presets when the source message bypassed spam filtering (#2076)', () => {
+    const bypassed: QuickRuleSubject = { ...one, includeSpam: true };
+    expect(buildPresetRule({ kind: 'move_sender', mailbox: news }, bypassed, t, 'id').includeSpam).toBe(true);
+    expect(buildPresetRule({ kind: 'move_domain', mailbox: news }, bypassed, t, 'id').includeSpam).toBe(true);
+    expect(buildPresetRule({ kind: 'move_list', mailbox: news }, bypassed, t, 'id').includeSpam).toBe(true);
+    expect(buildPresetRule({ kind: 'move_sender', mailbox: news }, one, t, 'id').includeSpam).toBeUndefined();
+    expect(buildPresetRule({ kind: 'mark_read' }, bypassed, t, 'id').includeSpam).toBeUndefined();
+  });
+
+  it('detects X-Spam-Status reason=card-exists and reason=trusted-reply (#2076)', () => {
+    expect(isSpamBypassedStatus('No, reason=card-exists')).toBe(true);
+    expect(isSpamBypassedStatus('No, score=8.2, reason=trusted-reply')).toBe(true);
+    expect(isSpamBypassedStatus('No, score=-0.5')).toBe(false);
+    expect(isSpamBypassedStatus('Yes, score=9.0')).toBe(false);
+    expect(isSpamBypassedStatus(null)).toBe(false);
+  });
 });
 
 describe('applyQuickRule', () => {
@@ -217,10 +330,18 @@ describe('applyQuickRule', () => {
     expect(outcome).toEqual({ kind: 'covered', rule: existing[0] });
   });
 
-  it('creates a new rule for a different folder', () => {
-    const existing = [rule({ id: 'target' })];
-    const outcome = applyQuickRule(existing, candidate('bob@acme.com', 'mb-other'));
-    expect(outcome.kind).toBe('created');
+  it('updates an existing rule for the same sender with includeSpam when candidate enables it (#2076)', () => {
+    const existing = [rule({ id: 'target', name: 'Newsletters', conditions: [{ field: 'from', comparator: 'address_is', value: 'anna@acme.com' }] })];
+    const outcome = applyQuickRule(existing, { ...candidate('Anna@Acme.com'), includeSpam: true });
+    expect(outcome.kind).toBe('merged');
+    if (outcome.kind !== 'merged') return;
+    expect(outcome.rule.includeSpam).toBe(true);
+    expect(outcome.rule.conditions[0].value).toBe('anna@acme.com');
+    expect(outcome.rules[0].includeSpam).toBe(true);
+
+    // Once the existing rule already has includeSpam, repeating it is covered.
+    const again = applyQuickRule(outcome.rules, { ...candidate('Anna@Acme.com'), includeSpam: true });
+    expect(again.kind).toBe('covered');
   });
 
   it('does not merge across condition kinds, multi-condition rules, disabled or external rules', () => {
@@ -281,8 +402,8 @@ describe('placement helpers', () => {
 });
 
 describe('rulesMenuAvailability', () => {
-  const account = (key: string, overrides: Partial<{ shared: boolean; supportsSieve: boolean }> = {}) =>
-    ({ key, shared: false, supportsSieve: true, ...overrides });
+  const account = (key: string, overrides: Partial<{ supportsSieve: boolean }> = {}) =>
+    ({ key, supportsSieve: true, ...overrides });
 
   it('offers rules for one personal account with Sieve', () => {
     expect(rulesMenuAvailability([account('a'), account('a')])).toBe('available');
@@ -292,13 +413,8 @@ describe('rulesMenuAvailability', () => {
     expect(rulesMenuAvailability([account('a', { supportsSieve: false })])).toBe('hidden');
   });
 
-  it('hides them for a shared or group account', () => {
-    expect(rulesMenuAvailability([account('a', { shared: true })])).toBe('hidden');
-  });
-
   it('disables them for a selection that spans accounts', () => {
     expect(rulesMenuAvailability([account('a'), account('b')])).toBe('cross_account');
-    expect(rulesMenuAvailability([account('a'), account('b', { shared: true })])).toBe('cross_account');
   });
 
   it('hides them when an account cannot be resolved', () => {

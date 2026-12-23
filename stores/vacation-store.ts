@@ -1,7 +1,10 @@
 import { create } from 'zustand';
+import { registerAccountStore } from '@/lib/account-state-manager';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
 import type { VacationAudience, VacationForward } from '@/lib/jmap/sieve-types';
-import { readVacationFilters, syncVacationWithFilters, type VacationFilters } from '@/stores/filter-store';
+import type { VacationResponse } from '@/lib/jmap/types';
+import { parseStalwartVacationScript, type StalwartVacationReply } from '@/lib/sieve/stalwart-vacation';
+import { readVacationFilters, sameMoment, syncVacationWithFilters, type VacationFilters } from '@/stores/filter-store';
 import { withVacationPeriod } from '@/lib/sieve/vacation-forward';
 import { currentStoreEpoch } from '@/lib/store-epoch';
 import { debug } from '@/lib/debug';
@@ -48,12 +51,20 @@ interface VacationStore {
   forwardUnknown: boolean;
   /** The most forwards the filter rules let one message collect (see readVacationFilters). */
   otherForwards: number;
+  /**
+   * Set while the reply shown is one that only Stalwart's old "vacation"
+   * script holds (see fetchVacationResponse), with the account it was read
+   * for. The next save for that account sends it along, so that the server
+   * answers with what the card shows.
+   */
+  replyOnlyInScript: { accountId: string | undefined } | null;
   isLoading: boolean;
   isSaving: boolean;
   error: string | null;
   isSupported: boolean;
 
-  fetchVacationResponse: (client: IJMAPClient, accountId?: string) => Promise<void>;
+  /** `background`: a load nobody on screen waits for (start-up off its page); it goes after what someone waits for. */
+  fetchVacationResponse: (client: IJMAPClient, accountId?: string, options?: { background?: boolean }) => Promise<void>;
   /**
    * Saves the out-of-office reply. Resolves false when a plugin stopped the
    * change (onBeforeVacationUpdate), true once it was saved. Throws
@@ -75,14 +86,51 @@ interface VacationStore {
   clearState: () => void;
 }
 
+/** Whether the server holds a reply at all: a text, a subject or a period. */
+function hasReply(vacation: VacationResponse): boolean {
+  return !!(vacation.subject || vacation.textBody || vacation.htmlBody || vacation.fromDate || vacation.toDate);
+}
+
+/** The reply in Stalwart's old "vacation" script (see parseStalwartVacationScript), or null. */
+async function readStalwartVacation(
+  client: IJMAPClient,
+  blobId: string,
+  accountId?: string,
+): Promise<StalwartVacationReply | null> {
+  try {
+    return await parseStalwartVacationScript(
+      await client.getSieveScriptContent(blobId, accountId || client.getSieveAccountId()),
+    );
+  } catch {
+    return null;
+  }
+}
+
+type VacationPeriod = { from: string | null; until: string | null };
+
+/**
+ * Stored forwarding or recipients do not run. While the auto-reply is on,
+ * that goes for an audience that waits (VacationFilters.audienceIdle) and for
+ * one that keeps to another period than the auto-reply's: another client
+ * changed the auto-reply, or a save was cut short.
+ */
+function notRunning(filters: VacationFilters, isEnabled: boolean, period: VacationPeriod): boolean {
+  if (filters.notRunning) return true;
+  if (!isEnabled || !filters.audience) return false;
+  const { activeFrom, activeUntil } = filters.audience;
+  const otherPeriod = (activeFrom !== undefined || activeUntil !== undefined) &&
+    !(sameMoment(activeFrom, period.from) && sameMoment(activeUntil, period.until));
+  return filters.audienceIdle || otherPeriod;
+}
+
 /** The card's part of what the filters script holds. */
-function fromFilters(filters: VacationFilters) {
+function fromFilters(filters: VacationFilters, isEnabled: boolean, period: VacationPeriod) {
   return {
     forward: filters.forward,
     forwardAvailable: filters.forwardAvailable,
     audience: filters.audience,
     audienceAvailable: filters.audienceAvailable,
-    notRunning: filters.notRunning,
+    notRunning: notRunning(filters, isEnabled, period),
     otherForwards: filters.otherForwards,
   };
 }
@@ -115,38 +163,57 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
   notRunning: false,
   forwardUnknown: false,
   otherForwards: 0,
+  replyOnlyInScript: null,
   isLoading: false,
   isSaving: false,
   error: null,
   isSupported: false,
 
-  fetchVacationResponse: async (client, accountId) => {
+  fetchVacationResponse: async (client, accountId, options) => {
     const generation = ++loadGeneration;
     const epoch = currentStoreEpoch();
     const stale = () => generation !== loadGeneration || currentStoreEpoch() !== epoch;
     set({ isLoading: true, error: null });
     try {
-      const vacation = await client.getVacationResponse(accountId);
+      const vacation = await client.getVacationResponse(accountId, options);
+      let reply: StalwartVacationReply = vacation;
+      let replyOnlyInScript: VacationStore['replyOnlyInScript'] = null;
       let isEnabled = vacation.isEnabled;
       let filters: VacationFilters | null = null;
       const sieve = hasSieve(client, accountId);
       if (sieve) {
         filters = await readVacationFilters(client, accountId).catch(() => null);
-        // Running from the filters script leaves the vacation script itself
-        // inactive, so VacationResponse reports it as off.
-        if (filters) isEnabled = isEnabled || filters.includesVacation;
+        if (filters) {
+          // Running from the filters script leaves the vacation script itself
+          // inactive, so VacationResponse reports it as off. Stalwart 1.2 does
+          // the same for a "vacation" script from before its update, which
+          // still answers while it is the active one.
+          isEnabled = isEnabled || filters.includesVacation || !!filters.stalwartVacation?.isActive;
+          // From 1.2 Stalwart keeps the reply in "managed" and starts it
+          // empty; one set before the update is only in the old script. The
+          // card shows it, and the next save moves it to "managed". Not while
+          // the server answers from "managed": that reply is the one in use,
+          // empty or not.
+          if (filters.stalwartVacation && !vacation.isEnabled && !hasReply(vacation)) {
+            const old = await readStalwartVacation(client, filters.stalwartVacation.blobId, accountId);
+            if (old) {
+              reply = old;
+              replyOnlyInScript = { accountId };
+            }
+          }
+        }
       }
       if (stale()) return;
       if (vacationHooks.onVacationLoaded.size > 0) {
-        void vacationHooks.onVacationLoaded.emit(vacationToView({ ...vacation, isEnabled }));
+        void vacationHooks.onVacationLoaded.emit(vacationToView({ ...vacation, ...reply, isEnabled }));
       }
       set({
         isEnabled,
-        fromDate: vacation.fromDate,
-        toDate: vacation.toDate,
-        subject: vacation.subject || '',
-        textBody: vacation.textBody || '',
-        htmlBody: vacation.htmlBody,
+        fromDate: reply.fromDate,
+        toDate: reply.toDate,
+        subject: reply.subject || '',
+        textBody: reply.textBody || '',
+        htmlBody: reply.htmlBody,
         forward: null,
         forwardAvailable: false,
         audience: null,
@@ -154,12 +221,13 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
         notRunning: false,
         otherForwards: 0,
         forwardUnknown: sieve && !filters,
-        ...(filters ? fromFilters(filters) : {}),
+        ...(filters ? fromFilters(filters, isEnabled, { from: reply.fromDate, until: reply.toDate }) : {}),
+        replyOnlyInScript,
         isLoading: false,
       });
       // Out-of-office blocks the calendar (lib/vacation-calendar.ts): the
       // reply may have been set in another client.
-      vacationReplyLoaded(client, accountId, { isEnabled, fromDate: vacation.fromDate, toDate: vacation.toDate, subject: vacation.subject || '' });
+      vacationReplyLoaded(client, accountId, { isEnabled, fromDate: reply.fromDate, toDate: reply.toDate, subject: reply.subject || '' });
     } catch (error) {
       if (stale()) return;
       set({
@@ -175,8 +243,23 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
     const generation = loadGeneration;
     const epoch = currentStoreEpoch();
     const superseded = () => generation !== loadGeneration || currentStoreEpoch() !== epoch;
-    const { forward: forwardSettings, audience, ...vacationUpdates } = updates;
+    const { forward: forwardSettings, audience, ...given } = updates;
     const before = get();
+    // A reply that only Stalwart's old script holds goes along, with its
+    // switch: a save that only turns the reply on (a plugin) or off (the
+    // sidebar) would otherwise leave "managed" without it, and the server
+    // would answer with its default text while the card shows the old one.
+    const carried = before.replyOnlyInScript && before.replyOnlyInScript.accountId === accountId
+      ? {
+        isEnabled: before.isEnabled,
+        fromDate: before.fromDate,
+        toDate: before.toDate,
+        subject: before.subject,
+        textBody: before.textBody,
+        htmlBody: before.htmlBody,
+      }
+      : {};
+    const vacationUpdates = { ...carried, ...given };
     const next = vacationToView({
       id: 'singleton',
       isEnabled: before.isEnabled,
@@ -189,9 +272,40 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
     });
     if (!(await vacationHooks.onBeforeVacationUpdate.intercept(next))) return false;
     set({ isSaving: true, error: null });
+    // The server is about to answer at other times: the auto-reply is turned
+    // on, or its period moves. One for some senders only gets its test in
+    // place first, for as long as it is on whatever the period: the filters
+    // include the server's script for every sender while the auto-reply is
+    // off and outside its period (see syncVacationWithFilters), and the sync
+    // after the save would come a moment late.
+    const moves = (next: string | null | undefined, previous: string | null) => next !== undefined && !sameMoment(next, previous);
+    const answersAnew = (vacationUpdates.isEnabled ?? before.isEnabled) && (
+      !before.isEnabled || moves(vacationUpdates.fromDate, before.fromDate) || moves(vacationUpdates.toDate, before.toDate)
+    );
+    const ahead = !!answersAnew && !!before.audience && audience !== null && hasSieve(client, accountId);
+    if (ahead) {
+      await syncVacationWithFilters(client, true, accountId, undefined, undefined, 'pending').catch((error) => {
+        debug.error('Failed to narrow the vacation include ahead of the auto-reply:', error);
+      });
+    }
     try {
       await client.setVacationResponse(vacationUpdates, accountId);
     } catch (error) {
+      // The filters were narrowed for an auto-reply the server did not take.
+      // They go back in line with what the server has, or a save that failed
+      // would keep its own rules to the chosen senders. Where the server
+      // cannot be asked, they stay narrowed: that answers nobody else, and
+      // the next save of the card sets it right.
+      if (ahead) {
+        try {
+          const kept = await client.getVacationResponse(accountId);
+          await syncVacationWithFilters(
+            client, before.isEnabled, accountId, undefined, undefined, { from: kept.fromDate, until: kept.toDate },
+          );
+        } catch (syncError) {
+          debug.error('Failed to bring the filters back in line with the vacation response:', syncError);
+        }
+      }
       set(superseded()
         ? { isSaving: false }
         : { isSaving: false, error: error instanceof Error ? error.message : 'save_error' });
@@ -208,11 +322,10 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
     let filtersState: Partial<VacationStore> = {};
     const needsSync = vacationUpdates.isEnabled !== undefined || forwardSettings !== undefined || audience !== undefined;
     if (needsSync && hasSieve(client, accountId)) {
+      const enabled = vacationUpdates.isEnabled ?? state.isEnabled;
       let synced = false;
       try {
-        await syncVacationWithFilters(
-          client, vacationUpdates.isEnabled ?? state.isEnabled, accountId, forwardSettings, audience, period,
-        );
+        await syncVacationWithFilters(client, enabled, accountId, forwardSettings, audience, period);
         synced = true;
       } catch (error) {
         debug.error('Failed to keep filters active next to the vacation response:', error);
@@ -227,7 +340,7 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
       // failed save the card keeps what the user set, to save it again.
       const filters = await readVacationFilters(client, accountId).catch(() => null);
       if (filters) {
-        filtersState = synced ? fromFilters(filters) : { notRunning: filters.notRunning };
+        filtersState = synced ? fromFilters(filters, enabled, period) : { notRunning: notRunning(filters, enabled, period) };
       } else if (synced) {
         filtersState = {
           ...(forwardSettings !== undefined
@@ -241,7 +354,7 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
 
     set((current) => (superseded()
       ? { ...current, isSaving: false }
-      : { ...current, ...vacationUpdates, ...filtersState, isSaving: false }));
+      : { ...current, ...vacationUpdates, ...filtersState, replyOnlyInScript: null, isSaving: false }));
     // The reply itself is saved even when its filters part failed.
     void vacationHooks.onVacationUpdate.emit(next);
     vacationReplySaved(client, accountId, before, { isEnabled: next.isEnabled, fromDate: next.fromDate, toDate: next.toDate, subject: next.subject });
@@ -267,6 +380,7 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
       notRunning: false,
       forwardUnknown: false,
       otherForwards: 0,
+      replyOnlyInScript: null,
       isLoading: false,
       isSaving: false,
       error: null,
@@ -274,3 +388,27 @@ export const useVacationStore = create<VacationStore>()((set, get) => ({
     });
   },
 }));
+
+registerAccountStore('vacation', {
+  // What the sidebar banner shows, which goes by the reply's period.
+  snapshot: () => {
+    const s = useVacationStore.getState();
+    return {
+      isEnabled: s.isEnabled,
+      isSupported: s.isSupported,
+      fromDate: s.fromDate,
+      toDate: s.toDate,
+    };
+  },
+  restore: (snapshot) => useVacationStore.setState(snapshot),
+  clear: () => useVacationStore.getState().clearState(),
+  initFeature: (client, background) => {
+    const vacationStore = useVacationStore.getState();
+    if (client.supportsVacationResponse()) {
+      vacationStore.setSupported(true);
+      vacationStore.fetchVacationResponse(client, undefined, { background }).catch((err) => debug.error('Failed to fetch vacation response:', err));
+    } else {
+      vacationStore.setSupported(false);
+    }
+  },
+});

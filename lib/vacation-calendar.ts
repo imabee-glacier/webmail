@@ -3,8 +3,8 @@
  *
  * While an out-of-office reply with a start and an end is on, Bulwark keeps
  * one busy event for it in the account's default calendar. The event is
- * found again by a fixed UID per account (`bulwark-ooo-<accountId>`; 0.16
- * rejects vendor properties, a UID survives every CalDAV client). It is
+ * found again by a fixed UID per account (`bulwark-ooo-<accountId>`; a UID
+ * survives every CalDAV client). It is
  * timed, or all-day when both ends are midnight in the user's time zone;
  * busy, public, without participants, and never sends invitations.
  *
@@ -13,7 +13,7 @@
  * at hand. That second rule works on any device and for anyone who changes
  * the reply (a delegate, the owner), also where the settings don't sync
  * (Lite, sync off). The event also carries the keyword OOO_KEYWORD (a
- * CATEGORIES value, which 0.16 and 1.0 both keep): on a device with no
+ * CATEGORIES value, which Stalwart keeps): on a device with no
  * record, a marked event found when the reply is loaded counts as Bulwark's.
  * When none of these hold, someone edited it, and Bulwark leaves it alone. Switching the reply or the block off removes an
  * event that hasn't started and ends one that has at once; a reply that
@@ -31,9 +31,9 @@
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
 import type { Calendar, CalendarEvent } from '@/lib/jmap/types';
 import { fromWallClock, getEffectiveTimeZone, getWallClock, parseLocalDateTime } from '@/lib/timezone';
-import { parseDurationSeconds } from '@/lib/calendar-event-normalization';
+import { parseDurationSeconds } from '@/lib/calendar-duration';
 import { parseScript } from '@/lib/sieve/parser';
-import { VACATION_SCRIPT_NAME } from '@/lib/sieve/generator';
+import { isServerVacationScript } from '@/lib/sieve/generator';
 import { supportsInclude } from '@/lib/filters/account-filters';
 import { useSettingsStore } from '@/stores/settings-store';
 import { usePolicyStore } from '@/stores/policy-store';
@@ -421,7 +421,7 @@ export async function ownFilterScriptStops(
 ): Promise<boolean> {
   const account = accountId || client.getSieveAccountId();
   const scripts = await client.getSieveScripts(account);
-  const active = scripts.find((s) => s.isActive && s.name !== VACATION_SCRIPT_NAME);
+  const active = scripts.find((s) => s.isActive && !isServerVacationScript(s.name));
   if (!active) return false;
   if (!supportsInclude(client.getSieveCapabilities(account))) return true;
   const parsed = parseScript(await client.getSieveScriptContent(active.blobId, account));

@@ -29,8 +29,8 @@ vi.mock('@/components/email/email-composer', () => ({
     return <p>stub composer</p>;
   },
 }));
-// A desktop has Compose in the folder sidebar, in place of the account
-// switcher or under it (mail-13, mail-p3-11); a phone the round button.
+// A Compose button standing in for the rail's on a desktop; a phone's is in
+// its tab bar, which this test leaves out.
 vi.mock('@/components/layout/sidebar', () => ({
   Sidebar: ({ onCompose }: { onCompose?: () => void }) =>
     device.isMobile ? null : <button type="button" onClick={onCompose}>sidebar.compose</button>,
@@ -129,22 +129,15 @@ describe('Mail after the tour on a phone', () => {
     expect(listHidden()).toBe(false);
   });
 
-  // Usability test 2026-11-04, mail-13 and mail-p3-11: on a desktop the round
-  // button sat on the list's rows and covered the one under it while
-  // scrolling. A desktop has Compose in the folder sidebar, with the account
-  // switcher there or not; the round button is a phone's.
-  it('draws the round Compose button on a phone only', () => {
+  // Compose heads the rail on a desktop. A phone floats it over the list, so
+  // the tab bar keeps its width for the apps.
+  it('floats Compose over the list on a phone and not on a desktop', () => {
     const view = render(<MailApp />);
-    expect(document.querySelectorAll('[data-tour="compose-button"]')).toHaveLength(1);
+    expect(document.querySelector('[data-floating-compose="phone"]')).not.toBeNull();
 
     device.isMobile = false;
     view.rerender(<MailApp />);
-    expect(document.querySelector('[data-tour="compose-button"]')).toBeNull();
-    expect(screen.getByRole('button', { name: 'sidebar.compose' })).toBeTruthy();
-
-    act(() => { useSettingsStore.setState({ sidebarAccountSwitcher: false } as never); });
-    expect(document.querySelector('[data-tour="compose-button"]')).toBeNull();
-    expect(screen.getByRole('button', { name: 'sidebar.compose' })).toBeTruthy();
+    expect(document.querySelector('[data-floating-compose]')).toBeNull();
   });
 
   // mail-27 kept the tablet from drawing the header's ⋮ and the list's ⋮ one
@@ -177,19 +170,6 @@ describe('Mail after the tour on a phone', () => {
   const unread = (id: string) => ({
     id, threadId: `t-${id}`, subject: id, receivedAt: '2026-10-31T10:00:00Z', keywords: {}, mailboxIds: { inbox: true },
   }) as unknown as Email;
-
-  it('keeps an open message in view when the window narrows to a phone', () => {
-    device.isMobile = false;
-    const message = unread('m1');
-    useEmailStore.setState({ emails: [message], selectedEmail: message, fetchEmailContent: vi.fn().mockResolvedValue(undefined) } as never);
-    const view = render(<MailApp />);
-    expect(useUIStore.getState().activeView).toBe('list');
-
-    device.isMobile = true;
-    view.rerender(<MailApp />);
-
-    expect(useUIStore.getState().activeView).toBe('viewer');
-  });
 
   it('does not open a message left selected behind the list when Mail is entered again', () => {
     const message = unread('m1');

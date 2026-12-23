@@ -1,7 +1,25 @@
 import { createElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
-import { availabilityFor, ParticipantAvailability } from '../participant-availability';
+import { act, render, screen } from '@testing-library/react';
+import { availabilityFor, decidingPeriod, useAttendeeAvailability } from '../participant-availability';
+
+/**
+ * What the editor draws from the hook: the attendees' statuses (as their
+ * keys, as the i18n mock renders them), the busy period under a busy name,
+ * and the two notes.
+ */
+function ParticipantAvailability({ attendees, start, end }: { attendees: Array<{ name: string; email: string; optional?: boolean }>; start: Date | null; end: Date | null }) {
+  const view = useAttendeeAvailability(attendees, start, end);
+  if (view.kind === 'hidden') return null;
+  if (view.kind === 'unavailable') return createElement('p', { 'data-testid': 'participant-availability-unavailable' }, 'unavailable_on_server');
+  return createElement('div', null,
+    createElement('ul', { 'data-testid': 'participant-availability' }, attendees.map((a) => {
+      const entry = view.statuses[a.email.toLowerCase()];
+      return createElement('li', { key: a.email, 'data-period': entry?.period ? `${entry.period.start.toISOString()}/${entry.period.end.toISOString()}` : undefined }, entry?.status ?? 'checking');
+    })),
+    view.notLookedUp ? createElement('p', { 'data-testid': 'participant-availability-directory-off' }, 'directory_off') : null,
+  );
+}
 import { JMAPClient } from '@/lib/jmap/client';
 import { useAuthStore } from '@/stores/auth-store';
 import type { BusyPeriod } from '@/lib/jmap/types';
@@ -152,14 +170,26 @@ function renderFor(client: JMAPClient) {
   return render(createElement(ParticipantAvailability, { attendees, start, end }));
 }
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 500));
+/** Lets the answers come in (including any lazy client module import), then runs the hook's 400 ms debounce out on the fake clock. */
+const answers = async () => {
+  await vi.dynamicImportSettled();
+  await new Promise((resolve) => setImmediate(resolve));
+};
+// Each step in its own act(), so React renders and runs the effects that start the next.
+const settle = async () => {
+  await act(answers);
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  await act(answers);
+};
 
 describe('ParticipantAvailability', () => {
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     useAuthStore.setState({ client: null } as never);
     vi.restoreAllMocks();
   });
@@ -172,7 +202,8 @@ describe('ParticipantAvailability', () => {
     expect(screen.queryByTestId('participant-availability-unavailable')).toBeNull();
 
     // The i18n test mock renders the translation key.
-    await waitFor(() => expect(screen.getByText('unavailable_on_server')).toBeInTheDocument());
+    await settle();
+    expect(screen.getByText('unavailable_on_server')).toBeInTheDocument();
     await settle();
 
     expect(screen.queryByTestId('participant-availability')).toBeNull();
@@ -204,9 +235,12 @@ describe('ParticipantAvailability', () => {
     renderFor(client);
 
     // The i18n test mock renders the translation key.
-    await waitFor(() => expect(screen.getByText('busy')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('busy')).toBeInTheDocument();
     // Found nowhere in a complete directory listing.
     expect(screen.getByText('unknown')).toBeInTheDocument();
+    // The busy period goes with the status, for "Busy 10:30 - 11:30".
+    expect(screen.getByText('busy').getAttribute('data-period')).toBe('2026-09-01T10:30:00.000Z/2026-09-01T11:30:00.000Z');
   });
 
   it('says free/busy is not available once getAvailability is refused with forbidden, and asks no more', async () => {
@@ -215,8 +249,10 @@ describe('ParticipantAvailability', () => {
       availability: () => DIRECTORY_QUERIES_OFF,
     });
     const first = renderFor(client);
-    await waitFor(() => expect(methodsOf(requests)).toContain('Principal/getAvailability'), { timeout: 2000 });
-    await waitFor(() => expect(screen.getByText('unavailable_on_server')).toBeInTheDocument());
+    await settle();
+    expect(methodsOf(requests)).toContain('Principal/getAvailability');
+    await settle();
+    expect(screen.getByText('unavailable_on_server')).toBeInTheDocument();
     expect(screen.queryByTestId('participant-availability')).toBeNull();
     first.unmount();
 
@@ -232,7 +268,8 @@ describe('ParticipantAvailability', () => {
     const { client, requests } = makeClient({ ownPrincipal: NOT_AUTHORIZED });
     renderFor(client);
 
-    await waitFor(() => expect(screen.getByText('unavailable_on_server')).toBeInTheDocument());
+    await settle();
+    expect(screen.getByText('unavailable_on_server')).toBeInTheDocument();
     await settle();
 
     expect(screen.queryByTestId('participant-availability')).toBeNull();
@@ -243,7 +280,8 @@ describe('ParticipantAvailability', () => {
     const { client } = makeClient({ ownPrincipal: OWN_PRINCIPAL_0_16, availability: () => RATE_LIMITED });
     renderFor(client);
 
-    await waitFor(() => expect(screen.getByText('error')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('error')).toBeInTheDocument();
     expect(screen.getByText('unknown')).toBeInTheDocument();
     expect(screen.getByTestId('participant-availability')).toBeInTheDocument();
   });
@@ -252,7 +290,8 @@ describe('ParticipantAvailability', () => {
     const { client } = makeClient({ ownPrincipal: OWN_PRINCIPAL_0_16, availability: http500 });
     renderFor(client);
 
-    await waitFor(() => expect(screen.getByText('error')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('error')).toBeInTheDocument();
   });
 
   it('shows "no busy times shared", not "available", for an empty answer', async () => {
@@ -264,7 +303,8 @@ describe('ParticipantAvailability', () => {
     });
     renderFor(client);
 
-    await waitFor(() => expect(screen.getByText('no_busy_times')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('no_busy_times')).toBeInTheDocument();
     expect(screen.queryByText('free')).toBeNull();
   });
 
@@ -281,7 +321,8 @@ describe('ParticipantAvailability', () => {
     const people = [{ name: 'Anna', email: 'anna@example.com' }, { name: 'Bob', email: 'bob@example.com' }];
     const view = render(createElement(ParticipantAvailability, { attendees: people, start: tenOclock, end: new Date(2026, 8, 1, 11) }));
 
-    await waitFor(() => expect(screen.getByText('busy')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('busy')).toBeInTheDocument();
     expect(screen.getByText('tentative')).toBeInTheDocument();
     const lookups = requests.filter((calls) => calls[0][0] === 'Principal/getAvailability');
     expect(lookups).toHaveLength(1);
@@ -289,7 +330,8 @@ describe('ParticipantAvailability', () => {
 
     view.rerender(createElement(ParticipantAvailability, { attendees: people, start: new Date(2026, 8, 1, 14), end: new Date(2026, 8, 1, 15) }));
 
-    await waitFor(() => expect(screen.getAllByText('free')).toHaveLength(2), { timeout: 2000 });
+    await settle();
+    expect(screen.getAllByText('free')).toHaveLength(2);
     expect(requests.filter((calls) => calls[0][0] === 'Principal/getAvailability')).toHaveLength(1);
   });
 
@@ -298,12 +340,14 @@ describe('ParticipantAvailability', () => {
     useAuthStore.setState({ client } as never);
     const people = [{ name: 'Anna', email: 'anna@example.com' }];
     const view = render(createElement(ParticipantAvailability, { attendees: people, start: new Date(2026, 8, 1, 10), end: new Date(2026, 8, 1, 11) }));
-    await waitFor(() => expect(screen.getByText('error')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('error')).toBeInTheDocument();
 
     view.rerender(createElement(ParticipantAvailability, { attendees: people, start: new Date(2026, 8, 1, 14), end: new Date(2026, 8, 1, 15) }));
     expect(screen.queryByText('error')).toBeNull();
 
-    await waitFor(() => expect(screen.getByText('error')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('error')).toBeInTheDocument();
     expect(requests.filter((calls) => calls[0][0] === 'Principal/getAvailability')).toHaveLength(1);
   });
 
@@ -315,7 +359,8 @@ describe('ParticipantAvailability', () => {
     });
     renderFor(client);
 
-    await waitFor(() => expect(screen.getAllByText('error')).toHaveLength(2), { timeout: 2000 });
+    await settle();
+    expect(screen.getAllByText('error')).toHaveLength(2);
     expect(screen.queryByText('unknown')).toBeNull();
   });
 
@@ -338,7 +383,8 @@ describe('ParticipantAvailability', () => {
     });
     renderFor(client);
 
-    await waitFor(() => expect(screen.getByText('busy')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('busy')).toBeInTheDocument();
     // Not a complete listing, so the outsider can't be called "not a user".
     expect(screen.getByText('error')).toBeInTheDocument();
     expect(screen.queryByText('unavailable_on_server')).toBeNull();
@@ -359,7 +405,8 @@ describe('ParticipantAvailability', () => {
     });
     renderFor(client);
 
-    await waitFor(() => expect(screen.getByText('busy')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('busy')).toBeInTheDocument();
     expect(screen.getByText('not_looked_up')).toBeInTheDocument();
     expect(screen.getByTestId('participant-availability-directory-off')).toHaveTextContent('directory_off');
     expect(screen.queryByText('unavailable_on_server')).toBeNull();
@@ -375,7 +422,18 @@ describe('ParticipantAvailability', () => {
     });
     renderFor(client);
 
-    await waitFor(() => expect(screen.getByText('unavailable_on_server')).toBeInTheDocument(), { timeout: 2000 });
+    await settle();
+    expect(screen.getByText('unavailable_on_server')).toBeInTheDocument();
     expect(screen.queryByTestId('participant-availability')).toBeNull();
+  });
+});
+
+describe('decidingPeriod', () => {
+  it('names the confirmed period over a tentative one, and none when free', () => {
+    const tentative = period('2026-09-01T09:30:00Z', '2026-09-01T10:15:00Z', 'tentative');
+    const busy = period('2026-09-01T10:45:00Z', '2026-09-01T12:00:00Z');
+    expect(decidingPeriod([tentative, busy], start, end)).toBe(busy);
+    expect(decidingPeriod([tentative], start, end)).toBe(tentative);
+    expect(decidingPeriod([period('2026-09-01T11:00:00Z', '2026-09-01T12:00:00Z')], start, end)).toBeNull();
   });
 });

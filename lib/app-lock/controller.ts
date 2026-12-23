@@ -21,6 +21,7 @@ import { getDesktopBridge } from '@/lib/desktop/bridge';
 import { setAppLockCheck } from '@/lib/desktop/app-lock-state';
 import { restoreUrlFor } from '@/lib/desktop/window-restore';
 import { IS_LITE } from '@/lib/lite';
+import { markSignedOut } from '@/lib/auto-sso-guards';
 import { useOfflineStore } from '@/lib/offline/state';
 import { keepRescuedDraft } from '@/lib/popout/rescued-drafts';
 import { closePopoutWindow, isPopoutWindow } from '@/lib/popout/window-role';
@@ -41,6 +42,7 @@ import {
   APP_LOCK_CHANNEL,
   APP_LOCK_HOLDER,
   APP_LOCK_KEY,
+  DEFAULT_TIMEOUT_MINUTES,
   headScriptFoundNoVault,
   isAppLockedNow,
   postAppLockMessage,
@@ -49,6 +51,7 @@ import {
   writeAppLockFile,
   type AppLockFile,
   type AppLockMessage,
+  type AppLockUntil,
 } from './state';
 import {
   addVaultHello,
@@ -65,9 +68,16 @@ import {
   removeVaultHello,
   removeVaultPrf,
   rotateVaultKey,
+  classicalSealNoticeDue,
+  clearClassicalSeal,
   sealDraft,
+  SealingCodeMissingError,
+  xwingRowsLeft,
+  upgradeVaultSealing,
   vaultExists,
 } from './vault';
+import { preloadSealing, waitForSealing, whenSealingLoaded } from './sealing-code';
+import { isVaultBusy } from './vault-lock';
 
 export type AppLockPhase =
   /** Off, or on and unlocked. */
@@ -178,12 +188,14 @@ export function bootAppLock(): void {
   desktopControls();
   const file = readAppLockFile();
   if (file.on) {
+    // The X-Wing code from the start: a lock never waits for it (lib/app-lock/vault.ts).
+    void preloadSealing();
     setLockedHere(true);
     hold = newHold();
     if (file.locked) {
       phase = 'locked';
       tellDesktopLocked();
-      void scrubBrowserStorage();
+      startScrub = scrubBrowserStorage({ waitForCodeMs: STARTUP_CODE_WAIT_MS }).catch(() => {});
     } else {
       phase = 'checking';
       void settleCheck();
@@ -224,7 +236,7 @@ function lockedFromNow(): void {
   hold ??= newHold();
   tellDesktopLocked();
   tellServiceWorker('locked');
-  void scrubBrowserStorage();
+  startScrub = scrubBrowserStorage({ waitForCodeMs: STARTUP_CODE_WAIT_MS }).catch(() => {});
   setPhase('locked');
 }
 
@@ -256,11 +268,11 @@ async function settleNoFile(): Promise<void> {
   if (phase === 'checking') {
     setLockedHere(false);
     const next = setupNeeded() ? 'setup' : 'open';
+    const held = next === 'open' ? hold : null;
+    if (next === 'open') hold = null;
     setPhase(next);
-    if (next === 'open') {
-      hold?.release();
-      hold = null;
-    }
+    tellServiceWorker('off');
+    held?.release();
   }
   if (waited) {
     void looking.then((late) => {
@@ -311,10 +323,14 @@ function tellDesktopLocked(): void {
   getDesktopBridge()?.os?.setLocked(true);
 }
 
-/** The service worker shows push notifications with no page around. Kept across its restarts. */
+/**
+ * The service worker shows push notifications with no page around. Kept across its restarts.
+ * Stamped with the time it's sent: a word that reaches the worker after a later one (through
+ * `ready` while the page had no controller yet, say) doesn't count.
+ */
 function tellServiceWorker(state: 'locked' | 'unlocked' | 'off'): void {
   try {
-    const message = { type: 'app-lock', state };
+    const message = { type: 'app-lock', state, at: Date.now() };
     const worker = navigator.serviceWorker;
     if (!worker) return;
     if (worker.controller) worker.controller.postMessage(message);
@@ -322,6 +338,16 @@ function tellServiceWorker(state: 'locked' | 'unlocked' | 'off'): void {
   } catch {
     // No service worker, no push notifications.
   }
+}
+
+/**
+ * What this tab knows of the lock now, for the service worker. "Off" too: the worker
+ * takes a state it doesn't have for locked once the lock was on. A wipe tells it the
+ * same way (lib/offline/device-wipe.ts).
+ */
+function tellServiceWorkerAppLock(): void {
+  if (!readAppLockFile().on) tellServiceWorker('off');
+  else tellServiceWorker(isAppLockedNow() ? 'locked' : 'unlocked');
 }
 
 function startIdle(): void {
@@ -337,8 +363,11 @@ function startIdle(): void {
   });
 }
 
+/** Read on every check, so a change in settings reaches every window's watcher. */
 function timeoutMsNow(): number {
-  return effectiveTimeout(readAppLockFile().timeoutMinutes).minutes * 60_000;
+  const file = readAppLockFile();
+  const timeout = effectiveTimeout(file.timeoutMinutes, file.until);
+  return timeout.until ? Infinity : timeout.minutes * 60_000;
 }
 
 /**
@@ -390,11 +419,84 @@ function openUp(): void {
   stopStay?.();
   setLockedHere(false);
   markDocument(false);
+  const held = hold;
+  hold = null;
   setPhase('open');
   startIdle();
-  if (readAppLockFile().on && !heldKey) watchHolder();
-  hold?.release();
-  hold = null;
+  if (readAppLockFile().on) {
+    if (!heldKey) watchHolder();
+    // The worker counts the app as unlocked only while a tab that said so is open.
+    tellServiceWorker('unlocked');
+    warmSealing();
+  }
+  held?.release();
+}
+
+/**
+ * Locking seals what can't stay in plain storage, with code that loads on demand (lib/pqc). Loaded
+ * while the app is open and kept, so a lock needs no network; a lock that finds it missing seals
+ * with P-256 instead (lib/app-lock/vault.ts).
+ */
+function warmSealing(): void {
+  void preloadSealing();
+}
+
+/** A lock sealed with P-256 for want of the X-Wing code; the main window's unlock after it says so. */
+let classicalSealNotice = false;
+
+/**
+ * How long the lock at a start waits for the X-Wing code before it seals: nothing else is loaded
+ * yet, and the values have been on disk in plain since the browser closed, so a moment more costs
+ * nothing. A lock of a running page never waits.
+ */
+const STARTUP_CODE_WAIT_MS = 2_000;
+
+/**
+ * Bumped when a lock starts and when an unlock starts. Work an unlock began goes on after an await
+ * only while this is still its number and the tab still holds its key: a lock in between stops it.
+ */
+let unlockEpoch = 0;
+
+/**
+ * The scrub of the lock at a start, which may wait a moment for the sealing code. An unlock waits
+ * for it before it puts anything back: a value the scrub seals after the restore would go missing
+ * from storage until the next unlock.
+ */
+let startScrub: Promise<void> = Promise.resolve();
+
+function stillOpenWith(key: CryptoKey, epoch: number): () => boolean {
+  return () => heldKey === key && unlockEpoch === epoch;
+}
+
+/** True when the notice is due. The vault keeps it until classicalSealNoticeShown(). */
+export function takeClassicalSealNotice(): boolean {
+  const due = classicalSealNotice;
+  classicalSealNotice = false;
+  return due;
+}
+
+/** The notice was on screen: it isn't due again. */
+export async function classicalSealNoticeShown(): Promise<void> {
+  await clearClassicalSeal().catch(() => {});
+}
+
+/**
+ * Once the X-Wing code is here, with this tab still unlocked under the same key: a vault without an
+ * X-Wing key gets one, and X-Wing rows the unlock had to leave are opened now.
+ */
+function whenSealingArrives(key: CryptoKey, openRows: boolean, epoch: number): void {
+  const current = stillOpenWith(key, epoch);
+  void preloadSealing();
+  void whenSealingLoaded().then(async () => {
+    if (!current() || phase !== 'open') return;
+    await upgradeVaultSealing(key).catch(() => {});
+    if (!openRows || isPopoutWindow() || !current()) return;
+    await restoreSealedStorage(key, current, { late: true });
+    if (!current()) return;
+    await reloadSealedStores();
+    if (!current()) return;
+    await deliverSealedDrafts(key, current);
+  });
 }
 
 // ---- Locking ----
@@ -417,7 +519,10 @@ function noteUnlocked(): void {
  */
 function lockOnItsOwn(cause: string): void {
   const since = Date.now() - unlockedAt;
-  if (unlockedAt > 0 && since < timeoutMsNow()) {
+  // With no timeout, the default's worth of time.
+  const timeout = timeoutMsNow();
+  const grace = Number.isFinite(timeout) ? timeout : DEFAULT_TIMEOUT_MINUTES * 60_000;
+  if (unlockedAt > 0 && since < grace) {
     console.error(`[app-lock] Not locking again ${since} ms after an unlock: ${cause}`);
     return;
   }
@@ -542,6 +647,9 @@ function stayUntilReachable(): void {
 }
 
 async function applyLockHere(): Promise<void> {
+  // Whatever an unlock still has in flight stops here (stillOpenWith), one still behind the lock
+  // screen included.
+  unlockEpoch += 1;
   if (phase === 'locking' || phase === 'locked' || phase === 'locked-stay') return;
   const sinceUnlock = Date.now() - unlockedAt;
   if (unlockedAt > 0 && sinceUnlock < RELOCK_ERROR_MS) console.error(`[app-lock] Locked again ${sinceUnlock} ms after an unlock`);
@@ -613,40 +721,103 @@ async function askShell(): Promise<void> {
   shellAsked = true;
 }
 
+/** An unlock stopped because the app locked again before it opened. The lock screen stays, usable. */
+export class UnlockStoppedError extends Error {
+  constructor() {
+    super('Locked again during the unlock');
+    this.name = 'UnlockStoppedError';
+  }
+}
+
 async function holdAndOpen(raw: Uint8Array): Promise<void> {
+  const epoch = ++unlockEpoch;
   try {
     const proof = await mainProof(raw);
     const key = await importLockKey(raw);
     await proveToMain(proof);
+    // Locked again already: this unlock takes nothing.
+    if (unlockEpoch !== epoch) throw new UnlockStoppedError();
     rememberMainProof(proof);
     heldKey = key;
   } finally {
     raw.fill(0);
   }
-  await askShell();
-  await becomeHolder();
   const key = heldKey!;
-  await moveFromPreviousKey(key);
-  await addLayerWhereMissing(key);
+  // After every await below: still this unlock, with this key (a lock in between stops it).
+  const current = stillOpenWith(key, epoch);
+  const stop = async (): Promise<never> => {
+    await abandonUnlock(key);
+    throw new UnlockStoppedError();
+  };
+  // Another tab holding the vault lock past its deadline doesn't keep anyone out: the steps that
+  // need the vault are skipped once, and done in the background or at the next unlock.
+  let vaultBusy = false;
+  const vaultStep = async (run: () => Promise<unknown>): Promise<void> => {
+    if (vaultBusy) return;
+    await run().catch((error: unknown) => {
+      if (isVaultBusy(error)) vaultBusy = true;
+    });
+  };
+  await askShell();
+  if (!current()) return stop();
+  await becomeHolder();
+  if (!current()) return stop();
+  // Only with the code already here: an unlock never waits on the network.
+  await vaultStep(() => upgradeVaultSealing(key));
+  if (!current()) return stop();
+  if (!isPopoutWindow()) {
+    classicalSealNotice = await classicalSealNoticeDue().catch(() => false);
+    if (!current()) return stop();
+    // A first lock after an upgrade from a build before X-Wing (`no-key`) isn't worth a word.
+    if (!classicalSealNotice) await vaultStep(() => clearClassicalSeal());
+    if (!current()) return stop();
+  }
+  await moveFromPreviousKey(key, current, (tag) => vaultStep(() => clearVaultPrevious(tag)));
+  if (!current()) return stop();
+  await addLayerWhereMissing(key, current);
+  if (!current()) return stop();
   await storeBackend().unlock?.(OWNER_WAIT_MS);
+  if (!current()) return stop();
   // Before the app below starts, and before the others hear: they read it again when they do.
   if (!isPopoutWindow()) {
-    await restoreSealedStorage(key);
+    await startScrub;
+    if (!current()) return stop();
+    if (!vaultBusy) vaultBusy = await restoreSealedStorage(key, current) === 'busy';
+    if (!current()) return stop();
     await reloadSealedStores();
+    if (!current()) return stop();
   }
   writeAppLockFile({ ...readAppLockFile(), on: true, locked: false });
   noteUnlocked();
   postAppLockMessage({ type: 'unlocked' });
-  tellServiceWorker('unlocked');
   openUp();
-  await deliverSealedDrafts(key);
+  // From here a lock is the lock's to handle: the app is open.
+  if (!vaultBusy) await deliverSealedDrafts(key, current);
+  if (!current()) return abandonUnlock(key);
+  // A busy vault: what the unlock left waits for the vault in the background.
+  whenSealingArrives(key, vaultBusy || await xwingRowsLeft().catch(() => false), epoch);
+}
+
+/**
+ * An unlock that stopped because the app locked again before it opened: the store it opened and the
+ * key it took go again, and the lock screen stays. One that had opened is the lock's to undo.
+ */
+async function abandonUnlock(key: CryptoKey): Promise<void> {
+  if (heldKey !== key || (phase !== 'locked' && phase !== 'locked-stay') || !readAppLockFile().locked) return;
+  await lockStore();
+  if (heldKey === key) dropKey();
 }
 
 /** A pop-out is about to close and nothing listens for it with no main window: they wait for one. */
-async function deliverSealedDrafts(key: CryptoKey): Promise<void> {
+async function deliverSealedDrafts(key: CryptoKey, stillOpen: () => boolean): Promise<void> {
   if (isPopoutWindow()) return;
   try {
-    for (const state of await openSealedDrafts(key)) keepRescuedDraft(state as ComposerDraftData);
+    // Kept before the rows come off the list: a failure in between costs a duplicate, never a draft.
+    // Locked again meanwhile: nothing is kept and the rows stay sealed.
+    await openSealedDrafts(key, (drafts) => {
+      if (!stillOpen()) throw new Error('Locked again');
+      for (const state of drafts) keepRescuedDraft(state as ComposerDraftData);
+    });
   } catch {
     // They stay sealed for the next unlock.
   }
@@ -807,11 +978,12 @@ async function redoHelloWrap(newRaw: Uint8Array, newProof: Uint8Array): Promise<
  * wraps it already has to come off to get at the key, and goes back on under the lock. One that
  * can't (a copied profile) doesn't keep the others shut, and the app says so.
  */
-async function addLayerWhereMissing(key: CryptoKey): Promise<void> {
+async function addLayerWhereMissing(key: CryptoKey, stillOpen: () => boolean = () => true): Promise<void> {
   const layer = lockLayer(key);
   const shell = shellLayer();
   const wanted = shell ? [shell, layer] : [layer];
   for (const record of await listAccountRecords().catch(() => [] as AccountRecord[])) {
+    if (!stillOpen()) return;
     if (record.layers.join() === wanted.map((entry) => entry.name).join()) continue;
     await rewrapAccountKey(record.account, wanted, wanted).catch((error: unknown) => {
       console.warn('[app-lock] A record stays without the layer:', (error as Error)?.name);
@@ -829,16 +1001,29 @@ async function removeLayerEverywhere(key: CryptoKey): Promise<void> {
   }
 }
 
+/** A busy vault leaves the key before for the next unlock to clear: the PIN change itself is done. */
+async function clearPreviousUnlessBusy(tag: string): Promise<void> {
+  await clearVaultPrevious(tag).catch((error: unknown) => {
+    if (!isVaultBusy(error)) throw error;
+  });
+}
+
 /** A changed PIN made a new lock key. Every store key moves over before the old one goes. */
-async function moveFromPreviousKey(key: CryptoKey): Promise<void> {
-  const old = await openVaultPrevious(key).catch(() => null);
-  if (!old) return;
-  const oldKey = await importLockKey(old);
-  old.fill(0);
+async function moveFromPreviousKey(key: CryptoKey, stillOpen: () => boolean, clear: (tag: string) => Promise<void> = clearPreviousUnlessBusy): Promise<void> {
+  const previous = await openVaultPrevious(key).catch(() => null);
+  if (!previous) return;
+  if (!stillOpen()) {
+    previous.raw.fill(0);
+    return;
+  }
+  const oldKey = await importLockKey(previous.raw);
+  previous.raw.fill(0);
   const shell = shellLayer();
   const layers = (lock: CryptoKey) => (shell ? [shell, lockLayer(lock)] : [lockLayer(lock)]);
   let allMoved = true;
   for (const record of await listAccountRecords().catch(() => [] as AccountRecord[])) {
+    // Locked meanwhile: the rest, and the old key's removal, wait for the next unlock.
+    if (!stillOpen()) return;
     if (!record.layers.includes(LOCK_LAYER)) continue;
     try {
       await rewrapAccountKey(record.account, layers(oldKey), layers(key), { rekey: true });
@@ -849,7 +1034,7 @@ async function moveFromPreviousKey(key: CryptoKey): Promise<void> {
       });
     }
   }
-  if (allMoved) await clearVaultPrevious();
+  if (allMoved && stillOpen()) await clear(previous.tag);
 }
 
 /** The desktop's safeStorage around the database key (the build prompt's second layer), lock or no lock. */
@@ -934,8 +1119,9 @@ async function enable(pin: string): Promise<void> {
   }
   noteUnlocked();
   postAppLockMessage({ type: 'enabled' });
-  tellServiceWorker('unlocked');
   openUp();
+  // A vault made without the X-Wing code here gets its key once the code has loaded.
+  whenSealingArrives(key, false, unlockEpoch);
   // Another tab has the store open and no key for what comes next. Everyone starts over.
   if (await ownerIsElsewhere()) lockEverywhere();
   else void storeBackend().rekeyPending?.();
@@ -980,9 +1166,10 @@ function afterOff(): void {
   dropKey();
   setLockedHere(false);
   markDocument(false);
-  setPhase('open');
-  hold?.release();
+  const held = hold;
   hold = null;
+  setPhase('open');
+  held?.release();
 }
 
 /**
@@ -992,6 +1179,9 @@ function afterOff(): void {
  * held the old key, and have to be set up again. Windows Hello is asked for a new wrap at once;
  * `helloOff` says it said no and is off now.
  */
+/** How long a PIN change waits for the X-Wing code before it is refused (SealingCodeMissingError). */
+const PIN_CHANGE_CODE_WAIT_MS = 10_000;
+
 export async function changeAppLockPin(currentPin: string, newPin: string): Promise<{ reenroll: boolean; helloOff: boolean }> {
   if (!pinLongEnough(newPin, pinMinLength())) throw new ShortPinError();
   if (pinIsObvious(newPin)) throw new ObviousPinError();
@@ -999,27 +1189,46 @@ export async function changeAppLockPin(currentPin: string, newPin: string): Prom
   const before = await readVault();
   const hadOther = Boolean(before?.prf) || Boolean((await member?.status().catch(() => null))?.osEnrolled);
   const hadHello = Boolean(before?.hello);
+  // The new sealing keys need the X-Wing code: without it nothing changes, main included.
+  if (!(await waitForSealing(PIN_CHANGE_CODE_WAIT_MS))) throw new SealingCodeMissingError();
   const oldRaw = await openVaultWithPin(currentPin);
   const newRaw = randomBytes(32);
   try {
     const hadKey = heldKey !== null;
+    const epoch = unlockEpoch;
+    // Locked meanwhile: the new key stays out of this tab, and the next unlock finishes the move.
+    const stillOpen = () => !hadKey || (unlockEpoch === epoch && heldKey !== null);
     const newProof = await mainProof(newRaw);
+    const oldProof = await mainProof(oldRaw);
     if (member) {
-      await letMainGo(await mainProof(oldRaw));
-      if (!(await member.enroll(newProof))) throw new Error('The desktop app refused the lock');
+      await letMainGo(oldProof);
+      if (!(await member.enroll(newProof))) {
+        await member.enroll(oldProof).catch(() => false);
+        throw new Error('The desktop app refused the lock');
+      }
     }
-    await rotateVaultKey(newPin, oldRaw, newRaw);
+    try {
+      await rotateVaultKey(newPin, oldRaw, newRaw);
+    } catch (error) {
+      // All or nothing: main goes back to the lock key the vault still has.
+      if (member) {
+        await letMainGo(newProof).catch(() => {});
+        await member.enroll(oldProof).catch(() => false);
+      }
+      throw error;
+    }
     // Setting the new PIN went through main's count too.
     await member?.prove(newProof).catch(() => false);
     const helloOff = hadHello && !(await redoHelloWrap(newRaw, newProof));
     const key = await importLockKey(newRaw);
     await askShell();
-    await moveFromPreviousKey(key);
+    await moveFromPreviousKey(key, stillOpen);
     if (!hadKey) {
       // Another tab holds the old key: everyone starts over with the new one.
       lockEverywhere();
       return { reenroll: hadOther, helloOff };
     }
+    if (!stillOpen()) return { reenroll: hadOther, helloOff };
     heldKey = key;
     rememberMainProof(newProof);
     void storeBackend().rekeyPending?.();
@@ -1030,8 +1239,21 @@ export async function changeAppLockPin(currentPin: string, newPin: string): Prom
   }
 }
 
-export function setAppLockTimeout(minutes: number): void {
-  writeAppLockFile({ ...readAppLockFile(), timeoutMinutes: minutes });
+/** Minutes without use, or a desktop event instead. */
+export function setAppLockTimeout(choice: number | AppLockUntil): void {
+  const { until: _until, ...file } = readAppLockFile();
+  writeAppLockFile(typeof choice === 'number' ? { ...file, timeoutMinutes: choice } : { ...file, until: choice });
+  // Main locks on the screen lock by itself. A shell that can't be told keeps doing that.
+  void desktopControls()?.setScreenLock?.(choice !== 'session').catch(() => {});
+}
+
+/** The desktop events this shell can lock on instead of a timeout. None in a browser. */
+export function appLockUntilChoices(): AppLockUntil[] {
+  const bridge = getDesktopBridge();
+  if (!bridge?.appLock) return [];
+  // Linux tells Electron nothing when the screen locks, so main never locks on it there.
+  if (bridge.platform === 'linux') return ['session'];
+  return desktopControls()?.setScreenLock ? ['screen', 'session'] : ['screen'];
 }
 
 export async function addPasskey(pin: string, appName: string): Promise<void> {
@@ -1102,11 +1324,7 @@ export async function forgetEverything(): Promise<boolean> {
   if (member && !(await member.forget())) return false;
   markCookiesToClear();
   requireFreshLogin();
-  try {
-    sessionStorage.setItem('signed_out', 'true');
-  } catch {
-    // Only the login page's automatic redirect goes by it.
-  }
+  markSignedOut();
   const { forgetDeviceRows } = await import('@/lib/offline/device-wipe');
   await forgetDeviceRows().catch(() => {});
   const { useAccountStore } = await import('@/stores/account-store');
@@ -1156,9 +1374,13 @@ function onMessage(message: AppLockMessage): void {
       break;
     case 'unlocked':
       if (phase === 'locked' || phase === 'checking' || phase === 'locked-stay') {
+        // A lock that comes while this looks (applyLockHere counts it) keeps the tab shut.
+        const epoch = unlockEpoch;
+        const stillUnlocked = () => unlockEpoch === epoch && !readAppLockFile().locked;
         void desktopSaysLocked().then(async (locked) => {
-          if (locked) return;
+          if (locked || !stillUnlocked()) return;
           await reloadSealedStores();
+          if (!stillUnlocked()) return;
           noteUnlocked();
           openUp();
         });
@@ -1209,12 +1431,18 @@ export function startAppLock(): () => void {
     startIdle();
     if (!heldKey) watchHolder();
   }
-  if (readAppLockFile().on) {
-    tellServiceWorker(isAppLockedNow() ? 'locked' : 'unlocked');
-    void dropHelloIfNotAllowed();
-  }
+  // A tab still asking whether the lock holds tells the worker once it knows (openUp, lockedFromNow, settleNoFile).
+  if (phase !== 'checking') tellServiceWorkerAppLock();
+  if (readAppLockFile().on) void dropHelloIfNotAllowed();
+  // A new worker that takes over has heard nothing from this tab yet.
+  const onNewWorker = () => {
+    if (phase !== 'checking') tellServiceWorkerAppLock();
+  };
+  const workers = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+  workers?.addEventListener?.('controllerchange', onNewWorker);
   return () => {
     channel?.close();
+    workers?.removeEventListener?.('controllerchange', onNewWorker);
     window.removeEventListener('storage', onStorage);
     stopDesktop?.();
     stopPolicy();

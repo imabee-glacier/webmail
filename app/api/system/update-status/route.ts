@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { checkOnce, freshStatus, loadState } from '@/lib/version-check';
-import { configManager } from '@/lib/admin/config-manager';
 import { canSeeInstanceDetails } from '@/lib/auth/instance-details';
 import { storedDataUnavailableResponse } from '@/lib/stored-data-errors';
+import { agentWillInstall } from '@/lib/updater/notice';
 
 // Public endpoint that returns the latest cached update status. Fed by the
 // background scheduler started in instrumentation.node.ts; in production we
@@ -30,13 +30,13 @@ export async function GET(request: NextRequest) {
   // upgrade it would still advertise the version we just upgraded from (#913).
   let status = freshStatus(state);
 
-  // Visitors who are not signed in see the version only where the login
-  // page shows it (loginShowVersion), and never the advisory text: a
-  // pending security update tells an attacker which hole is still open.
-  if (status && !(await canSeeInstanceDetails(request))) {
-    await configManager.ensureLoaded();
-    status = configManager.get<boolean>('loginShowVersion', true) ? { ...status, advisory: null } : null;
-  }
+  // Visitors who are not signed in get no status: the running version and a
+  // pending security update tell an attacker which hole is still open.
+  if (status && !(await canSeeInstanceDetails(request))) status = null;
+
+  // The host's update agent installs normal releases in its maintenance
+  // window: no notice for those. Security and deprecation notices stay.
+  if (status && (await agentWillInstall(status))) status = null;
 
   return NextResponse.json(
     {

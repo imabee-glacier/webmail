@@ -1,15 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useFormatter, useTranslations } from "next-intl";
-import { AlertCircle, AlertTriangle, Bell, CheckCheck, ExternalLink, Puzzle, Trash2, X } from "@/components/icons";
+import { AlertCircle, AlertTriangle, Bell, CheckCheck, ExternalLink, Puzzle, X, ClearAll } from "@/components/icons";
+import { useAnchoredPosition } from "@/hooks/use-anchored-position";
+import { useEscapeKey, useOutsidePress } from "@/hooks/use-dismiss";
 import { useConfig } from "@/hooks/use-config";
 import { useFocusTrap } from "@/hooks/use-focus-trap";
-import { isDocumentRTL } from "@/i18n/direction";
+import { useRouter } from "@/i18n/navigation";
+import { parseMailPath } from "@/lib/deep-links";
+import { openMailLink } from "@/lib/desktop/mail-links";
 import { toastHooks } from "@/lib/plugin-hooks";
 import { gateLinkClick } from "@/lib/plugin-hook-result";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
 import {
@@ -35,24 +39,43 @@ function EntryIcon({ entry }: { entry: CenterEntry }) {
 }
 
 /**
- * The list behind the bell: recent notifications from plugins and the app's
- * error and warning toasts, newest first. Clicking a plugin's entry tells
- * that plugin (onNotificationClick), as a click on the system notification
- * does.
+ * The list behind the bell: recent notifications from plugins, mentions and
+ * the app's toasts, newest first. Clicking an entry marks it read and opens
+ * what it is about (a mail, an event, ...), or tells the plugin that sent it;
+ * each entry also has its own Dismiss.
  */
 export function NotificationPanel({ onClose, className, sheet = false }: { onClose: () => void; className?: string; sheet?: boolean }) {
   const t = useTranslations("notification_center");
   const format = useFormatter();
+  const router = useRouter();
   const { appName } = useConfig();
   const entries = useNotificationCenterStore((s) => s.entries);
   const unread = useNotificationCenterStore(selectUnreadCount);
   const markRead = useNotificationCenterStore((s) => s.markRead);
   const markAllRead = useNotificationCenterStore((s) => s.markAllRead);
+  const dismiss = useNotificationCenterStore((s) => s.dismiss);
   const clear = useNotificationCenterStore((s) => s.clear);
   const [now] = useState(() => Date.now());
 
+  // The router adds the locale and the mount prefix itself, so it gets the
+  // bare path. A mail link goes to the mail page as the mention's Show does:
+  // a mounted mail page applies a link once, when it loads, and opens one
+  // handed to it in place.
+  const openPath = (path: string) => {
+    const url = new URL(path, "http://notification.local");
+    const [surface, ...segments] = url.pathname.split("/").filter(Boolean);
+    const mailLink = surface === "mail" ? parseMailPath(segments, url.searchParams) : null;
+    if (mailLink) openMailLink(mailLink, undefined, (home) => router.push(home));
+    else router.push(path);
+  };
+
   const openEntry = (entry: CenterEntry) => {
     markRead(entry.id);
+    if (entry.path) {
+      onClose();
+      openPath(entry.path);
+      return;
+    }
     if (!entry.pluginId) return;
     onClose();
     void toastHooks.onNotificationClick.emitTo(entry.pluginId, { tag: entry.tag ?? "" });
@@ -64,15 +87,18 @@ export function NotificationPanel({ onClose, className, sheet = false }: { onClo
         {/* Full screen on a phone it is a dialog of its own, titled like one. */}
         <h2 className={cn("flex-[1_0_auto] max-w-full truncate font-semibold", sheet ? "text-lg" : "text-sm")}>{t("title")}</h2>
         {/* On a phone the title keeps the room and the actions are icons: their
-            labels pushed the title out, and "Mark all as read" wrapped. */}
+            labels pushed the title out, and "Mark all as read" wrapped. An
+            empty list has nothing to mark or clear, so it shows neither. */}
+        {entries.length > 0 && <>
         <Button variant="ghost" size="xs" onClick={markAllRead} disabled={unread === 0} className="gap-1 px-2 text-xs text-muted-foreground shrink-0" title={t("mark_all_read")}>
           <CheckCheck className="w-4 h-4" />
           <span className={cn(sheet && "max-sm:sr-only")}>{t("mark_all_read")}</span>
         </Button>
         <Button variant="ghost" size="xs" onClick={clear} disabled={entries.length === 0} className="gap-1 px-2 text-xs text-muted-foreground shrink-0" title={t("clear")}>
-          <Trash2 className="w-4 h-4" />
+          <ClearAll className="w-4 h-4" />
           <span className={cn(sheet && "max-sm:sr-only")}>{t("clear")}</span>
         </Button>
+        </>}
         {sheet && (
           <IconButton size="icon-lg" label={t("close")} title="" onClick={onClose} className="text-muted-foreground">
             <X />
@@ -90,12 +116,13 @@ export function NotificationPanel({ onClose, className, sheet = false }: { onClo
                 <span className="mt-0.5 flex-shrink-0" aria-hidden="true"><EntryIcon entry={entry} /></span>
                 <span className="flex-1 min-w-0">
                   <span className="flex items-baseline gap-2">
-                    <span className={cn("flex-1 min-w-0 truncate text-sm", !entry.read && "font-semibold")}>{entry.title}</span>
+                    {/* The whole text, wrapped: an entry has nothing that shows more (#1834). */}
+                    <span className={cn("flex-1 min-w-0 wrap-anywhere text-sm", !entry.read && "font-semibold")}>{entry.title}</span>
                     <time dateTime={new Date(entry.time).toISOString()} className="flex-shrink-0 text-[0.6875rem] text-muted-foreground tabular-nums">
                       {format.relativeTime(new Date(entry.time), now)}
                     </time>
                   </span>
-                  {entry.body && <span className="block text-xs text-muted-foreground line-clamp-2 break-words">{entry.body}</span>}
+                  {entry.body && <span className="block text-xs text-muted-foreground wrap-anywhere">{entry.body}</span>}
                   <span className="block text-[0.6875rem] text-muted-foreground truncate">
                     {entry.level !== "info" && <span className="sr-only">{t(entry.level === "error" ? "level_error" : "level_warning")}: </span>}
                     {source}
@@ -107,20 +134,25 @@ export function NotificationPanel({ onClose, className, sheet = false }: { onClo
               </>
             );
             return (
-              <li key={entry.id} data-entry-source={entry.pluginId ?? "app"}>
-                {entry.pluginId ? (
+              <li key={entry.id} data-entry-source={entry.pluginId ?? "app"} data-entry-path={entry.path}>
+                <div className="flex items-start">
                   <button
                     type="button"
                     onClick={() => openEntry(entry)}
-                    className="w-full flex items-start gap-2.5 px-3 py-2 text-start hover:bg-muted focus-visible:bg-muted focus-visible:outline-none transition-colors"
+                    className="flex-1 min-w-0 flex items-start gap-2.5 px-3 py-2 text-start cursor-pointer hover:bg-muted focus-visible:bg-muted focus-visible:outline-none transition-colors"
                   >
                     {content}
                   </button>
-                ) : (
-                  <div className="flex items-start gap-2.5 px-3 py-2">
-                    {content}
-                  </div>
-                )}
+                  <IconButton
+                    size="icon-sm"
+                    label={t("dismiss")}
+                    title=""
+                    onClick={() => dismiss(entry.id)}
+                    className="m-1 flex-shrink-0 text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="w-4 h-4" />
+                  </IconButton>
+                </div>
                 {entry.action && (
                   // Lined up with the text above (padding + icon + gap). A link of
                   // its own, outside the entry's button: one control can't hold another.
@@ -179,28 +211,9 @@ export function NotificationBell({ placement, className }: { placement: "side" |
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const [style, setStyle] = useState<React.CSSProperties>({});
   const close = useCallback(() => setOpen(false), []);
 
-  const position = useCallback(() => {
-    const rect = buttonRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    if (placement === "side") {
-      const bottom = Math.max(8, window.innerHeight - rect.bottom);
-      setStyle(isDocumentRTL()
-        ? { position: "fixed", right: window.innerWidth - rect.left + 8, bottom }
-        : { position: "fixed", left: rect.right + 8, bottom });
-    } else {
-      const top = rect.bottom + 4;
-      setStyle(isDocumentRTL()
-        ? { position: "fixed", left: Math.max(8, rect.left), top }
-        : { position: "fixed", right: Math.max(8, window.innerWidth - rect.right), top });
-    }
-  }, [placement]);
-
-  useLayoutEffect(() => {
-    if (open) position();
-  }, [open, position]);
+  const { style, update: position } = useAnchoredPosition(open, buttonRef, placement === "side" ? "beside" : "below-end");
 
   // The panel is portalled to the end of <body>, so Tab from the bell would
   // never reach it: focus moves in on open, to its first control (or the
@@ -230,25 +243,14 @@ export function NotificationBell({ placement, className }: { placement: "side" |
 
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (buttonRef.current?.contains(e.target as Node) || panelRef.current?.contains(e.target as Node)) return;
-      setOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOpen(false);
-        buttonRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", position);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", position);
-    };
+    return () => window.removeEventListener("resize", position);
   }, [open, position]);
+  useOutsidePress(open, [buttonRef, panelRef], () => setOpen(false));
+  useEscapeKey(open, () => {
+    setOpen(false);
+    buttonRef.current?.focus();
+  });
 
   const label = unread > 0 ? `${t("title")} (${t("unread_count", { count: unread })})` : t("title");
 

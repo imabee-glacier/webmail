@@ -10,7 +10,9 @@
  * Both functions are stringified into that script. They must stay
  * self-contained: no imports, no module constants, no syntax that compiles to
  * a helper call (object spread, rest destructuring). Everything they need from
- * the app arrives in the `c` argument, built on the server by `bootConfig()`.
+ * the app arrives in the `c` argument, built on the server by `bootConfig()`,
+ * and the width reader the app uses too (stored-width.ts), passed in as
+ * `widthOf`.
  * lib/boot-skeleton/__tests__/boot-script.test.ts runs the real script string.
  *
  * Every read is wrapped: missing or corrupt storage, blocked storage and odd
@@ -23,6 +25,8 @@ import { IS_LITE, LITE_MOUNT_GLOBAL, LITE_PENDING_PATH_KEY } from '@/lib/lite';
 import { LEGACY_TAB_MAP, MOVED_SECTIONS, SETTINGS_TAB_IDS } from '@/lib/settings-tabs';
 import { CALENDAR_VIEWS, CONNECTOR_SURFACES, PROTOCOL_SURFACES, PRO_SURFACES, SIGNED_IN_SURFACES } from './surfaces';
 import { BOOT_HINTS_KEY, THEME_CACHE_KEY } from './keys';
+import { SIDEBAR_SHAPE_ROWS } from './hints';
+import { storedWidth } from './stored-width';
 
 export { BOOT_HINTS_KEY, THEME_CACHE_KEY };
 
@@ -44,6 +48,8 @@ export interface BootLayoutConfig {
   pro: string[];
   signedIn: string[];
   hintsKey: string;
+  /** How many lines of the folder column the skeleton has slots for. */
+  sidebarRows: number;
 }
 
 export function bootConfig(): BootLayoutConfig {
@@ -64,6 +70,7 @@ export function bootConfig(): BootLayoutConfig {
     pro: [...PRO_SURFACES],
     signedIn: [...SIGNED_IN_SURFACES],
     hintsKey: BOOT_HINTS_KEY,
+    sidebarRows: SIDEBAR_SHAPE_ROWS,
   };
 }
 
@@ -71,7 +78,7 @@ export function bootConfig(): BootLayoutConfig {
  * Sets the skeleton's variant attributes (`data-boot-*`), its size variables
  * (`--boot-*`), `data-interface-layout` and the density variables on `root`.
  */
-export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig): void {
+export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig, widthOf: typeof storedWidth): void {
   var w = window as unknown as Record<string, unknown> & Window;
   var readLocal = function (key: string): string | null {
     try { return w.localStorage.getItem(key); } catch { return null; }
@@ -96,11 +103,7 @@ export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig): void {
     else root.removeAttribute('data-boot-' + name);
   };
   var size = function (name: string, raw: unknown, def: number, min: number, max: number) {
-    var n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw !== '' ? Number(raw) : NaN;
-    if (!isFinite(n) || n <= 0) n = def;
-    if (min > 0 && n < min) n = min;
-    if (max > 0 && n > max) n = max;
-    root.style.setProperty('--boot-' + name, Math.round(n) + 'px');
+    root.style.setProperty('--boot-' + name, widthOf(raw, def, min, max) + 'px');
   };
   var has = function (list: string[], value: unknown): value is string {
     return typeof value === 'string' && list.indexOf(value) !== -1;
@@ -157,7 +160,7 @@ export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig): void {
     seg = [surface];
   } else if (first === '' || first === 'mail') surface = 'mail';
   else if (first === 'admin') surface = seg[1] === 'login' ? 'admin-login' : 'admin';
-  else if (['calendar', 'contacts', 'files', 'apps', 'settings', 'pro', 'login', 'setup'].indexOf(first) !== -1) surface = first;
+  else if (['calendar', 'tasks', 'contacts', 'files', 'apps', 'settings', 'pro', 'login', 'setup'].indexOf(first) !== -1) surface = first;
   mark('surface', surface);
   mark('via', via);
 
@@ -165,7 +168,7 @@ export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig): void {
   var s = stateOf('settings-storage');
   var layout = s.interfaceLayout === 'mountain-view' ? 'mountain-view' : 'default';
   // The same attribute and variables applyInterfaceLayout/applyDensity write
-  // once JS runs (stores/settings-store.ts), set before the first paint.
+  // once JS runs (stores/settings-dom.ts), set before the first paint.
   root.setAttribute('data-interface-layout', layout);
   var density = typeof s.density === 'string' && c.density[s.density] ? s.density : 'regular';
   var vars = (layout === 'mountain-view' ? c.mvDensity : c.density)[density];
@@ -177,9 +180,8 @@ export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig): void {
   var mailLayout = s.mailLayout === 'focus' || s.mailLayout === 'horizontal' ? s.mailLayout : 'split';
   if (layout === 'mountain-view' || s.simpleMode === true) mailLayout = 'focus';
   mark('mail-layout', mailLayout);
-  // Compose at the head of the folder sidebar in place of the account
-  // switcher (sidebarAccountSwitcher off); otherwise it sits under it.
-  mark('sidebar-compose', s.sidebarAccountSwitcher === false ? 'on' : null);
+  // The folder sidebar's head without its account switcher.
+  mark('sidebar-switcher', s.sidebarAccountSwitcher === false ? 'off' : null);
 
   var desktop = false;
   // The desktop layout, compact included (PHONE_BELOW in hooks/use-media-query).
@@ -282,6 +284,12 @@ export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig): void {
     var view = surface === 'calendar' ? seg[1] || '' : '';
     var calView = has(c.calendarViews, view) ? view : '';
     if (!calView && /^\d{4}-\d{2}-\d{2}$/.test(view)) calView = 'month';
+    if (!calView && !desktop) {
+      // A phone opens on its own view, Agenda unless another was picked
+      // there (calendar-app.tsx, readPhoneView).
+      var phoneView = readLocal('calendar-phone-view');
+      calView = has(c.calendarViews, phoneView) ? phoneView : 'agenda';
+    }
     if (!calView) {
       var stored = stateOf('calendar-storage').viewMode;
       calView = has(c.calendarViews, stored) ? stored : 'month';
@@ -352,11 +360,12 @@ export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig): void {
   size('mail-sidebar-w', widths.sidebarWidth, 256, 180, 400);
   size('mail-list-w', widths.emailListWidth, 384, 240, 600);
   size('mail-list-h', widths.emailListHeight, 320, 160, 800);
-  size('cal-sidebar-w', readLocal('calendar-sidebar-width'), 256, 0, 0);
-  size('contacts-sidebar-w', readLocal('contacts-sidebar-width'), 256, 0, 0);
-  size('contacts-list-w', readLocal('contacts-list-width'), 384, 0, 0);
+  // The limits of the panes' handles (usePaneWidth).
+  size('cal-sidebar-w', readLocal('calendar-sidebar-width'), 256, 180, 400);
+  size('contacts-sidebar-w', readLocal('contacts-sidebar-width'), 256, 180, 400);
+  size('contacts-list-w', readLocal('contacts-list-width'), 384, 220, 500);
   size('files-sidebar-w', readLocal('files-sidebar-width'), 256, 180, 400);
-  size('settings-nav-w', readLocal('settings-sidebar-width'), 256, 0, 0);
+  size('settings-nav-w', readLocal('settings-sidebar-width'), 256, 180, 400);
   mark('collapsed', readLocal('calendar-sidebar-collapsed') === '1' ? 'calendar' : null);
   var files = s.filesSettings as Record<string, unknown> | undefined;
   mark('files-view', files && files.defaultViewMode === 'grid' ? 'grid' : 'list');
@@ -374,6 +383,87 @@ export function applyBootLayout(root: HTMLElement, c: BootLayoutConfig): void {
     ? (hints.settings as unknown[]).filter(function (t) { return has(c.tabs, t); })
     : null;
   mark('settings-tabs', settingsTabs && settingsTabs.length ? settingsTabs.join(' ') : null);
+  // How many plugin pages the rail listed after the apps: the skeleton draws
+  // as many entries, up to twelve, where the plugins' own arrive.
+  var pluginPages = hints ? hints.pluginPages : null;
+  mark('rail-plugins', typeof pluginPages === 'number' && pluginPages >= 1 && Math.floor(pluginPages) === pluginPages
+    ? String(Math.min(pluginPages, 12))
+    : null);
+  // The logo above the rail's entries: its place, and the picture itself,
+  // which the browser has cached. Only an address of this site or an https
+  // one, in characters that cannot leave the url("…") it is put in.
+  var logo = hints && typeof hints.logo === 'string' && /^(\/(?!\/)|https:\/\/)[A-Za-z0-9/_.~%?=&:+@,;-]*$/.test(hints.logo)
+    ? hints.logo
+    : '';
+  mark('rail-logo', logo ? 'on' : null);
+  if (logo) root.style.setProperty('--boot-rail-logo', 'url("' + logo + '")');
+  else root.style.removeProperty('--boot-rail-logo');
+
+  // The folder column's headings and rows, where the last session drew them
+  // (lib/boot-skeleton/hints.ts, SidebarShape): one rule per line places a
+  // slot of the skeleton's (components/boot-skeleton/mail-skeleton.tsx,
+  // app/boot-skeleton.css). Only under the layout and density they were
+  // measured under; the Pro shell and Mountain View draw their own columns.
+  var side = hints && hints.sidebar && typeof hints.sidebar === 'object' ? (hints.sidebar as Record<string, unknown>) : null;
+  var sideRows = side && side.k === layout + '|' + density && Array.isArray(side.rows) ? (side.rows as unknown[]) : [];
+  var sideCss = '';
+  var sideCount = 0;
+  var px = function (v: unknown, min: number, max: number): number {
+    return typeof v === 'number' && v >= min && v <= max ? Math.round(v) : -1;
+  };
+  if (surface === 'mail' && !proOn && layout === 'default') {
+    for (var r = 0; r < sideRows.length && sideCount < c.sidebarRows; r++) {
+      var row = sideRows[r] as unknown[];
+      if (!Array.isArray(row)) continue;
+      var kind = row[0];
+      var top = px(row[1], 0, 4000);
+      var height = px(row[2], 8, 120);
+      var depth = px(row[3], 0, 12);
+      if (typeof kind !== 'string' || kind.length !== 1 || 'fhsrR'.indexOf(kind) === -1 || top < 0 || height < 0 || depth < 0) continue;
+      sideCount++;
+      var decl = 'display:flex;top:' + top + 'px;height:' + height + 'px;';
+      if (kind === 'r' || kind === 'R') {
+        // The row's own indent and the chevron's slot (sidebar-row.tsx).
+        decl += 'padding-inline-start:' + (24 + depth * 12) + 'px;--sk-fr-chevron:none;--sk-fr-bar:' + (30 + (sideCount * 29) % 35) + '%;';
+        if (kind === 'R') decl += 'background-color:color-mix(in oklab,var(--color-primary) 12%,transparent);';
+      } else if (kind === 's') {
+        decl += 'padding:8px 8px 4px;gap:6px;--sk-fr-bar:9rem;--sk-fr-bar-h:0.5625rem;';
+      } else {
+        decl += 'padding:10px 8px 4px;gap:6px;--sk-fr-icon:none;--sk-fr-bar:4rem;--sk-fr-bar-h:0.5rem;';
+        if (kind === 'h') decl += 'border-top:1px solid color-mix(in oklab,var(--color-border) 60%,transparent);border-radius:0;';
+      }
+      sideCss += '[data-sk-fr]:nth-child(' + sideCount + '){' + decl + '}';
+    }
+  }
+  mark('sidebar', sideCount ? 'on' : null);
+  var doc = root.ownerDocument;
+  var sideStyle = doc.getElementById('boot-sidebar-shape');
+  if (sideCount) {
+    if (!sideStyle) {
+      sideStyle = doc.createElement('style');
+      sideStyle.id = 'boot-sidebar-shape';
+      doc.head.appendChild(sideStyle);
+    }
+    sideStyle.textContent = sideCss;
+  } else if (sideStyle && sideStyle.parentNode) sideStyle.parentNode.removeChild(sideStyle);
+
+  // The heights the mail page drew at this very address (a reload): what
+  // stands above the list's rows, and the open message's blocks
+  // (lib/boot-skeleton/hints.ts, MailViewShape). Another address gets the
+  // skeleton's own.
+  var mailView = hints && hints.mail && typeof hints.mail === 'object' ? (hints.mail as Record<string, unknown>) : null;
+  var sameView = false;
+  try {
+    sameView = !!mailView && surface === 'mail' && mailView.u === w.location.pathname + w.location.search;
+  } catch { /* another address */ }
+  var readerSizes = sameView && mailView && Array.isArray(mailView.reader) ? (mailView.reader as unknown[]) : [];
+  var viewSizes = [sameView && mailView ? mailView.list : null, readerSizes[0], readerSizes[1], readerSizes[2], readerSizes[3]];
+  var viewNames = ['list-head', 'reader-subject', 'reader-sender', 'reader-extra', 'reader-tail'];
+  for (var vs = 0; vs < viewNames.length; vs++) {
+    var viewSize = px(viewSizes[vs], 1, 1200);
+    if (viewSize > 0) root.style.setProperty('--boot-' + viewNames[vs], viewSize + 'px');
+    else root.style.removeProperty('--boot-' + viewNames[vs]);
+  }
 
   // --- Probably signed out? --------------------------------------------
   // No redirect here: a cookie-only session (impersonation, a server hand-off)
@@ -425,6 +515,6 @@ export function applyBootTheme(doc: Document, key: string): void {
 
 /** The part of the inline <head> script that runs both functions. */
 export function bootSkeletonScript(config: BootLayoutConfig = bootConfig()): string {
-  return `try{(${applyBootLayout.toString()})(document.documentElement,${JSON.stringify(config)});}catch(e){}`
+  return `try{(${applyBootLayout.toString()})(document.documentElement,${JSON.stringify(config)},${storedWidth.toString()});}catch(e){}`
     + `try{(${applyBootTheme.toString()})(document,${JSON.stringify(THEME_CACHE_KEY)});}catch(e){}`;
 }

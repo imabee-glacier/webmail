@@ -3,10 +3,12 @@ import {
   buildFolderRef,
   resolveFolderRef,
   isFolderLinkOpen,
-  pathNamesMailFolder,
+  mailLinkFromLocation,
   buildMailPath,
+  mailDeepLinkPath,
   parseMailPath,
   buildCalendarPath,
+  calendarEventLinkState,
   parseCalendarPath,
   formatLinkDate,
   parseLinkDate,
@@ -24,8 +26,10 @@ import {
 import {
   UNIFIED_MAILBOX_IDS,
   CROSS_VIEW_IDS,
+  type CalendarEvent,
   type Mailbox,
 } from '@/lib/jmap/types';
+import { expandRecurringEvents } from '@/lib/recurrence-expansion';
 
 function mailbox(partial: Partial<Mailbox> & { id: string }): Mailbox {
   return {
@@ -83,11 +87,6 @@ describe('appPath — locale prefix and mount prefix', () => {
     const { appPath } = await loadLinks({ localePrefix: 'always', basePath: '/webmail' });
     expect(appPath('/mail/thread/t1', 'de')).toBe('/webmail/de/mail/thread/t1');
   });
-
-  it('builds an absolute URL for copy-link', async () => {
-    const { appUrl } = await loadLinks({});
-    expect(appUrl('/mail/message/abc')).toBe(`${window.location.origin}/mail/message/abc`);
-  });
 });
 
 describe('mail folder references', () => {
@@ -100,9 +99,34 @@ describe('mail folder references', () => {
     expect(buildFolderRef('c', MAILBOXES)).toBe('c');
   });
 
-  it('keeps the raw id for shared folders so they don\'t claim the role alias', () => {
-    expect(buildFolderRef('shared-a', MAILBOXES)).toBe('shared-a');
-    expect(resolveFolderRef('inbox', MAILBOXES)).toBe('a');
+  it('addresses shared folders by role or bare id plus their owner', () => {
+    const folders = [
+      ...MAILBOXES,
+      mailbox({ id: 'ca:a', originalId: 'a', role: 'inbox', name: 'Inbox', isShared: true, accountId: 'ca' }),
+      mailbox({ id: 'ca:x', originalId: 'x', name: 'Projects', isShared: true, accountId: 'ca' }),
+    ];
+    const inbox = buildMailPath({ mailboxId: 'ca:a', emailId: null, threadId: null }, folders);
+    expect(inbox).toBe('/mail/folder/inbox?owner=ca');
+    expect(buildMailPath({ mailboxId: 'ca:x', emailId: null, threadId: null }, folders)).toBe('/mail/folder/x?owner=ca');
+    expect(buildMailPath({ mailboxId: 'a', emailId: null, threadId: null }, folders)).toBe('/mail/folder/inbox');
+
+    const back = (path: string) => {
+      const [pathname, query] = path.split('?');
+      const link = parseMailPath(pathname.split('/').slice(2), new URLSearchParams(query));
+      if (link?.kind !== 'folder') throw new Error('Expected folder link');
+      return resolveFolderRef(link.ref, folders, link.ownerAccountId);
+    };
+    expect(back(inbox)).toBe('ca:a');
+    expect(back('/mail/folder/x?owner=ca')).toBe('ca:x');
+    expect(back('/mail/folder/inbox')).toBe('a');
+    // Addresses written before keep opening the folder.
+    expect(back('/mail/folder/ca%3Aa')).toBe('ca:a');
+  });
+
+  it('names the login next to the owner for a Pro folder tab', () => {
+    const folders = [mailbox({ id: 'ca:a', originalId: 'a', role: 'inbox', isShared: true, accountId: 'ca' })];
+    expect(buildMailPath({ mailboxId: 'ca:a', emailId: null, threadId: null, loginId: 'bob@x' }, folders))
+      .toBe('/mail/folder/inbox?account=bob%40x&owner=ca');
   });
 
   it('aliases the virtual unified, cross-account and scheduled views', () => {
@@ -156,16 +180,18 @@ describe('isFolderLinkOpen', () => {
   });
 });
 
-describe('pathNamesMailFolder', () => {
-  it('spots a folder link behind any mount and locale prefix', () => {
-    expect(pathNamesMailFolder('/mail/folder/trash')).toBe(true);
-    expect(pathNamesMailFolder('/en/mail/folder/inbox')).toBe(true);
-    expect(pathNamesMailFolder('/webmail/de/mail/folder/Mxyz/')).toBe(true);
+describe('mailLinkFromLocation', () => {
+  it('reads a link behind any mount and locale prefix, with its query', () => {
+    expect(mailLinkFromLocation('/mail/folder/trash', '')).toMatchObject({ kind: 'folder', ref: 'trash' });
+    expect(mailLinkFromLocation('/webmail/de/mail/folder/Mxyz/', '')).toMatchObject({ kind: 'folder', ref: 'Mxyz' });
+    expect(mailLinkFromLocation('/de/mail/folder/Projects%20ACME', '')).toMatchObject({ kind: 'folder', ref: 'Projects ACME' });
+    expect(mailLinkFromLocation('/en/mail/message/m1', '?owner=shr')).toMatchObject({ kind: 'message', id: 'm1', ownerAccountId: 'shr' });
+    expect(mailLinkFromLocation('/mail', '?email=m2')).toMatchObject({ kind: 'message', id: 'm2' });
   });
 
-  it('is false for the bare app, other mail links and other surfaces', () => {
-    for (const path of ['/', '/en', '/en/mail', '/mail/folder/', '/en/mail/message/m1', '/en/calendar', '/email/folder/x']) {
-      expect(pathNamesMailFolder(path), path).toBe(false);
+  it('is null for the bare app and other surfaces', () => {
+    for (const path of ['/', '/en', '/en/mail', '/mail/folder/', '/en/calendar', '/email/folder/x']) {
+      expect(mailLinkFromLocation(path, ''), path).toBeNull();
     }
   });
 });
@@ -185,6 +211,14 @@ describe('mail paths', () => {
     expect(parseMailPath(['thread', 't1'])).toEqual({ kind: 'thread', id: 't1', accountId: undefined });
   });
 
+  it('round-trips a notification link to a message at a note', () => {
+    const path = mailDeepLinkPath({ kind: 'message', id: 'm1', slot: 2, ownerAccountId: 'g', note: 'n1' });
+    expect(path).toBe('/mail/message/m1?slot=2&owner=g&note=n1');
+    expect(parseMailPath(['message', 'm1'], new URLSearchParams('slot=2&owner=g&note=n1'))).toEqual({
+      kind: 'message', id: 'm1', slot: 2, ownerAccountId: 'g', note: 'n1',
+    });
+  });
+
   it("reads a notification's reply flag on a message link, and only there", () => {
     expect(parseMailPath(['message', 'm1'], new URLSearchParams('slot=1&owner=a&reply=1'))).toMatchObject({
       kind: 'message', id: 'm1', slot: 1, ownerAccountId: 'a', reply: true,
@@ -193,6 +227,14 @@ describe('mail paths', () => {
     expect(parseMailPath(['message', 'm1'])).not.toHaveProperty('reply');
     expect(parseMailPath(['folder', 'inbox'], new URLSearchParams('reply=1'))).not.toHaveProperty('reply');
     expect(parseMailPath(['thread', 't1'], new URLSearchParams('reply=1'))).not.toHaveProperty('reply');
+  });
+
+  it("reads a mention's note on a message link, and only there", () => {
+    expect(parseMailPath(['message', 'm1'], new URLSearchParams('slot=0&owner=g&note=n1'))).toEqual({
+      kind: 'message', id: 'm1', slot: 0, ownerAccountId: 'g', note: 'n1',
+    });
+    expect(parseMailPath(['message', 'm1'], new URLSearchParams('note='))).not.toHaveProperty('note');
+    expect(parseMailPath(['folder', 'inbox'], new URLSearchParams('note=n1'))).not.toHaveProperty('note');
   });
 
   it('reads the fullscreen marker on message links', () => {
@@ -247,11 +289,6 @@ describe('mail paths', () => {
     });
   });
 
-  it('carries the account disambiguator', () => {
-    const link = parseMailPath(['message', 'm1'], new URLSearchParams('account=acc-2'));
-    expect(link).toEqual({ kind: 'message', id: 'm1', accountId: 'acc-2' });
-  });
-
   // Email ids repeat across accounts: a link to a shared account's message
   // names that account, or it opens the own message with the same id (#1351).
   it('names the account owning a message or conversation outside the own one', () => {
@@ -268,6 +305,14 @@ describe('mail paths', () => {
     // Only a message link opens fullscreen; a folder link names no owner.
     expect(buildMailPath({ mailboxId: null, emailId: null, threadId: 't1', fullscreen: true })).toBe('/mail/thread/t1');
     expect(buildMailPath({ mailboxId: 'c', emailId: null, threadId: null, ownerAccountId: 'cn' }, MAILBOXES)).toBe('/mail/folder/c');
+  });
+
+  it('reads the folder the Mail tab names beside a message', () => {
+    expect(parseMailPath(['message', 'm1'], new URLSearchParams('folder=inbox'))).toEqual({
+      kind: 'message', id: 'm1', accountId: undefined, folderRef: 'inbox',
+    });
+    // A message permalink has no folder: the Pro shell opens it as an email tab.
+    expect(parseMailPath(['message', 'm1'])).not.toHaveProperty('folderRef');
   });
 
   it('still understands the legacy ?email= notification link', () => {
@@ -311,6 +356,24 @@ describe('calendar paths', () => {
       .toBe('/calendar/event/e1?account=acc-2');
     expect(parseCalendarPath(['event', 'e1'], new URLSearchParams('account=acc-2')))
       .toEqual({ kind: 'event', id: 'e1', accountId: 'acc-2' });
+  });
+
+  it('links an occurrence the browser expanded by its series, the id its server knows', () => {
+    const series = {
+      id: 'evt-1', uid: 'u1', title: 'Weekly', start: '2026-08-03T10:00:00', duration: 'PT1H',
+      timeZone: 'Europe/Berlin', showWithoutTime: false, calendarIds: { c1: true },
+      recurrenceRules: [{ '@type': 'RecurrenceRule', frequency: 'weekly' }],
+    } as unknown as CalendarEvent;
+    const occurrence = expandRecurringEvents([series], '2026-08-09T00:00:00', '2026-08-16T00:00:00')[0];
+    expect(occurrence.id).toBe('evt-1:2026-08-10T10:00:00');
+    const path = buildCalendarPath({ view: 'month', date: null, ...calendarEventLinkState(occurrence) });
+    expect(path).toBe('/calendar/event/evt-1');
+  });
+
+  it('links a shared or other login\'s event by its own id, with its account and login', () => {
+    const event = { id: 'acc-2:e1', originalId: 'e1', accountId: 'acc-2', localAccountId: 'login-b' };
+    expect(calendarEventLinkState(event, 'login-a')).toEqual({ eventId: 'e1', accountId: 'acc-2', login: 'login-b' });
+    expect(calendarEventLinkState(event, 'login-b')).toEqual({ eventId: 'e1', accountId: 'acc-2', login: null });
   });
 
   it('accepts a bare date with no view', () => {
@@ -404,6 +467,11 @@ describe('matchSurface', () => {
     expect(matchSurface('/de/calendar/day/2026-08-06'))
       .toEqual({ surface: 'calendar', segments: ['day', '2026-08-06'] });
     expect(matchSurface('/de')).toEqual({ surface: 'mail', segments: [] });
+  });
+
+  it('maps /tasks to the Tasks app (#1698), not to the calendar', () => {
+    expect(matchSurface('/tasks')).toEqual({ surface: 'tasks', segments: [] });
+    expect(matchSurface('/de/tasks')).toEqual({ surface: 'tasks', segments: [] });
   });
 
   it('strips query and hash', () => {

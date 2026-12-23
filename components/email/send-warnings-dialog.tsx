@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { usePolicyStore } from "@/stores/policy-store";
 
 /** Something the composer asks about before a message goes out. */
 export type SendWarning =
@@ -11,7 +12,9 @@ export type SendWarning =
   | { kind: "text" }
   | { kind: "placeholders"; matches: string[] }
   | { kind: "attachment"; keyword: string }
-  | { kind: "proofreading"; count: number };
+  | { kind: "proofreading"; count: number }
+  /** A reply leaving from another account than the one the original came to: both account names. */
+  | { kind: "account"; login: string; received: string; sending: string };
 
 interface SendWarningsDialogProps {
   /** What to ask about, in the order the composer checks it. Closed when null. */
@@ -24,8 +27,11 @@ interface SendWarningsDialogProps {
   scheduling?: boolean;
 }
 
-/** The warnings that can be switched off in Settings (subject and placeholders). */
-const HAS_SETTING = new Set<SendWarning["kind"]>(["subject", "placeholders"]);
+/** The warnings that can be switched off in Settings, and the setting that does it. */
+const SETTING_FOR: Partial<Record<SendWarning["kind"], string>> = {
+  subject: "emptySubjectWarningEnabled",
+  placeholders: "placeholderWarningEnabled",
+};
 
 /**
  * One question before sending, whatever it found: a single warning keeps its
@@ -46,6 +52,9 @@ export function SendWarningsDialog({ warnings, onBack, onSendAnyway, scheduling 
 
   const items = warnings ?? [];
   const single = items.length === 1 ? items[0] : null;
+  // No box when the admin locked or hid the setting it would switch off.
+  const setting = single ? SETTING_FOR[single.kind] : undefined;
+  const offerDontAsk = usePolicyStore((s) => !!setting && !s.isSettingLocked(setting) && !s.isSettingHidden(setting));
 
   const placeholderChips = (matches: string[]) => (
     <ul className="mt-3 flex flex-wrap items-center gap-1.5" aria-label={t("placeholder_warning.found")}>
@@ -90,6 +99,10 @@ export function SendWarningsDialog({ warnings, onBack, onSendAnyway, scheduling 
     description = tProofreading("send_warning.body", { count: single.count });
     backLabel = tProofreading("send_warning.review");
     sendLabel = tProofreading("send_warning.send");
+  } else if (single?.kind === "account") {
+    title = tSend("account_warning_title");
+    description = tSend("account_warning_message", { received: single.received, sending: single.sending });
+    backLabel = tSend("account_warning_back");
   } else {
     title = tSend(scheduling ? "schedule_warnings_title" : "warnings_title");
     body = (
@@ -102,6 +115,7 @@ export function SendWarningsDialog({ warnings, onBack, onSendAnyway, scheduling 
               {w.kind === "text" && tSend("warning_text")}
               {w.kind === "attachment" && tSend("warning_attachment", { keyword: w.keyword })}
               {w.kind === "proofreading" && tSend("warning_proofreading", { count: w.count })}
+              {w.kind === "account" && tSend("warning_account", { received: w.received, sending: w.sending })}
               {w.kind === "placeholders" && (
                 <>
                   {tSend("warning_placeholders")}
@@ -130,12 +144,12 @@ export function SendWarningsDialog({ warnings, onBack, onSendAnyway, scheduling 
       footer={
         <>
           <Button variant="outline" onClick={onBack}>{backLabel}</Button>
-          <Button data-testid={single?.kind === "proofreading" ? "proofreading-send-anyway" : "send-warnings-send"} onClick={() => onSendAnyway(dontAskAgain)}>{sendLabel}</Button>
+          <Button data-testid={single?.kind === "proofreading" ? "proofreading-send-anyway" : "send-warnings-send"} onClick={() => onSendAnyway(dontAskAgain && offerDontAsk)}>{sendLabel}</Button>
         </>
       }
     >
       {body}
-      {single && HAS_SETTING.has(single.kind) && (
+      {single && offerDontAsk && (
         <label className="mt-4 flex items-center gap-2 text-sm text-muted-foreground cursor-pointer">
           <input
             type="checkbox"

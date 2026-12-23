@@ -37,7 +37,18 @@ interface PolicyState {
   scopeDomains: string[] | null;
   /** Whether the fetched scopes cover this address's domain. */
   coversAddress: (email: string) => boolean;
+  /**
+   * Whether the first answer is in (from the server, or the kept copy or the
+   * defaults after a failed fetch). Before it is, `rawPolicy` is the copy
+   * the last visit kept (`remembered`) or the defaults: good for drawing the
+   * page as it was, never as the organisation's word.
+   */
   loaded: boolean;
+  /**
+   * `rawPolicy` is the copy the last visit of this login kept, drawn before
+   * the first fetch answers. False once any answer is in.
+   */
+  remembered: boolean;
   /**
    * A policy fetch is on its way. While it is and nothing has loaded yet,
    * things the policy may lock fail closed (hooks/use-third-party-mode.ts).
@@ -64,6 +75,12 @@ interface PolicyState {
   demoFeatureOverrides: Partial<FeatureGates>;
   setDemoFeatureOverrides: (overrides: Partial<FeatureGates>) => void;
   fetchPolicy: () => Promise<void>;
+  /**
+   * For a check that only needs a current policy, not a new one: the fetch on
+   * its way, or the full policy the server sent less than maxAgeMs ago; else a
+   * fetch.
+   */
+  fetchPolicyIfOlder: (maxAgeMs: number) => Promise<void>;
   /** Resolve the policy for this account (the active one); null for none. */
   setPolicySubject: (subject: PolicySubject | null) => void;
   /** The effective policy of another account, without making it the active one. */
@@ -93,21 +110,35 @@ interface PolicyState {
 }
 
 let policyRequest = 0;
+/** The fetch on its way, settled when it is done. */
+let inFlight: Promise<void> | null = null;
+/** When the server's last answer landed (Date.now()). */
+let lastServerAt = -Infinity;
 /** The body of the last server answer that landed. */
 let lastServerJson: string | null = null;
 
 /**
  * The last full policy the server sent, kept so a failed fetch (network
  * down, a refetch that errors) doesn't fall back to the defaults and lift
- * every lock. Removed at full sign-out (lib/sign-out-cleanup.ts).
+ * every lock, and so the next visit of the same login draws the page as the
+ * policy had it before the fetch answers. Removed at full sign-out
+ * (lib/sign-out-cleanup.ts).
  */
 export const POLICY_CACHE_KEY = 'bulwark-policy-last';
+/** The login that was active when the copy was kept, stored next to the policy's fields. */
+const POLICY_CACHE_LOGIN = '__login';
 
 function readCachedPolicy(): Record<string, unknown> | null {
+  return readCachedPolicyWithLogin()?.policy ?? null;
+}
+
+function readCachedPolicyWithLogin(): { policy: Record<string, unknown>; login: string | null } | null {
   try {
     const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(POLICY_CACHE_KEY);
     const parsed = raw ? JSON.parse(raw) : null;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const { [POLICY_CACHE_LOGIN]: login, ...policy } = parsed as Record<string, unknown>;
+    return { policy, login: typeof login === 'string' ? login : null };
   } catch {
     return null;
   }
@@ -116,11 +147,32 @@ function readCachedPolicy(): Record<string, unknown> | null {
 function writeCachedPolicy(data: unknown): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    if (data && typeof data === 'object') localStorage.setItem(POLICY_CACHE_KEY, JSON.stringify(data));
-    else localStorage.removeItem(POLICY_CACHE_KEY);
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      const login = persistedActiveLogin();
+      localStorage.setItem(POLICY_CACHE_KEY, JSON.stringify(login ? { ...data, [POLICY_CACHE_LOGIN]: login } : data));
+    } else {
+      localStorage.removeItem(POLICY_CACHE_KEY);
+    }
   } catch {
     // Storage full or blocked: the in-memory policy still applies.
   }
+}
+
+const isRecord = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * The kept copy to draw the first render with: only when the same login is
+ * active again and the copy has the policy's shape. Its fields go over the
+ * defaults, so a copy from an older version lacks nothing.
+ */
+function rememberedPolicy(): SettingsPolicy | null {
+  const kept = readCachedPolicyWithLogin();
+  const login = persistedActiveLogin();
+  if (!kept || !login || kept.login !== login) return null;
+  const { policy } = kept;
+  if (['features', 'restrictions', 'defaults'].some((field) => field in policy && !isRecord(policy[field]))) return null;
+  const merged = { ...DEFAULT_POLICY, ...policy } as SettingsPolicy;
+  return IS_LITE ? applyLitePolicy(merged as unknown as Record<string, unknown>) : merged;
 }
 
 /**
@@ -155,8 +207,6 @@ function resolved(rawPolicy: SettingsPolicy, subject: PolicySubject | null) {
   return { rawPolicy, policy, matchedScopes: matched, sources };
 }
 
-const INITIAL = resolved({ ...DEFAULT_POLICY }, null);
-
 /** The session auth-store keeps, read without importing it. */
 function persistedSignedIn(): boolean {
   try {
@@ -166,12 +216,26 @@ function persistedSignedIn(): boolean {
   }
 }
 
+/** The active login auth-store keeps, read without importing it. */
+function persistedActiveLogin(): string | null {
+  try {
+    const state = JSON.parse(localStorage.getItem('auth-storage') ?? 'null')?.state;
+    return state?.isAuthenticated === true && typeof state.activeAccountId === 'string' ? state.activeAccountId : null;
+  } catch {
+    return null;
+  }
+}
+
+const REMEMBERED = rememberedPolicy();
+const INITIAL = resolved(REMEMBERED ?? { ...DEFAULT_POLICY }, null);
+
 export const usePolicyStore = create<PolicyState>()((set, get) => ({
   ...INITIAL,
   subject: null,
   subjectPending: false,
   scopeDomains: null,
   loaded: false,
+  remembered: REMEMBERED !== null,
   fetching: false,
   source: 'none',
   partial: false,
@@ -184,6 +248,9 @@ export const usePolicyStore = create<PolicyState>()((set, get) => ({
     // after it; only the latest may land.
     const request = ++policyRequest;
     set({ fetching: true });
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    inFlight = settled;
     // Static Lite build: an optional policy.json next to index.html stands in
     // for the admin server; missing means defaults, and the gates that need
     // the server stay pinned off either way (lib/lite-config.ts).
@@ -203,9 +270,12 @@ export const usePolicyStore = create<PolicyState>()((set, get) => ({
       }
     };
     try {
-      // Stalwart serves bundle files immutably: a build-id URL instead of no-store.
+      // Stalwart serves bundle files as immutable for a year, and the build id
+      // in the URL only changes with a new release. An admin who edits
+      // policy.json in the bundle needs every browser to see it on the next
+      // load (#1563), so the browser asks again each time.
       const res = IS_LITE_STALWART
-        ? await apiFetch(withLiteBuildId(LITE_POLICY_PATH))
+        ? await apiFetch(withLiteBuildId(LITE_POLICY_PATH), { cache: 'no-cache' })
         : await apiFetch(IS_LITE ? LITE_POLICY_PATH : '/api/admin/policy', IS_LITE ? { cache: 'no-store' } : undefined);
       if (request !== policyRequest) return;
       if (res.ok) {
@@ -216,6 +286,7 @@ export const usePolicyStore = create<PolicyState>()((set, get) => ({
         const scopeDomains = typeof domainsHeader === 'string' ? domainsHeader.split(',').filter(Boolean) : null;
         // Lite has no /api/config: error reporting is set in policy.json.
         if (IS_LITE) configureErrorReporting(liteErrorReporting(data));
+        lastServerAt = Date.now();
         // A refetch that brings nothing new (the periodic one, hooks/use-policy-refresh.ts)
         // keeps the resolved objects, so nothing that reads the policy re-runs.
         const json = JSON.stringify(data);
@@ -247,11 +318,20 @@ export const usePolicyStore = create<PolicyState>()((set, get) => ({
       if (IS_LITE && request === policyRequest) configureErrorReporting(null);
       if (request === policyRequest) settleWithoutServer();
     } finally {
-      if (request === policyRequest) set({ fetching: false });
+      if (request === policyRequest) set({ fetching: false, ...(get().loaded ? { remembered: false } : {}) });
+      settle();
+      if (inFlight === settled) inFlight = null;
     }
   },
 
   setSubjectPending: (pending) => { if (get().subjectPending !== pending) set({ subjectPending: pending }); },
+
+  fetchPolicyIfOlder: (maxAgeMs) => {
+    if (inFlight) return inFlight;
+    const { source, partial } = get();
+    if (source === 'server' && !partial && Date.now() - lastServerAt < maxAgeMs) return Promise.resolve();
+    return get().fetchPolicy();
+  },
 
   setPolicySubject: (subject) => {
     if (get().subjectPending) set({ subjectPending: false });

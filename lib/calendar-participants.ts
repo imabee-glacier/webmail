@@ -1,6 +1,7 @@
+import { calendarEmail, matchingParticipant, participantMatchesEmail } from './calendar-address';
 import type { CalendarEvent, CalendarParticipant } from '@/lib/jmap/types';
-import { generateUUID } from '@/lib/utils';
-import { jmapErrorType } from '@/lib/jmap/jmap-error';
+import { generateUUID } from '@/lib/uuid';
+import { jmapErrorType } from '@/lib/jmap/core/errors';
 
 export interface ParticipantInfo {
   id: string;
@@ -8,6 +9,8 @@ export interface ParticipantInfo {
   email: string;
   status: CalendarParticipant['participationStatus'];
   isOrganizer: boolean;
+  /** An attendee whose presence is not required (JSCalendar role `optional`, iCalendar OPT-PARTICIPANT). */
+  optional: boolean;
 }
 
 export interface StatusCounts {
@@ -30,30 +33,11 @@ export function participantLimitOf(error: unknown): number | null {
   return match ? Number(match[1]) : null;
 }
 
-/**
- * Check if a participant matches any of the given email addresses.
- * Checks p.email, p.calendarAddress (mailto:...), and p.sendTo values.
- */
-function participantMatchesEmail(p: CalendarParticipant, lowerEmails: string[]): boolean {
-  if (p.email && lowerEmails.includes(p.email.toLowerCase())) return true;
-  if (p.calendarAddress) {
-    const addr = p.calendarAddress.replace(/^mailto:/i, '').toLowerCase();
-    if (addr && lowerEmails.includes(addr)) return true;
-  }
-  if (p.sendTo) {
-    for (const addr of Object.values(p.sendTo)) {
-      const normalized = addr.replace(/^mailto:/i, '').toLowerCase();
-      if (normalized && lowerEmails.includes(normalized)) return true;
-    }
-  }
-  return false;
-}
-
 /** Best-effort scheduling address for a participant, without the mailto: scheme. */
 function getParticipantEmail(p: CalendarParticipant): string {
   if (p.email) return p.email;
-  if (p.calendarAddress) return p.calendarAddress.replace(/^mailto:/i, '');
-  if (p.sendTo?.imip) return p.sendTo.imip.replace(/^mailto:/i, '');
+  if (p.calendarAddress) return calendarEmail(p.calendarAddress);
+  if (p.sendTo?.imip) return calendarEmail(p.sendTo.imip);
   return '';
 }
 
@@ -66,11 +50,11 @@ function getParticipantEmail(p: CalendarParticipant): string {
 export function getEventOrganizerEmails(event: CalendarEvent): string[] {
   const emails: string[] = [];
   if (event.organizerCalendarAddress) {
-    emails.push(event.organizerCalendarAddress.replace(/^mailto:/i, '').toLowerCase());
+    emails.push(calendarEmail(event.organizerCalendarAddress).toLowerCase());
   }
   if (event.replyTo) {
     for (const addr of Object.values(event.replyTo)) {
-      emails.push(addr.replace(/^mailto:/i, '').toLowerCase());
+      emails.push(calendarEmail(addr).toLowerCase());
     }
   }
   return emails.filter(Boolean);
@@ -117,24 +101,15 @@ export function isOrganizer(event: CalendarEvent, userEmails: string[]): boolean
 }
 
 export function getUserParticipantId(event: CalendarEvent, userEmails: string[]): string | null {
-  if (!event.participants) return null;
-  const lower = userEmails.map(e => e.toLowerCase());
-  for (const [id, p] of Object.entries(event.participants)) {
-    if (participantMatchesEmail(p, lower)) return id;
-  }
-  return null;
+  return matchingParticipant(event, userEmails)?.id ?? null;
 }
 
 export function getUserStatus(
   event: CalendarEvent,
   userEmails: string[]
 ): CalendarParticipant['participationStatus'] | null {
-  if (!event.participants) return null;
-  const lower = userEmails.map(e => e.toLowerCase());
-  for (const p of Object.values(event.participants)) {
-    if (participantMatchesEmail(p, lower)) return p.participationStatus;
-  }
-  return null;
+  const match = matchingParticipant(event, userEmails);
+  return match ? match.participant.participationStatus : null;
 }
 
 /**
@@ -193,6 +168,7 @@ export function getParticipantList(event: CalendarEvent, options?: ParticipantLi
     if (existing) {
       if (!existing.name && p.name) existing.name = p.name;
       if (isOrganizer) existing.isOrganizer = true;
+      if (p.roles?.optional) existing.optional = true;
       existing.status = betterStatus(existing.status, p.participationStatus);
       continue;
     }
@@ -203,6 +179,7 @@ export function getParticipantList(event: CalendarEvent, options?: ParticipantLi
       email,
       status: p.participationStatus || 'needs-action',
       isOrganizer,
+      optional: !!p.roles?.optional,
     };
     if (key) byEmail.set(key, entry);
     list.push(entry);
@@ -218,6 +195,7 @@ export function getParticipantList(event: CalendarEvent, options?: ParticipantLi
     if (entry.isOrganizer && entry.status === 'needs-action') {
       entry.status = 'accepted';
     }
+    if (entry.isOrganizer) entry.optional = false;
   }
   return list;
 }
@@ -322,18 +300,18 @@ export function participantsAskedAgain(
 
 /**
  * An event's participants by address (lowercased): the id each was first
- * listed under, and its answer - a real one over a missing or needs-action
- * one when an address is listed twice (see getParticipantList).
+ * listed under, its roles, and its answer - a real one over a missing or
+ * needs-action one when an address is listed twice (see getParticipantList).
  */
 function participantsByAddress(
   participants: CalendarEvent['participants'] | null | undefined,
-): Map<string, { id: string; status: ParticipationStatus | undefined }> {
-  const known = new Map<string, { id: string; status: ParticipationStatus | undefined }>();
+): Map<string, { id: string; status: ParticipationStatus | undefined; roles: Record<string, boolean> | undefined }> {
+  const known = new Map<string, { id: string; status: ParticipationStatus | undefined; roles: Record<string, boolean> | undefined }>();
   for (const [id, p] of Object.entries(participants ?? {})) {
     const key = getParticipantEmail(p).trim().toLowerCase();
     if (!key) continue;
     const seen = known.get(key);
-    if (!seen) known.set(key, { id, status: p.participationStatus });
+    if (!seen) known.set(key, { id, status: p.participationStatus, roles: p.roles });
     else if ((!seen.status || seen.status === 'needs-action') && p.participationStatus) seen.status = p.participationStatus;
   }
   return known;
@@ -347,10 +325,17 @@ function participantsByAddress(
  * a recurrence override pointing at a participant id that is gone. With
  * `askAgain` every attendee but the organizer answers anew (needs-action),
  * but at the user's own addresses, `userEmails` (keptAnswersOf).
+ *
+ * An attendee is required unless marked `optional`. Roles the editor does
+ * not show (chair, informational, contact; set in another client) stay.
+ *
+ * `organizer.sentBy`: the delegate who organizes for the organizer
+ * (`mailto:<delegate>`); Stalwart sends the invitations from the organizer
+ * with ORGANIZER;SENT-BY (live on 1.0.3, #1761).
  */
 export function buildParticipantMap(
-  organizer: { name: string; email: string },
-  attendees: { name: string; email: string }[],
+  organizer: { name: string; email: string; sentBy?: string },
+  attendees: { name: string; email: string; optional?: boolean; kind?: 'resource' | 'location' }[],
   existing?: CalendarEvent['participants'] | null,
   options: { askAgain?: boolean; userEmails?: string[] } = {},
 ): Record<string, Partial<CalendarParticipant>> {
@@ -381,6 +366,7 @@ export function buildParticipantMap(
     // scheduling emits the organizer as an ATTENDEE line in addition to the
     // ORGANIZER line, so the recipient sees the organizer listed twice.
     roles: { owner: true },
+    ...(organizer.sentBy ? { sentBy: organizer.sentBy } : {}),
     participationStatus: organizerStatus && organizerStatus !== 'needs-action' ? organizerStatus : 'accepted',
     scheduleAgent: 'server',
     expectReply: false,
@@ -397,16 +383,18 @@ export function buildParticipantMap(
     if (!key || seen.has(key)) return;
     seen.add(key);
 
+    const kept = Object.fromEntries(Object.entries(known.get(key)?.roles ?? {})
+      .filter(([role, on]) => on && role !== 'owner' && role !== 'optional'));
     participants[idFor(key)] = {
       '@type': 'Participant',
       ...named(a.name),
       email,
       calendarAddress: `mailto:${email}`,
-      roles: { attendee: true },
+      roles: { ...kept, attendee: true, ...(a.optional ? { optional: true } : {}) },
       participationStatus: (options.askAgain && !own.has(key) ? undefined : known.get(key)?.status) ?? 'needs-action',
       scheduleAgent: 'server',
       expectReply: true,
-      kind: 'individual',
+      kind: a.kind ?? existing?.[known.get(key)?.id ?? '']?.kind ?? 'individual',
     };
   });
 
@@ -427,13 +415,30 @@ export function eventOrganizer(event: CalendarEvent): { name: string; email: str
 }
 
 /**
+ * Whether an event read from an iCalendar file names an organizer other than
+ * the user and does not invite the user: a published event such as a ticket
+ * (RFC 5546 PUBLISH, or a file without METHOD), not an invitation. Kept as
+ * is, it would be stored as someone else's event (`isOrigin` false), which
+ * the user may not invite anyone to. False when the user's addresses are
+ * not known, since then an invitation cannot be told apart.
+ */
+export function isForeignPublication(event: Partial<CalendarEvent>, userEmails: string[]): boolean {
+  if (userEmails.length === 0) return false;
+  const full = event as CalendarEvent;
+  if (!eventOrganizer(full)) return false;
+  if (isOrganizer(full, userEmails)) return false;
+  const lower = userEmails.map((e) => e.toLowerCase());
+  return !Object.values(event.participants ?? {}).some((p) => participantMatchesEmail(p, lower));
+}
+
+/**
  * Whether the user writes `event` as its organizer: they organize it under
  * any of `userEmails`, or would on saving it with attendees (an event that
  * names no organizer gets the user, participantFieldsToSave), or the event
  * is its organizer's own copy in someone else's account the user writes to -
  * a calendar shared with them, a group's. Stalwart schedules a change from
  * the addresses of the account the event is in, and `isOrigin` is its word
- * that the event's organizer is one of them (0.16 and 1.0 alike): a
+ * that the event's organizer is one of them: a
  * sharee's move of the owner's meeting goes out from the owner. An
  * invitation in that account is `isOrigin: false` and stays the account's
  * own answer to make. Decides whether a change of when the event happens
@@ -467,9 +472,23 @@ export function movedEventUpdates<T extends Partial<CalendarEvent>>(
   return { updates: participants ? { ...updates, participants } : updates, sendSchedulingMessages: true };
 }
 
+/** Who organizes an event for someone else: a calendar's owner, with the delegate's address in `sentBy` (#1761). */
+export interface OrganizerOnBehalf {
+  name: string;
+  email: string;
+  /** `mailto:<delegate>`; none for a group account, whose members organize as the group. */
+  sentBy?: string;
+}
+
 export interface ParticipantSaveContext {
   /** The user's first calendar address: the organizer of an event that has none yet. */
   userEmail: string | undefined;
+  /**
+   * The organizer of an event that has none yet in place of the user: the
+   * owner of the calendar the user writes to as a delegate. When it already
+   * organizes the event, a save writes its `sentBy` again.
+   */
+  organizer?: OrganizerOnBehalf;
   /** All of the user's calendar addresses (identities, aliases): whether the user organizes the event. */
   userEmails?: string[];
   /** A name for an organizer the event data carries none for (the contact card). */
@@ -490,7 +509,7 @@ export interface ParticipantSaveContext {
  * occurrences). Only an event without an organizer gets the user, and only
  * then is `organizerCalendarAddress` written. Stalwart takes the iCalendar
  * ORGANIZER from it, and from the owner participant when it is not set
- * (0.16 and 1.0 alike), so an event that has an organizer keeps it either
+ * so an event that has an organizer keeps it either
  * way. Participants that stay keep their id and answer
  * (buildParticipantMap), unless the user as the organizer moves the event
  * or changes its recurrence: then the other attendees are asked again, as
@@ -499,22 +518,28 @@ export interface ParticipantSaveContext {
  *
  * Without attendees, an event that had participants loses them, its
  * organizer and the retired `replyTo` older releases wrote.
+ *
+ * `context.organizer` organizes for someone else (see OrganizerOnBehalf).
  */
 export function participantFieldsToSave(
   event: CalendarEvent | null | undefined,
-  attendees: { name: string; email: string }[],
+  attendees: { name: string; email: string; optional?: boolean; kind?: 'resource' | 'location' }[],
   context: ParticipantSaveContext,
 ): Partial<Pick<CalendarEvent, 'participants' | 'organizerCalendarAddress' | 'replyTo'>> {
   const { userEmail, resolveName } = context;
   if (attendees.length > 0 && userEmail) {
-    const organizer = (event ? eventOrganizer(event) : null) ?? { name: '', email: userEmail };
+    const onBehalf = context.organizer;
+    const organizer = (event ? eventOrganizer(event) : null) ?? onBehalf ?? { name: '', email: userEmail };
+    const sentBy = onBehalf?.sentBy && organizer.email.trim().toLowerCase() === onBehalf.email.trim().toLowerCase()
+      ? onBehalf.sentBy
+      : undefined;
     const userEmails = [userEmail, ...(context.userEmails ?? [])];
     const askAgain = !!context.rescheduled && (!event || userOrganizes(event, userEmails));
     const fields: Partial<Pick<CalendarEvent, 'participants' | 'organizerCalendarAddress'>> = {
       participants: buildParticipantMap(
         // A new event has no participants yet, so it would store an empty
         // organizer name.
-        { name: organizer.name || resolveName?.(organizer.email) || '', email: organizer.email },
+        { name: organizer.name || resolveName?.(organizer.email) || '', email: organizer.email, sentBy },
         attendees,
         event?.participants,
         { askAgain, userEmails },

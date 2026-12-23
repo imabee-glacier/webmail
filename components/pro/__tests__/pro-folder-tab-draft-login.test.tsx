@@ -21,8 +21,8 @@ vi.mock('@/components/email/email-viewer', () => ({ EmailViewer: () => null }));
 vi.mock('next-intl', () => ({ useTranslations: () => (key: string) => key }));
 vi.mock('@/hooks/use-media-query', () => ({ useDeviceDetection: () => ({ isMobile: false }) }));
 vi.mock('@/hooks/use-pane-context', () => ({ usePaneId: () => 'main' }));
-vi.mock('@/lib/utils', async (importOriginal) => ({
-  ...await importOriginal<typeof import('@/lib/utils')>(),
+vi.mock('@/lib/date-format', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/date-format')>(),
   formatDate: () => 'today',
 }));
 
@@ -33,7 +33,7 @@ function selectorStore<T extends object>(state: T) {
 }
 
 const row = { id: 'eaaaaab', threadId: 't', subject: 'Draft', receivedAt: '2026-09-26T10:00:00Z', keywords: { $draft: true, $seen: true }, mailboxIds: { d: true } };
-const makeClient = () => ({ getEmails: vi.fn().mockResolvedValue({ emails: [row], total: 1, hasMore: false }), markAsRead: vi.fn() });
+const makeClient = () => ({ getAccountId: () => 'e', getEmails: vi.fn().mockResolvedValue({ emails: [row], total: 1, hasMore: false }), markAsRead: vi.fn() });
 const clients = vi.hoisted(() => ({ v016: null as unknown, v10: null as unknown }));
 
 vi.mock('@/stores/auth-store', () => ({
@@ -58,7 +58,7 @@ vi.mock('@/stores/settings-store', () => ({
   useSettingsStore: selectorStore({ emailsPerPage: 50 }),
   getMessageListOrderFor: () => [],
 }));
-const tabs = vi.hoisted(() => ({ openEmailTab: vi.fn(), updateTabTitle: vi.fn() }));
+const tabs = vi.hoisted(() => ({ openEmailTab: vi.fn(), updateTabTitle: vi.fn(), nameTabLogin: vi.fn() }));
 vi.mock('@/stores/pro-tab-store', () => ({ useProTabStore: selectorStore(tabs) }));
 
 import { ProFolderTabBody } from '../pro-folder-tab-body';

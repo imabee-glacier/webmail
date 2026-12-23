@@ -46,6 +46,91 @@ export function generateAvatarColor(email: string): string {
 }
 
 /**
+ * The colours accounts get, in the order a new account is given them: each
+ * next one far in hue from those before it, and the first five land on five
+ * different colour-blind-safe colours (lib/cvd-palette.ts). No red: a red dot
+ * on every message of an account read as an error or a flag (#1968).
+ */
+export const ACCOUNT_COLORS = [
+  '#2563eb', // blue
+  '#ea580c', // orange
+  '#16a34a', // green
+  '#db2777', // pink
+  '#0d9488', // teal
+  '#65a30d', // lime
+  '#9333ea', // purple
+  '#d97706', // amber
+  '#0891b2', // cyan
+  '#6366f1', // indigo
+] as const;
+
+/** Hue (0-360) of a #rrggbb colour, or null for anything else or a grey. */
+function hexHue(color: string): number | null {
+  const hex = /^#([0-9a-f]{6})$/i.exec(color.trim());
+  if (!hex) return null;
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16) / 255);
+  const max = Math.max(r, g, b);
+  const delta = max - Math.min(r, g, b);
+  if (delta === 0) return null;
+  let hue = max === r ? ((g - b) / delta) % 6 : max === g ? (b - r) / delta + 2 : (r - g) / delta + 4;
+  hue *= 60;
+  return hue < 0 ? hue + 360 : hue;
+}
+
+/** Hues closer than this look alike as a small dot. */
+const CLASH_DEGREES = 20;
+
+/** A red account colour, from before red was left out (#1968). */
+function isRedAccountColor(color: string): boolean {
+  const hue = hexHue(color);
+  return hue !== null && (hue < 15 || hue > 345);
+}
+
+/** Whether two account colours are too close to tell apart (#1968). */
+export function accountColorsClash(a: string, b: string): boolean {
+  if (a.toLowerCase() === b.toLowerCase()) return true;
+  const ha = hexHue(a);
+  const hb = hexHue(b);
+  if (ha === null || hb === null) return false;
+  const distance = Math.abs(ha - hb);
+  return Math.min(distance, 360 - distance) < CLASH_DEGREES;
+}
+
+/**
+ * The colour for an account next to accounts with the colours `taken`: the
+ * first of ACCOUNT_COLORS that none of them has or comes close to. With
+ * every hue in use, the first one no account has exactly.
+ */
+export function pickAccountColor(taken: readonly string[]): string {
+  const free = ACCOUNT_COLORS.find((color) => !taken.some((t) => accountColorsClash(color, t)));
+  if (free) return free;
+  const unused = ACCOUNT_COLORS.find((color) => !taken.some((t) => t.toLowerCase() === color));
+  return unused ?? ACCOUNT_COLORS[taken.length % ACCOUNT_COLORS.length];
+}
+
+/**
+ * Gives a new colour to every account whose colour is red or close to an
+ * account's listed before it; the others keep theirs. Run once over the
+ * stored accounts (#1968). The same array when nothing changes.
+ */
+export function reassignClashingAccountColors<T extends { avatarColor: string }>(accounts: T[]): T[] {
+  const kept: string[] = [];
+  const clashing = new Set<number>();
+  accounts.forEach((account, index) => {
+    const color = account.avatarColor ?? '';
+    if (!color || isRedAccountColor(color) || kept.some((k) => accountColorsClash(k, color))) clashing.add(index);
+    else kept.push(color);
+  });
+  if (clashing.size === 0) return accounts;
+  return accounts.map((account, index) => {
+    if (!clashing.has(index)) return account;
+    const avatarColor = pickAccountColor(kept);
+    kept.push(avatarColor);
+    return { ...account, avatarColor };
+  });
+}
+
+/**
  * The `KEYWORD_PALETTE` key whose tint matches an account's avatar colour.
  *
  * Row tints are Tailwind class pairs (light + dark) rather than raw colours, so
@@ -78,21 +163,6 @@ export function accountTintKey(avatarColor: string | undefined): string {
     case '#9333ea': return 'purple-dark';
     default: return 'gray-dark';
   }
-}
-
-/** Get initials for an avatar from a display name or email */
-export function getInitials(name: string, email?: string): string {
-  if (name) {
-    const parts = name.trim().split(/\s+/);
-    if (parts.length >= 2) {
-      return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-    }
-    return parts[0][0]?.toUpperCase() ?? '?';
-  }
-  if (email) {
-    return email[0]?.toUpperCase() ?? '?';
-  }
-  return '?';
 }
 
 /**
@@ -154,6 +224,11 @@ export interface NamedAccount {
   username: string;
 }
 
+/** What an account is called in a list or a menu: its label, else its address, else its login name. */
+export function accountDisplayLabel(account: Pick<NamedAccount, 'label' | 'email' | 'username'>): string {
+  return account.label || account.email || account.username;
+}
+
 /**
  * The bold title and the line under it for an account in a list. Usually the
  * name over the address. One person signed in to two mailboxes has the same
@@ -167,7 +242,7 @@ export function accountRowText(
   accounts: NamedAccount[],
 ): { title: string; subtitle: string | null } {
   const key = (value: string) => value.trim().toLowerCase();
-  const nameOf = (a: NamedAccount) => a.displayName || a.label;
+  const nameOf = (a: NamedAccount) => a.displayName || a.label || '';
   const name = nameOf(account);
   const address = account.email || account.username;
   const shared = accounts.some((a) => a.id !== account.id && key(nameOf(a)) === key(name));

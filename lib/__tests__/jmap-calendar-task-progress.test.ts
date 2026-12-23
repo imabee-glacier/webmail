@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '../jmap/client';
+import type { CalendarTask } from '../jmap/types';
 
 const SESSION = {
   capabilities: {
@@ -132,37 +133,34 @@ describe('JMAP calendar task progress compatibility', () => {
     expect(created.progress).toBe('in-process');
   });
 
-  it('preserves unknown and non-string progress on task create refetch', async () => {
+  // Stalwart names the rule recurrenceRule (one object) both ways: it refuses
+  // recurrenceRules on 0.16 and drops it on 1.0.
+  it("reads a recurring task's recurrenceRule as recurrenceRules", async () => {
+    const recurring = { ...task('daily', 'needs-action'), due: '2026-11-16T09:00:00', recurrenceRule: { frequency: 'daily', count: 5 } };
     fetchSpy
-      .mockResolvedValueOnce(json({
-        methodResponses: [['CalendarEvent/set', { created: { 'new-task': { id: 'future-id' } } }, '0']],
-      }))
-      .mockResolvedValueOnce(json({
-        methodResponses: [['CalendarEvent/get', {
-          list: [task('future-id', 'constructor')],
-          notFound: [],
-        }, '0']],
-      }))
-      .mockResolvedValueOnce(json({
-        methodResponses: [['CalendarEvent/set', { created: { 'new-task': { id: 'numeric-id' } } }, '0']],
-      }))
-      .mockResolvedValueOnce(json({
-        methodResponses: [['CalendarEvent/get', {
-          list: [task('numeric-id', 42)],
-          notFound: [],
-        }, '0']],
-      }));
+      .mockResolvedValueOnce(json({ methodResponses: [['CalendarEvent/query', { ids: ['daily'] }, '0']] }))
+      .mockResolvedValueOnce(json({ methodResponses: [['CalendarEvent/get', { list: [recurring], notFound: [] }, '0']] }));
 
-    const future = await client.createCalendarTask({
-      title: 'future task',
+    const [read] = await client.getCalendarTasks();
+
+    expect(read.recurrenceRules).toEqual([{ frequency: 'daily', count: 5 }]);
+    expect(read).not.toHaveProperty('recurrenceRule');
+  });
+
+  it("creates a task with recurrenceRules under Stalwart's recurrenceRule", async () => {
+    fetchSpy
+      .mockResolvedValueOnce(json({ methodResponses: [['CalendarEvent/set', { created: { 'new-task': { id: 'created-id' } } }, '0']] }))
+      .mockResolvedValueOnce(json({ methodResponses: [['CalendarEvent/get', { list: [task('created-id', 'needs-action')], notFound: [] }, '0']] }));
+
+    await client.createCalendarTask({
+      title: 'moved task',
       calendarIds: { personal: true },
-    });
-    const numeric = await client.createCalendarTask({
-      title: 'numeric task',
-      calendarIds: { personal: true },
+      recurrenceRules: [{ '@type': 'RecurrenceRule', frequency: 'weekly', interval: 1 } as NonNullable<CalendarTask['recurrenceRules']>[number]],
     });
 
-    expect(future.progress as unknown).toBe('constructor');
-    expect(numeric.progress as unknown).toBe(42);
+    const body = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body));
+    const sent = body.methodCalls[0][1].create['new-task'];
+    expect(sent.recurrenceRule).toEqual({ '@type': 'RecurrenceRule', frequency: 'weekly', interval: 1 });
+    expect(sent).not.toHaveProperty('recurrenceRules');
   });
 });

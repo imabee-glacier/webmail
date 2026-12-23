@@ -5,7 +5,8 @@
 import { render, act, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
-import { clearAllHooks, pluginErrorTracker, uiHooks } from '@/lib/plugin-hooks';
+import { clearAllHooks, uiHooks } from '@/lib/plugin-hooks';
+import { pluginErrorTracker } from '@/lib/plugin-hook-bus';
 import type { ExternalLinkContext } from '@/lib/plugin-types';
 
 vi.mock('@/hooks/use-media-query', () => ({
@@ -57,7 +58,10 @@ beforeEach(() => {
   pluginErrorTracker.resetAll();
   open$ = vi.spyOn(window, 'open').mockReturnValue(null);
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  act(() => clearAllHooks());
+  vi.restoreAllMocks();
+});
 
 describe('plain-text mail', () => {
   it('sends a link click through the link check, with the message and the address the browser opens', async () => {
@@ -79,6 +83,58 @@ describe('plain-text mail', () => {
   });
 });
 
+// A link to an admin inline app opens it in its pane, at that address.
+describe('plain-text mail, a link to a sidebar app', () => {
+  it('opens the admin app at the link, and a Ctrl+click as before', async () => {
+    const { usePolicyStore } = await import('@/stores/policy-store');
+    const { useSidebarAppFramesStore } = await import('@/stores/sidebar-app-frames-store');
+    const policy = usePolicyStore.getState().policy;
+    usePolicyStore.setState({ policy: { ...policy, defaultSidebarApps: [
+      { id: 'chat', name: 'Chat', url: 'https://chat.example.com/', icon: 'Globe', openMode: 'inline', showOnMobile: false },
+    ] } });
+    let shownApp: { src?: string } | null = null;
+    useSidebarAppFramesStore.setState({ frames: [], shown: null, hosts: [{ id: 3, show: (app) => { shownApp = app; } }] });
+    try {
+      const { container } = await open(message('text/plain', 'See https://chat.example.com/team/pl/abc'));
+      const link = container.querySelector('[data-plugin-source="email-body"] a') as HTMLAnchorElement;
+      expect(fireEvent.click(link, { ctrlKey: true })).toBe(true);
+      expect(shownApp).toBeNull();
+      expect(fireEvent.click(link)).toBe(false);
+      await waitFor(() => expect(shownApp?.src).toBe('https://chat.example.com/team/pl/abc'));
+      expect(open$).not.toHaveBeenCalled();
+    } finally {
+      usePolicyStore.setState({ policy });
+      useSidebarAppFramesStore.setState({ frames: [], shown: null, hosts: [] });
+    }
+  });
+});
+
 // The body iframe's middle-click (jsdom doesn't load srcdoc, so the viewer
 // never wires it here) is covered by the conversation view's test of the
 // same handler and by integration/tests/22-ent-plugins.spec.ts.
+
+describe('HTML mail', () => {
+  it('places the link destination in the single-message pane', async () => {
+    watch(true);
+    const { container } = await open(message('text/html', '<a href="https://site.example/a">web</a>'));
+    const iframe = container.querySelector('iframe')!;
+    const doc = iframe.contentDocument!;
+    doc.body.innerHTML = new DOMParser().parseFromString(iframe.srcdoc, 'text/html').body.innerHTML;
+    fireEvent.load(iframe);
+    fireEvent.mouseOver(doc.querySelector('a')!);
+    const pane = iframe.closest('[data-reader-pane]')!;
+    const status = pane.querySelector('[role="status"][dir="ltr"]')!;
+    expect(status).toHaveTextContent('https://site.example/a');
+    expect(status.parentElement).toHaveClass('absolute', 'bottom-0');
+  });
+
+  // Safari never runs the frame's click listener; a link that reached the
+  // frame with its address opened it past the link check. The addresses
+  // come in only once the gate is wired (lib/email-frame-links.ts).
+  it('hands the body frame no link address before the gate is wired', async () => {
+    const { container } = await open(message('text/html', '<p>Hi</p><a id="web" href="https://site.example/a">web</a><a id="app" href="/settings">app</a>'));
+    const srcdoc = container.querySelector('iframe')?.getAttribute('srcdoc') ?? '';
+    expect(srcdoc).toContain('id="web"');
+    expect(srcdoc).not.toMatch(/<a\b[^>]*\shref=/);
+  });
+});

@@ -1,9 +1,14 @@
+import { KEYWORD_FLAGGED, KEYWORD_SEEN } from "@/lib/jmap/patch-pointer";
+import { customViewName, isCustomView } from "@/lib/jmap/types";
 import type { Email, Mailbox, UnifiedMailboxRole, CrossView } from '@/lib/jmap/types';
 import { CROSS_EXCLUDED_ROLES } from '@/lib/jmap/types';
 import type { IJMAPClient, SearchEmailsResult, SearchRequestOptions } from '@/lib/jmap/client-interface';
 import type { DeferredSnippetBatch } from '@/lib/search-snippet';
 import { andFilters, textConditions, textFilter } from '@/lib/jmap/search-utils';
+import { NOTE_KEYWORD } from '@/lib/team-mailboxes/hidden-folders';
 import { compareEmails, type SortLevel } from '@/lib/message-list-order';
+import { errorMessage } from '@/lib/error-message';
+import type { CustomFolder } from '@/lib/custom-unified';
 
 export interface UnifiedAccountClient {
   // Display reference (avatar color / label). For personal entries this is the
@@ -37,6 +42,7 @@ export interface UnifiedAccountClient {
   // configurable and leave this undefined. When undefined, getCrossIncludedMailboxes
   // falls back to the role-exclusion default (inbox + custom folders).
   crossIncludedMailboxIds?: string[];
+  customFolders?: CustomFolder[];
 }
 
 export interface UnifiedFetchResult {
@@ -98,18 +104,86 @@ export function findMailboxByRole(
   return mailboxes.find((m) => m.role === role);
 }
 
-/** The id a JMAP request names this entry's mailbox by (the owner's raw id for shared entries). */
-export function jmapMailboxIdOf(account: UnifiedAccountClient, mailbox: Mailbox): string {
-  return account.isShared ? (mailbox.originalId ?? mailbox.id) : mailbox.id;
+/** The ids of the folders a unified role's row counts, one per account that has one. */
+export function unifiedRoleMailboxIds(
+  accounts: readonly Pick<UnifiedAccountClient, 'mailboxes'>[],
+  role: UnifiedMailboxRole,
+): string[] {
+  return accounts.flatMap((account) => findMailboxByRole(account.mailboxes, role)?.id ?? []);
 }
 
 /**
- * The condition that leaves an account's Trash and Junk out of a folder-less
- * search, or null when the account has neither folder.
+ * The folders "Empty trash (all accounts)" empties for `role`: each of the
+ * user's own logins' folder, and a group or delegated account's folder when
+ * the user may delete from it (mayRemoveItems). A shared folder in a login's
+ * own list is left to that account's own entry. `kept` are the shared
+ * accounts with such a folder that the user may not delete from. (#1738)
  */
-export function trashAndJunkExclusion(account: UnifiedAccountClient): Record<string, unknown> | null {
-  const ids = trashAndJunkIds(account);
-  return ids.length > 0 ? { inMailboxOtherThan: ids } : null;
+export function unifiedEmptyTargets(
+  accounts: UnifiedAccountClient[],
+  role: UnifiedMailboxRole,
+): { targets: { account: UnifiedAccountClient; mailbox: Mailbox }[]; kept: UnifiedAccountClient[] } {
+  const targets: { account: UnifiedAccountClient; mailbox: Mailbox }[] = [];
+  const kept: UnifiedAccountClient[] = [];
+  for (const account of accounts) {
+    const mailbox = account.isShared
+      ? findMailboxByRole(account.mailboxes, role)
+      : account.mailboxes.find((m) => m.role === role && !m.isShared);
+    if (!mailbox) continue;
+    if (account.isShared && mailbox.myRights?.mayRemoveItems !== true) kept.push(account);
+    else targets.push({ account, mailbox });
+  }
+  return { targets, kept };
+}
+
+/**
+ * What the "Empty trash (all accounts)" dialog says: how many messages go,
+ * and which shared accounts it empties and which it keeps.
+ */
+export function unifiedEmptySummary(
+  accounts: UnifiedAccountClient[],
+  role: UnifiedMailboxRole,
+): { count: number; shared: string[]; kept: string[] } {
+  const { targets, kept } = unifiedEmptyTargets(accounts, role);
+  return {
+    count: targets.reduce((sum, { mailbox }) => sum + (mailbox.totalEmails ?? 0), 0),
+    shared: targets.filter(({ account }) => account.isShared).map(({ account }) => account.accountLabel),
+    kept: kept.map((account) => account.accountLabel),
+  };
+}
+
+/**
+ * The id the owning account's server knows a folder by: shared folders carry
+ * a namespaced store id (`accountId:id`) and the server's own as `originalId`.
+ */
+export function jmapIdOf(mailbox: Pick<Mailbox, 'id' | 'originalId'>): string {
+  return mailbox.originalId || mailbox.id;
+}
+
+/** The id a JMAP request names this entry's mailbox by (the owner's raw id for shared entries). */
+export function jmapMailboxIdOf(account: UnifiedAccountClient, mailbox: Mailbox): string {
+  return account.isShared ? jmapIdOf(mailbox) : mailbox.id;
+}
+
+/**
+ * A query without a folder (search, tag views, "All mail" search, global
+ * search) for this account: `filter` AND never a team note
+ * (lib/team-mailboxes/hidden-folders.ts), AND not in Trash or Junk when
+ * asked (the search panel's default scope). The notes are always left out:
+ * their folder is never listed, so nothing a user picks can include it.
+ * One `inMailboxOtherThan` carries both the hidden folders and Trash/Junk.
+ */
+export function withFolderlessExclusion(
+  filter: Record<string, unknown>,
+  account: UnifiedAccountClient,
+  excludeTrashAndJunk: boolean,
+): Record<string, unknown> {
+  const out = andFilters(filter, { notKeyword: NOTE_KEYWORD });
+  const ids = [
+    ...account.client.hiddenMailboxIds(account.jmapAccountId),
+    ...(excludeTrashAndJunk ? trashAndJunkIds(account) : []),
+  ];
+  return ids.length > 0 ? andFilters(out, { inMailboxOtherThan: ids }) : out;
 }
 
 /** The JMAP ids of an account's Trash and Junk folders (those it has). */
@@ -142,6 +216,78 @@ export function positionsByAccount(emails: readonly Email[]): Record<string, num
   return positions;
 }
 
+/** One account's page in a fan-out; null when the account takes no part (no such folder). */
+type AccountPage = { emails: Email[]; total: number; hasMore: boolean; snippets?: SearchEmailsResult['snippets'] };
+
+/**
+ * Runs `run` for every account at once, stamps every returned email with its
+ * source account and merges the pages under `sort`. A failing account lands in
+ * `errors` and does not hide the others. Deferred search snippets are kept per
+ * account (see SearchRequestOptions.deferSnippets).
+ */
+async function fanOutPages(
+  accounts: UnifiedAccountClient[],
+  run: (account: UnifiedAccountClient) => Promise<AccountPage | null>,
+  sort: (a: Email, b: Email) => number,
+): Promise<UnifiedFetchResult> {
+  const errors = new Map<string, string>();
+
+  const promises = accounts.map(async (account) => {
+    try {
+      const result = await run(account);
+      return result ? { account, result } : null;
+    } catch (err) {
+      errors.set(account.accountId, errorMessage(err));
+      return null;
+    }
+  });
+
+  const results = await Promise.allSettled(promises);
+
+  let mergedEmails: Email[] = [];
+  let totalSum = 0;
+  let anyHasMore = false;
+  const snippetBatches: Promise<DeferredSnippetBatch | null>[] = [];
+
+  for (const outcome of results) {
+    if (outcome.status !== 'fulfilled' || outcome.value === null) continue;
+    const { account, result } = outcome.value;
+    if (result.snippets) {
+      snippetBatches.push(result.snippets.then((list) => (list ? { accountId: account.accountId, list } : null)));
+    }
+    // Decorate shallow copies, not the shared client-returned objects. The
+    // source stamps are what routes every later action (read, move, delete,
+    // thread expansion) back to the owning account.
+    const decorated = result.emails.map((email) => ({
+      ...email,
+      accountId: account.accountId,
+      accountLabel: account.accountLabel,
+      sourceClientAccountId: account.clientAccountId,
+      sourceAccountId: account.jmapAccountId,
+      sourceFolder: resolveSourceFolderName(email, account.mailboxes),
+      sourceFolderRole: resolveSourceFolderRole(email, account.mailboxes),
+    }));
+    mergedEmails = mergedEmails.concat(decorated);
+    totalSum += result.total;
+    if (result.hasMore) anyHasMore = true;
+  }
+
+  mergedEmails.sort(sort);
+
+  const snippets = snippetBatches.length > 0
+    ? Promise.all(snippetBatches).then((batches) => batches.filter((batch): batch is DeferredSnippetBatch => batch !== null))
+    : undefined;
+  return { emails: mergedEmails, total: totalSum, hasMore: anyHasMore, errors, ...(snippets ? { snippets } : {}) };
+}
+
+/**
+ * Per-account extra JMAP filter for unified/cross-account browse queries:
+ * return a JMAP filter object to AND into that account's query, `false` to
+ * skip the account altogether (e.g. non-team accounts while a team filter is
+ * active), or `null`/`undefined` to query normally.
+ */
+export type UnifiedExtraFilterFor = (account: UnifiedAccountClient) => Record<string, unknown> | null | false | undefined;
+
 /**
  * Fetches emails from all accounts for a given unified role, merges and sorts
  * them by receivedAt descending. Per-account failures are collected in the
@@ -153,80 +299,25 @@ export async function fetchUnifiedEmails(
   limit: number,
   position: FanOutPosition,
   order: SortLevel[] = [],
+  extraFilterFor?: UnifiedExtraFilterFor,
 ): Promise<UnifiedFetchResult> {
-  const errors = new Map<string, string>();
-
-  // Build one fetch task per account, wrapping each in a catch so we can
-  // track per-account errors while still using Promise.allSettled.
-  type AccountResult = {
-    account: UnifiedAccountClient;
-    result: { emails: Email[]; total: number; hasMore: boolean };
-  } | null;
-
-  const promises = accounts.map(
-    async (account): Promise<AccountResult> => {
-      const mailbox = findMailboxByRole(account.mailboxes, role);
-      if (!mailbox) return null;
-
-      const { jmapMailboxId, jmapAccountId } = resolveJmapTarget(account, mailbox);
-      try {
-        // The configured list order (#718) rides along only when set, so the
-        // default call shape stays the four-argument one.
-        const result = order.length > 0
-          ? await account.client.getEmails(jmapMailboxId, jmapAccountId, limit, positionFor(position, account), undefined, undefined, undefined, order)
-          : await account.client.getEmails(jmapMailboxId, jmapAccountId, limit, positionFor(position, account));
-        return { account, result };
-      } catch (err) {
-        errors.set(
-          account.accountId,
-          err instanceof Error ? err.message : String(err),
-        );
-        return null;
-      }
-    },
-  );
-
-  const results = await Promise.allSettled(promises);
-
-  let mergedEmails: Email[] = [];
-  let totalSum = 0;
-  let anyHasMore = false;
-
-  for (const outcome of results) {
-    if (outcome.status !== 'fulfilled' || outcome.value === null) continue;
-
-    const { account, result } = outcome.value;
-
-    // Decorate each email with the source account info. The per-account client
-    // returns shared object references; decorate shallow copies instead of
-    // mutating them in place so retained callers/snapshots aren't corrupted.
-    const decorated = result.emails.map((email) => ({
-      ...email,
-      accountId: account.accountId,
-      accountLabel: account.accountLabel,
-      sourceClientAccountId: account.clientAccountId,
-      sourceAccountId: account.jmapAccountId,
-      sourceFolder: resolveSourceFolderName(email, account.mailboxes),
-      sourceFolderRole: resolveSourceFolderRole(email, account.mailboxes),
-    }));
-
-    mergedEmails = mergedEmails.concat(decorated);
-    totalSum += result.total;
-    if (result.hasMore) {
-      anyHasMore = true;
+  return fanOutPages(accounts, async (account) => {
+    const mailbox = findMailboxByRole(account.mailboxes, role);
+    if (!mailbox) return null;
+    const extraFilter = extraFilterFor?.(account);
+    if (extraFilter === false) return null;
+    const { jmapMailboxId, jmapAccountId } = resolveJmapTarget(account, mailbox);
+    if (extraFilter) {
+      return await account.client.getEmails(jmapMailboxId, jmapAccountId, limit, positionFor(position, account), undefined, true, extraFilter, order);
     }
-  }
-
-  // Merge the per-account pages under the same order each server applied
-  // (receivedAt descending by default).
-  mergedEmails.sort(compareEmails(order));
-
-  return {
-    emails: mergedEmails,
-    total: totalSum,
-    hasMore: anyHasMore,
-    errors,
-  };
+    // The configured list order (#718) rides along only when set, so the
+    // default call shape stays the four-argument one.
+    return order.length > 0
+      ? await account.client.getEmails(jmapMailboxId, jmapAccountId, limit, positionFor(position, account), undefined, undefined, undefined, order)
+      : await account.client.getEmails(jmapMailboxId, jmapAccountId, limit, positionFor(position, account));
+  },
+  // Merged under the same order each server applied (receivedAt descending by default).
+  compareEmails(order));
 }
 
 /**
@@ -278,13 +369,10 @@ export function resolveJmapTarget(
   account: UnifiedAccountClient,
   mailbox: Mailbox,
 ): { jmapMailboxId: string; jmapAccountId: string | undefined } {
-  if (account.isShared) {
-    return {
-      jmapMailboxId: mailbox.originalId ?? mailbox.id,
-      jmapAccountId: account.accountId,
-    };
-  }
-  return { jmapMailboxId: mailbox.id, jmapAccountId: undefined };
+  return {
+    jmapMailboxId: jmapMailboxIdOf(account, mailbox),
+    jmapAccountId: account.isShared ? account.accountId : undefined,
+  };
 }
 
 async function fanOutUnifiedQuery(
@@ -295,59 +383,10 @@ async function fanOutUnifiedQuery(
     mailbox: Mailbox,
   ) => Promise<{ emails: Email[]; total: number; hasMore: boolean }>,
 ): Promise<UnifiedFetchResult> {
-  const errors = new Map<string, string>();
-
-  type AccountResult = {
-    account: UnifiedAccountClient;
-    result: { emails: Email[]; total: number; hasMore: boolean };
-  } | null;
-
-  const promises = accounts.map(async (account): Promise<AccountResult> => {
+  return fanOutPages(accounts, async (account) => {
     const mailbox = findMailboxByRole(account.mailboxes, role);
-    if (!mailbox) return null;
-    try {
-      const result = await run(account, mailbox);
-      return { account, result };
-    } catch (err) {
-      errors.set(
-        account.accountId,
-        err instanceof Error ? err.message : String(err),
-      );
-      return null;
-    }
-  });
-
-  const results = await Promise.allSettled(promises);
-
-  let mergedEmails: Email[] = [];
-  let totalSum = 0;
-  let anyHasMore = false;
-
-  for (const outcome of results) {
-    if (outcome.status !== 'fulfilled' || outcome.value === null) continue;
-    const { account, result } = outcome.value;
-    // Decorate shallow copies, not the shared client-returned objects.
-    const decorated = result.emails.map((email) => ({
-      ...email,
-      accountId: account.accountId,
-      accountLabel: account.accountLabel,
-      sourceClientAccountId: account.clientAccountId,
-      sourceAccountId: account.jmapAccountId,
-      sourceFolder: resolveSourceFolderName(email, account.mailboxes),
-      sourceFolderRole: resolveSourceFolderRole(email, account.mailboxes),
-    }));
-    mergedEmails = mergedEmails.concat(decorated);
-    totalSum += result.total;
-    if (result.hasMore) anyHasMore = true;
-  }
-
-  mergedEmails.sort((a, b) => {
-    const dateA = new Date(a.receivedAt).getTime();
-    const dateB = new Date(b.receivedAt).getTime();
-    return dateB - dateA;
-  });
-
-  return { emails: mergedEmails, total: totalSum, hasMore: anyHasMore, errors };
+    return mailbox ? run(account, mailbox) : null;
+  }, newestFirst);
 }
 
 /**
@@ -417,8 +456,8 @@ export function buildCrossFilter(
   const inAny: Record<string, unknown> = jmapMailboxIds.length === 1
     ? { inMailbox: jmapMailboxIds[0] }
     : { operator: 'OR', conditions: jmapMailboxIds.map((id) => ({ inMailbox: id })) };
-  if (view === 'all') return inAny;
-  const keyword = view === 'unread' ? { notKeyword: '$seen' } : { hasKeyword: '$flagged' };
+  if (view === 'all' || isCustomView(view)) return inAny;
+  const keyword = view === 'unread' ? { notKeyword: KEYWORD_SEEN } : { hasKeyword: KEYWORD_FLAGGED };
   return { operator: 'AND', conditions: [inAny, keyword] };
 }
 
@@ -436,65 +475,30 @@ export function getCrossUnreadTotal(accounts: UnifiedAccountClient[]): number {
 }
 
 async function fanOutCrossQuery(
+  view: CrossView,
   accounts: UnifiedAccountClient[],
   run: (
     account: UnifiedAccountClient,
     jmapAccountId: string | undefined,
     includedJmapIds: string[],
-  ) => Promise<{ emails: Email[]; total: number; hasMore: boolean }>,
+  ) => Promise<{ emails: Email[]; total: number; hasMore: boolean } | null>,
 ): Promise<UnifiedFetchResult> {
-  const errors = new Map<string, string>();
-
-  type AccountResult = {
-    account: UnifiedAccountClient;
-    result: { emails: Email[]; total: number; hasMore: boolean };
-  } | null;
-
-  const promises = accounts.map(async (account): Promise<AccountResult> => {
-    const included = getCrossIncludedMailboxes(account);
+  return fanOutPages(accounts, async (account) => {
+    // Never fall back to All mail if this login has no matching definition.
+    let included: Mailbox[];
+    if (isCustomView(view)) {
+      if (account.isShared) return null;
+      const folder = account.customFolders?.find(f => f.name === customViewName(view));
+      if (!folder) return null;
+      const selected = new Set(folder.mailboxIds);
+      included = account.mailboxes.filter(m => !m.isShared && selected.has(m.id));
+    } else {
+      included = getCrossIncludedMailboxes(account);
+    }
     if (included.length === 0) return null;
     const jmapAccountId = account.isShared ? account.accountId : undefined;
-    const includedJmapIds = included.map((m) => account.isShared ? (m.originalId ?? m.id) : m.id);
-    try {
-      const result = await run(account, jmapAccountId, includedJmapIds);
-      return { account, result };
-    } catch (err) {
-      errors.set(account.accountId, err instanceof Error ? err.message : String(err));
-      return null;
-    }
-  });
-
-  const results = await Promise.allSettled(promises);
-
-  let mergedEmails: Email[] = [];
-  let totalSum = 0;
-  let anyHasMore = false;
-
-  for (const outcome of results) {
-    if (outcome.status !== 'fulfilled' || outcome.value === null) continue;
-    const { account, result } = outcome.value;
-    // Decorate shallow copies, not the shared client-returned objects.
-    const decorated = result.emails.map((email) => ({
-      ...email,
-      accountId: account.accountId,
-      accountLabel: account.accountLabel,
-      sourceClientAccountId: account.clientAccountId,
-      sourceAccountId: account.jmapAccountId,
-      sourceFolder: resolveSourceFolderName(email, account.mailboxes),
-      sourceFolderRole: resolveSourceFolderRole(email, account.mailboxes),
-    }));
-    mergedEmails = mergedEmails.concat(decorated);
-    totalSum += result.total;
-    if (result.hasMore) anyHasMore = true;
-  }
-
-  mergedEmails.sort((a, b) => {
-    const dateA = new Date(a.receivedAt).getTime();
-    const dateB = new Date(b.receivedAt).getTime();
-    return dateB - dateA;
-  });
-
-  return { emails: mergedEmails, total: totalSum, hasMore: anyHasMore, errors };
+    return run(account, jmapAccountId, included.map((m) => jmapMailboxIdOf(account, m)));
+  }, newestFirst);
 }
 
 /**
@@ -506,9 +510,17 @@ export async function fetchCrossViewEmails(
   view: CrossView,
   limit: number,
   position: FanOutPosition,
+  extraFilterFor?: UnifiedExtraFilterFor,
 ): Promise<UnifiedFetchResult> {
-  return fanOutCrossQuery(accounts, (account, jmapAccountId, ids) =>
-    account.client.advancedSearchEmails(buildCrossFilter(view, ids), jmapAccountId, limit, positionFor(position, account)));
+  return fanOutCrossQuery(view, accounts, (account, jmapAccountId, ids) => {
+    const extraFilter = extraFilterFor?.(account);
+    if (extraFilter === false) return Promise.resolve(null);
+    const membership = buildCrossFilter(view, ids);
+    const filter = extraFilter
+      ? { operator: 'AND', conditions: [membership, extraFilter] }
+      : membership;
+    return account.client.advancedSearchEmails(filter, jmapAccountId, limit, positionFor(position, account));
+  });
 }
 
 /**
@@ -532,7 +544,7 @@ export async function searchCrossViewEmails(
   if (view === 'all') {
     return searchAcrossAccounts(accounts, query, limit, position, { excludeTrashAndJunk: true });
   }
-  return fanOutCrossQuery(accounts, (account, jmapAccountId, ids) =>
+  return fanOutCrossQuery(view, accounts, (account, jmapAccountId, ids) =>
     account.client.advancedSearchEmails(
       { operator: 'AND', conditions: [buildCrossFilter(view, ids), ...textConditions(query)] },
       jmapAccountId,
@@ -560,7 +572,7 @@ export async function advancedSearchCrossViewEmails(
   if (view === 'all' && hasExtra) {
     return advancedSearchAcrossAccounts(accounts, extraFilter, limit, position, { excludeTrashAndJunk: true });
   }
-  return fanOutCrossQuery(accounts, (account, jmapAccountId, ids) => {
+  return fanOutCrossQuery(view, accounts, (account, jmapAccountId, ids) => {
     const membership = buildCrossFilter(view, ids);
     const filter = hasExtra
       ? { operator: 'AND', conditions: [membership, extraFilter] }
@@ -600,10 +612,10 @@ export async function fetchTagEmails(
   return fanOutAccountQuery(
     accounts,
     (account, jmapAccountId) => {
-      const filter = andFilters(extraFilter ?? {}, trashAndJunkExclusion(account));
+      const filter = withFolderlessExclusion(extraFilter ?? {}, account, true);
       return account.client.getEmails(
         undefined, jmapAccountId, limit, positionFor(position, account), keyword, true,
-        Object.keys(filter).length > 0 ? filter : undefined, order,
+        filter, order,
       );
     },
     compareEmails(order, { pinnedFirst: true }),
@@ -638,15 +650,13 @@ export async function searchAcrossAccounts(
 ): Promise<UnifiedFetchResult> {
   return fanOutAccountQuery(
     accounts,
-    (account, jmapAccountId) => {
-      const exclusion = options.excludeTrashAndJunk ? trashAndJunkExclusion(account) : null;
-      return exclusion
-        ? account.client.advancedSearchEmails(
-            andFilters(textFilter(query), exclusion), jmapAccountId, limit, positionFor(position, account),
-            ...searchRequestOptions(options),
-          )
-        : account.client.searchEmails(query, undefined, jmapAccountId, limit, positionFor(position, account), ...searchRequestOptions(options));
-    },
+    // Always the filtered form: even "All folders" leaves the team notes out.
+    // searchEmails(query) sends textFilter(query) the same way.
+    (account, jmapAccountId) => account.client.advancedSearchEmails(
+      withFolderlessExclusion(textFilter(query), account, options.excludeTrashAndJunk === true),
+      jmapAccountId, limit, positionFor(position, account),
+      ...searchRequestOptions(options),
+    ),
     newestFirst,
   );
 }
@@ -665,7 +675,7 @@ export async function advancedSearchAcrossAccounts(
   return fanOutAccountQuery(
     accounts,
     (account, jmapAccountId) => account.client.advancedSearchEmails(
-      options.excludeTrashAndJunk ? andFilters(filter, trashAndJunkExclusion(account)) : filter,
+      withFolderlessExclusion(filter, account, options.excludeTrashAndJunk === true),
       jmapAccountId,
       limit,
       positionFor(position, account),
@@ -673,6 +683,36 @@ export async function advancedSearchAcrossAccounts(
     ),
     newestFirst,
   );
+}
+
+/**
+ * The named messages, read from the account each names (its JMAP account id;
+ * none is the login's own account) and stamped with that account like any
+ * folder-less search result. Messages an account doesn't have, and ids of
+ * accounts this login doesn't reach, are left out. In the order given.
+ */
+export async function emailsByIdAcrossAccounts(
+  accounts: UnifiedAccountClient[],
+  wanted: { id: string; accountId?: string }[],
+): Promise<UnifiedFetchResult> {
+  const own = accounts.find((account) => !account.isShared);
+  const accountOf = (entry: { accountId?: string }) => entry.accountId ?? own?.jmapAccountId;
+  const reached = accounts.filter((account) => wanted.some((entry) => accountOf(entry) === account.jmapAccountId));
+  const fetched = await fanOutAccountQuery(
+    reached,
+    async (account, jmapAccountId) => {
+      const ids = wanted.filter((entry) => accountOf(entry) === account.jmapAccountId).map((entry) => entry.id);
+      const emails = await account.client.getSomeEmails(ids, jmapAccountId);
+      return { emails, total: emails.length, hasMore: false };
+    },
+    newestFirst,
+  );
+  const key = (accountId: string | undefined, id: string) => `${accountId}/${id}`;
+  const rank = new Map(wanted.map((entry, index) => [key(accountOf(entry), entry.id), index]));
+  const emails = fetched.emails
+    .filter((email) => rank.has(key(email.sourceAccountId, email.id)))
+    .sort((a, b) => rank.get(key(a.sourceAccountId, a.id))! - rank.get(key(b.sourceAccountId, b.id))!);
+  return { ...fetched, emails, total: emails.length, hasMore: false };
 }
 
 /** The trailing SearchRequestOptions argument, left off when nothing is asked of it. */
@@ -698,81 +738,7 @@ async function fanOutAccountQuery(
   ) => Promise<SearchEmailsResult>,
   sort: (a: Email, b: Email) => number,
 ): Promise<UnifiedFetchResult> {
-  const errors = new Map<string, string>();
-
-  type AccountResult = {
-    account: UnifiedAccountClient;
-    result: SearchEmailsResult;
-  } | null;
-
-  const promises = accounts.map(async (account): Promise<AccountResult> => {
-    const jmapAccountId = account.isShared ? account.accountId : undefined;
-    try {
-      const result = await run(account, jmapAccountId);
-      return { account, result };
-    } catch (err) {
-      errors.set(account.accountId, err instanceof Error ? err.message : String(err));
-      return null;
-    }
-  });
-
-  const results = await Promise.allSettled(promises);
-
-  let mergedEmails: Email[] = [];
-  let totalSum = 0;
-  let anyHasMore = false;
-  const snippetBatches: Promise<DeferredSnippetBatch | null>[] = [];
-
-  for (const outcome of results) {
-    if (outcome.status !== 'fulfilled' || outcome.value === null) continue;
-    const { account, result } = outcome.value;
-    if (result.snippets) {
-      snippetBatches.push(result.snippets.then((list) => (list ? { accountId: account.accountId, list } : null)));
-    }
-    // Decorate shallow copies, not the shared client-returned objects. The
-    // source stamps are what routes every later action (read, move, delete,
-    // thread expansion) back to the owning account.
-    const decorated = result.emails.map((email) => ({
-      ...email,
-      accountId: account.accountId,
-      accountLabel: account.accountLabel,
-      sourceClientAccountId: account.clientAccountId,
-      sourceAccountId: account.jmapAccountId,
-      sourceFolder: resolveSourceFolderName(email, account.mailboxes),
-      sourceFolderRole: resolveSourceFolderRole(email, account.mailboxes),
-    }));
-    mergedEmails = mergedEmails.concat(decorated);
-    totalSum += result.total;
-    if (result.hasMore) anyHasMore = true;
-  }
-
-  mergedEmails.sort(sort);
-
-  const snippets = snippetBatches.length > 0
-    ? Promise.all(snippetBatches).then((batches) => batches.filter((batch): batch is DeferredSnippetBatch => batch !== null))
-    : undefined;
-  return { emails: mergedEmails, total: totalSum, hasMore: anyHasMore, errors, ...(snippets ? { snippets } : {}) };
-}
-
-/**
- * Returns the list of unified roles that exist in at least one account's
- * mailboxes.
- */
-export function getUnifiedRoles(
-  accounts: UnifiedAccountClient[],
-): UnifiedMailboxRole[] {
-  const roles: UnifiedMailboxRole[] = [];
-
-  for (const role of ALL_UNIFIED_ROLES) {
-    for (const account of accounts) {
-      if (findMailboxByRole(account.mailboxes, role)) {
-        roles.push(role);
-        break;
-      }
-    }
-  }
-
-  return roles;
+  return fanOutPages(accounts, (account) => run(account, account.isShared ? account.accountId : undefined), sort);
 }
 
 /**
@@ -787,7 +753,7 @@ export function connectedAccountsGrew(previous: string | null, current: string):
 
 /** The server a client talks to, compared without case or a trailing slash. */
 export function unifiedServerKey(client: Pick<IJMAPClient, 'getServerUrl'> | undefined): string {
-  return (client?.getServerUrl?.() ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  return (client?.getServerUrl() ?? '').trim().replace(/\/+$/, '').toLowerCase();
 }
 
 /**
@@ -841,7 +807,7 @@ export function dedupeUnifiedAccounts(accounts: UnifiedAccountClient[]): Unified
       continue;
     }
     const mailboxes = account.mailboxes.filter((m) => {
-      const k = key(account, m.originalId ?? m.id);
+      const k = key(account, jmapIdOf(m));
       if (seen.has(k)) return false;
       seen.add(k);
       return true;

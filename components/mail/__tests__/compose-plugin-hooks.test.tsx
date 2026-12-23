@@ -29,6 +29,8 @@ vi.mock('@/components/email/email-composer', () => ({
   },
 }));
 vi.mock('@/components/layout/sidebar', () => ({ Sidebar: () => null }));
+// The phone's tab bar has no Compose: the tests press the button the mail
+// page floats over the list.
 vi.mock('@/components/layout/navigation-rail', () => ({ NavigationRail: () => null }));
 vi.mock('@/components/layout/calendar-event-notification-toaster', () => ({ CalendarEventNotificationToaster: () => null }));
 vi.mock('@/components/layout/share-notification-toaster', () => ({ ShareNotificationToaster: () => null }));

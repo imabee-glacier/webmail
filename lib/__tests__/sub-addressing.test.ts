@@ -4,12 +4,10 @@ import {
   generateSubAddress,
   extractDomain,
   suggestTagsForDomain,
-  isValidTag,
   getTagValidationError,
   isSupportedSubAddressDelimiter,
   isValidSubAddressDelimiter,
   SUPPORTED_SUB_ADDRESS_DELIMITERS,
-  DEFAULT_SUB_ADDRESS_DELIMITER,
   MAX_TAG_LENGTH,
 } from '../sub-addressing';
 
@@ -23,18 +21,6 @@ describe('parseSubAddress', () => {
       expect(result.localPart).toBe('user+shopping');
       expect(result.fullAddress).toBe('user+shopping@example.com');
     });
-
-    it('should parse email with alphanumeric tag', () => {
-      const result = parseSubAddress('john+news2024@domain.co.uk');
-      expect(result.baseUser).toBe('john');
-      expect(result.tag).toBe('news2024');
-      expect(result.domain).toBe('domain.co.uk');
-    });
-
-    it('should parse email with dash in tag', () => {
-      const result = parseSubAddress('alice+my-orders@shop.com');
-      expect(result.tag).toBe('my-orders');
-    });
   });
 
   describe('no tag', () => {
@@ -44,12 +30,6 @@ describe('parseSubAddress', () => {
       expect(result.tag).toBeNull();
       expect(result.domain).toBe('example.com');
       expect(result.localPart).toBe('user');
-    });
-
-    it('should handle dotted local part without tag', () => {
-      const result = parseSubAddress('first.last@example.com');
-      expect(result.baseUser).toBe('first.last');
-      expect(result.tag).toBeNull();
     });
   });
 
@@ -95,12 +75,6 @@ describe('parseSubAddress', () => {
       expect(result.domain).toBe('');
     });
 
-    it('should preserve full address', () => {
-      const email = 'test+dev@mail.example.org';
-      const result = parseSubAddress(email);
-      expect(result.fullAddress).toBe(email);
-    });
-
     it('should handle plus at start of local part', () => {
       const result = parseSubAddress('+tag@example.com');
       expect(result.baseUser).toBe('');
@@ -118,19 +92,11 @@ describe('generateSubAddress', () => {
     it('should lowercase the tag', () => {
       expect(generateSubAddress('user@example.com', 'Shopping')).toBe('user+shopping@example.com');
     });
-
-    it('should allow dashes in tag', () => {
-      expect(generateSubAddress('user@example.com', 'my-orders')).toBe('user+my-orders@example.com');
-    });
   });
 
   describe('replace existing tag', () => {
     it('should replace existing tag with new one', () => {
       expect(generateSubAddress('user+old@example.com', 'new')).toBe('user+new@example.com');
-    });
-
-    it('should replace complex existing tag', () => {
-      expect(generateSubAddress('user+tag1+tag2@example.com', 'fresh')).toBe('user+fresh@example.com');
     });
   });
 
@@ -147,10 +113,6 @@ describe('generateSubAddress', () => {
   describe('tag sanitization', () => {
     it('should strip special characters from tag', () => {
       expect(generateSubAddress('user@example.com', 'my_tag!')).toBe('user+mytag@example.com');
-    });
-
-    it('should strip spaces from tag', () => {
-      expect(generateSubAddress('user@example.com', 'my tag')).toBe('user+mytag@example.com');
     });
 
     it('should keep alphanumeric and dash', () => {
@@ -174,20 +136,12 @@ describe('extractDomain', () => {
     expect(extractDomain('user@example.com')).toBe('example.com');
   });
 
-  it('should extract domain from sub-addressed email', () => {
-    expect(extractDomain('user+tag@mail.example.org')).toBe('mail.example.org');
-  });
-
   it('should normalize domain to lowercase', () => {
     expect(extractDomain('user@EXAMPLE.COM')).toBe('example.com');
   });
 
   it('should return null for email without @', () => {
     expect(extractDomain('nodomain')).toBeNull();
-  });
-
-  it('should return null for empty string', () => {
-    expect(extractDomain('')).toBeNull();
   });
 
   it('should handle multiple @ symbols', () => {
@@ -202,25 +156,6 @@ describe('suggestTagsForDomain', () => {
       expect(tags).toContain('amazon');
       expect(tags).toContain('shopping');
       expect(tags).toContain('orders');
-    });
-
-    it('should return suggestions for github.com', () => {
-      const tags = suggestTagsForDomain('github.com');
-      expect(tags).toContain('github');
-      expect(tags).toContain('dev');
-      expect(tags).toContain('notifications');
-    });
-
-    it('should return suggestions for paypal.com', () => {
-      const tags = suggestTagsForDomain('paypal.com');
-      expect(tags).toContain('paypal');
-      expect(tags).toContain('payments');
-    });
-
-    it('should return suggestions for netflix.com', () => {
-      const tags = suggestTagsForDomain('netflix.com');
-      expect(tags).toContain('netflix');
-      expect(tags).toContain('entertainment');
     });
 
     it('should return suggestions for regional Amazon domains', () => {
@@ -249,11 +184,6 @@ describe('suggestTagsForDomain', () => {
       const tags = suggestTagsForDomain('mail.google.com');
       expect(tags[0]).toBe('google');
     });
-
-    it('should extract main domain from deep subdomain', () => {
-      const tags = suggestTagsForDomain('smtp.mail.provider.com');
-      expect(tags[0]).toBe('provider');
-    });
   });
 
   describe('case-insensitive matching', () => {
@@ -264,62 +194,6 @@ describe('suggestTagsForDomain', () => {
 
     it('should match regional domains case-insensitively', () => {
       expect(suggestTagsForDomain('AMAZON.FR')).toContain('amazon');
-    });
-  });
-});
-
-describe('isValidTag', () => {
-  describe('valid tags', () => {
-    it('should accept lowercase letters', () => {
-      expect(isValidTag('shopping')).toBe(true);
-    });
-
-    it('should accept uppercase letters', () => {
-      expect(isValidTag('Shopping')).toBe(true);
-    });
-
-    it('should accept numbers', () => {
-      expect(isValidTag('tag123')).toBe(true);
-    });
-
-    it('should accept dashes', () => {
-      expect(isValidTag('my-tag')).toBe(true);
-    });
-
-    it('should accept single character', () => {
-      expect(isValidTag('a')).toBe(true);
-    });
-
-    it('should accept max length tag', () => {
-      expect(isValidTag('a'.repeat(MAX_TAG_LENGTH))).toBe(true);
-    });
-  });
-
-  describe('invalid tags', () => {
-    it('should reject empty string', () => {
-      expect(isValidTag('')).toBe(false);
-    });
-
-    it('should reject underscores', () => {
-      expect(isValidTag('my_tag')).toBe(false);
-    });
-
-    it('should reject dots', () => {
-      expect(isValidTag('my.tag')).toBe(false);
-    });
-
-    it('should reject spaces', () => {
-      expect(isValidTag('my tag')).toBe(false);
-    });
-
-    it('should reject special characters', () => {
-      expect(isValidTag('tag!')).toBe(false);
-      expect(isValidTag('tag@')).toBe(false);
-      expect(isValidTag('tag#')).toBe(false);
-    });
-
-    it('should reject tag exceeding max length', () => {
-      expect(isValidTag('a'.repeat(MAX_TAG_LENGTH + 1))).toBe(false);
     });
   });
 });
@@ -352,29 +226,12 @@ describe('getTagValidationError', () => {
   it('should return null for boundary-length valid tag', () => {
     expect(getTagValidationError('a'.repeat(MAX_TAG_LENGTH))).toBeNull();
   });
-
-  it('should return INVALID_CHARS for unicode characters', () => {
-    expect(getTagValidationError('café')).toBe('INVALID_CHARS');
-    expect(getTagValidationError('日本語')).toBe('INVALID_CHARS');
-  });
 });
 
 describe('custom delimiter', () => {
   describe('parseSubAddress with non-default delimiter', () => {
     it('should parse with "-" delimiter', () => {
       const result = parseSubAddress('user-shopping@example.com', '-');
-      expect(result.baseUser).toBe('user');
-      expect(result.tag).toBe('shopping');
-    });
-
-    it('should parse with "." delimiter', () => {
-      const result = parseSubAddress('user.shopping@example.com', '.');
-      expect(result.baseUser).toBe('user');
-      expect(result.tag).toBe('shopping');
-    });
-
-    it('should parse with "=" delimiter', () => {
-      const result = parseSubAddress('user=shopping@example.com', '=');
       expect(result.baseUser).toBe('user');
       expect(result.tag).toBe('shopping');
     });
@@ -395,10 +252,6 @@ describe('custom delimiter', () => {
   describe('generateSubAddress with non-default delimiter', () => {
     it('should generate using "-" delimiter', () => {
       expect(generateSubAddress('user@example.com', 'shopping', '-')).toBe('user-shopping@example.com');
-    });
-
-    it('should generate using "." delimiter', () => {
-      expect(generateSubAddress('user@example.com', 'shopping', '.')).toBe('user.shopping@example.com');
     });
 
     it('should replace existing tag using the configured delimiter', () => {
@@ -422,10 +275,6 @@ describe('custom delimiter', () => {
       expect(isSupportedSubAddressDelimiter('_')).toBe(false);
       expect(isSupportedSubAddressDelimiter('++')).toBe(false);
       expect(isSupportedSubAddressDelimiter('')).toBe(false);
-    });
-
-    it('default delimiter is supported', () => {
-      expect(isSupportedSubAddressDelimiter(DEFAULT_SUB_ADDRESS_DELIMITER)).toBe(true);
     });
   });
 

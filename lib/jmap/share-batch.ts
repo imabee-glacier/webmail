@@ -6,7 +6,9 @@
  * same `shareWith/<principalId>` patch.
  */
 
-import { batched } from './request-limits';
+import { call, type Call, type SetMethod } from "./core/batch";
+import type { JmapMethodResponse } from './core/protocol';
+import { batched } from './core/request-limits';
 import type { AnyRights, ShareKind } from './share-rights';
 
 /** One shareable item of the user's own account, with its grants. */
@@ -41,10 +43,7 @@ export interface ShareChangeResult {
   error?: string;
 }
 
-type MethodCall = [string, Record<string, unknown>, string];
-type MethodResponse = [string, Record<string, unknown>, string];
-
-export const SET_METHOD: Record<ShareKind, string> = {
+export const SET_METHOD: Record<ShareKind, SetMethod> = {
   mailbox: 'Mailbox/set',
   calendar: 'Calendar/set',
   addressBook: 'AddressBook/set',
@@ -52,19 +51,18 @@ export const SET_METHOD: Record<ShareKind, string> = {
 };
 
 export interface ShareSetCalls {
-  calls: MethodCall[];
+  calls: Call[];
   /** The changes each call carries, by call id. */
   changesByCall: Map<string, ShareChange[]>;
 }
 
 /**
  * One /set call per type and account, split so none touches more than
- * `maxObjectsInSet` items. `wireRights` lets the caller convert rights for
- * a server that names them differently (old file rights).
+ * `maxObjectsInSet` items.
  */
 export function buildShareSetCalls(
   changes: ShareChange[],
-  options: { maxObjectsInSet: number; wireRights?: (change: ShareChange) => unknown },
+  options: { maxObjectsInSet: number },
 ): ShareSetCalls {
   const groups = new Map<string, ShareChange[]>();
   for (const change of changes) {
@@ -74,7 +72,7 @@ export function buildShareSetCalls(
     else groups.set(key, [change]);
   }
 
-  const calls: MethodCall[] = [];
+  const calls: Call[] = [];
   const changesByCall = new Map<string, ShareChange[]>();
   for (const group of groups.values()) {
     const { kind, accountId } = group[0];
@@ -85,11 +83,10 @@ export function buildShareSetCalls(
       const batchChanges = group.filter((c) => inBatch.has(c.id));
       const update: Record<string, Record<string, unknown>> = {};
       for (const change of batchChanges) {
-        const rights = change.rights && options.wireRights ? options.wireRights(change) : change.rights;
-        (update[change.id] ??= {})[`shareWith/${change.principalId}`] = rights;
+        (update[change.id] ??= {})[`shareWith/${change.principalId}`] = change.rights;
       }
       const callId = `s${calls.length}`;
-      calls.push([SET_METHOD[kind], { accountId, update }, callId]);
+      calls.push(call(SET_METHOD[kind], { accountId, update }, callId));
       changesByCall.set(callId, batchChanges);
     }
   }
@@ -105,9 +102,9 @@ function describe(error: unknown): string | undefined {
 
 /** A result for every change of `calls`, from the responses to them. */
 export function readShareSetResults(
-  calls: MethodCall[],
+  calls: Call[],
   changesByCall: Map<string, ShareChange[]>,
-  responses: MethodResponse[] | undefined,
+  responses: JmapMethodResponse[] | undefined,
 ): ShareChangeResult[] {
   const results: ShareChangeResult[] = [];
   for (const [, , callId] of calls) {
@@ -135,7 +132,7 @@ export function readShareSetResults(
 }
 
 /** Every change of `calls` failed with one error (the request didn't go through). */
-export function failAll(calls: MethodCall[], changesByCall: Map<string, ShareChange[]>, error: unknown): ShareChangeResult[] {
+export function failAll(calls: Call[], changesByCall: Map<string, ShareChange[]>, error: unknown): ShareChangeResult[] {
   const message = error instanceof Error ? error.message : describe(error);
   return calls.flatMap(([, , callId]) => (changesByCall.get(callId) ?? []).map((change) => ({ change, ok: false, error: message })));
 }
@@ -149,7 +146,7 @@ function asShareWith(value: unknown): Record<string, AnyRights> {
  * (call ids `m`, `c`, `a`), and the types whose call failed.
  */
 export function parseShareTargets(
-  responses: MethodResponse[] | undefined,
+  responses: JmapMethodResponse[] | undefined,
   accounts: { mailbox?: string; calendar?: string; addressBook?: string },
 ): { targets: ShareTarget[]; failed: ShareKind[] } {
   const targets: ShareTarget[] = [];

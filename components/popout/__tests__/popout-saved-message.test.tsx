@@ -55,6 +55,7 @@ const PARSED = {
 } as unknown as Email;
 
 let client: {
+  hasClientFeature: (feature: string) => boolean;
   parseEmailBlob: ReturnType<typeof vi.fn>;
   fetchBlob: ReturnType<typeof vi.fn>;
   importRawEmail: ReturnType<typeof vi.fn>;
@@ -76,6 +77,7 @@ beforeEach(() => {
   FakeBroadcastChannel.reset();
   vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
   client = {
+    hasClientFeature: (feature: string) => feature === 'parseEmailBlob',
     parseEmailBlob: vi.fn(async () => PARSED),
     fetchBlob: vi.fn(async () => new Blob(['Subject: From a file\r\n\r\nHello'])),
     importRawEmail: vi.fn(async () => 'new-id'),
@@ -185,5 +187,16 @@ describe('a message from a file in its own window', () => {
     expect(viewer).toBeNull();
     expect(screen.getByText('open_failed')).toBeTruthy();
     expect(screen.getByText('letter.eml')).toBeTruthy();
+  });
+
+  // The file was uploaded through login b, which has no client in this
+  // window any more. Its blob id is another file, or none, for login a.
+  it('uploaded through a login that has no client here is not read through the active login', async () => {
+    render(<PopoutSavedMessage blobId="blob-1" name="letter.eml" accountId="login-b" openCompose={openCompose} onImported={onImported} />);
+    await settle();
+    expect(client.parseEmailBlob).not.toHaveBeenCalled();
+    expect(useEmailStore.getState().fetchMailboxes).not.toHaveBeenCalled();
+    expect(viewer).toBeNull();
+    expect(screen.getByText('session_ended_title')).toBeTruthy();
   });
 });

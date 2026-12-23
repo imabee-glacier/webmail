@@ -1,15 +1,18 @@
 import { readFileSync } from "fs";
 import { configManager } from "./lib/admin/config-manager";
+import { waitForReadableAdminConfig } from "./lib/admin/config-readable";
+import { IS_DESKTOP_BUILD } from "./lib/desktop/flag";
 import { initAdminPassword } from "./lib/admin/password";
-import { migrateLegacyAdminLayout, migratePolicyUnifiedMailbox } from "./lib/admin/migrate";
 import { detectSetupState } from "./lib/setup/state";
 import { ensureSetupToken } from "./lib/setup/token";
 import { ensureSessionSecret } from "./lib/auth/session-secret";
-import { bootState, getStore, sharedStoreUrl } from "./lib/shared-store";
+import { bootState, getStore, localBootState, setLocalBootState, sharedStoreUrl } from "./lib/shared-store";
 import { bootSharedMode } from "./lib/shared-store/boot";
 import { importLocalData } from "./lib/shared-store/import";
 import { exportSharedData } from "./lib/shared-store/export";
 import { logger, isJsonLogFormat } from "./lib/logger";
+import { installBodyBudget } from "./lib/security/request-body-budget";
+import { errorMessage } from "./lib/error-message";
 
 const pkg = JSON.parse(
   readFileSync(`${process.cwd()}/package.json`, "utf-8")
@@ -25,11 +28,20 @@ if (process.env.METRICS_TOKEN?.trim() || process.env.METRICS_TOKEN_FILE?.trim())
   });
 }
 
+// A ceiling on the request bodies held in memory at once, from the first
+// request on (lib/security/request-body-budget.ts).
+installBodyBudget();
+
 // With REDIS_URL every replica shares one store (#1066). Without it,
 // everything below runs exactly as it always has.
 const shared = sharedStoreUrl() !== null;
+// /api/ready answers 503 until the admin boot below is done (shared mode
+// has its own boot state).
+if (!shared) setLocalBootState("starting");
 
 async function loadAdmin(): Promise<void> {
+  // The desktop app has no admin who could repair the files.
+  if (!IS_DESKTOP_BUILD) await waitForReadableAdminConfig();
   await configManager.load();
   await initAdminPassword();
 }
@@ -59,14 +71,28 @@ async function bootShared(): Promise<void> {
   if (bootState() !== "ready") throw new Error(`shared store boot ended in state ${bootState()}`);
 }
 
-// Initialize admin config and password bootstrap. Migration runs first so
-// existing v1 layouts are split before anything reads admin.json (with a
-// shared store: before they are imported).
-migrateLegacyAdminLayout()
-  .then(() => migratePolicyUnifiedMailbox())
+// Initialize admin config and password bootstrap.
+Promise.resolve()
   .then(() => (exportOnly ? exportAndExit() : shared ? bootShared() : loadAdmin()))
   .then(async () => {
     logger.info("Admin dashboard initialized");
+    // With the signing keys in the data dir or the shared store, installed
+    // plugin bundles without a signature (installs from 1.10.0 to 1.14.2) are
+    // signed once, at the first start of this version, and with each new
+    // hybrid (ML-DSA-65 + Ed25519) key once
+    // (lib/admin/plugin-signature-backfill.ts). With a key from a *_FILE
+    // variable, never. Nothing to do, no key made and nothing logged while no
+    // plugin is installed.
+    void import("./lib/admin/plugin-signature-backfill")
+      .then(({ signInstalledBundles }) => signInstalledBundles())
+      .then((signed) => { if (signed && signed.ed25519 + signed.hybrid > 0) logger.info("Signed installed plugin bundles once", { ...signed }); })
+      .catch((err) => {
+        const error = errorMessage(err);
+        // Neither a busy registry nor a store outage says anything about the plugins: the pass runs again at the next start.
+        if ((err as { code?: unknown } | null)?.code === "registry-busy") logger.warn("Another instance was changing the plugins at start, twice; installed plugins are checked for signatures at the next start", { error });
+        else if ((err as Error | null)?.name === "StoreUnavailableError") logger.warn("The shared store is unavailable at start; installed plugins are checked for signatures at the next start", { error });
+        else logger.warn("Could not sign installed plugin bundles; plugins without a valid signature are refused until they are installed again", { error });
+      });
     // Errors routes catch and log, and errors Next reports (instrumentation.ts),
     // go to the error tracker when one is configured. Off otherwise.
     // https://bulwarkmail.org/docs/deployment/monitoring
@@ -82,7 +108,7 @@ migrateLegacyAdminLayout()
           );
         }
       } catch (err) {
-        logger.warn("Failed to generate a session secret", { error: err instanceof Error ? err.message : String(err) });
+        logger.warn("Failed to generate a session secret", { error: errorMessage(err) });
       }
     }
     // If we're in bootstrap state (no JMAP_SERVER_URL env and no
@@ -108,9 +134,10 @@ migrateLegacyAdminLayout()
           ]) logger.info(line);
         }
       } catch (err) {
-        logger.warn("Failed to issue setup token", { error: err instanceof Error ? err.message : String(err) });
+        logger.warn("Failed to issue setup token", { error: errorMessage(err) });
       }
     }
+    if (!shared) setLocalBootState("done");
   })
   .then(async () => {
     // Anonymous telemetry, off by default. Admins turn it on in the admin UI
@@ -126,18 +153,34 @@ migrateLegacyAdminLayout()
     // BULWARK_UPDATE_CHECK=off or override the endpoint with
     // BULWARK_UPDATE_CHECK_URL.
     const versionCheck = await import("./lib/version-check");
+    // Daily exchange with the licence server, only while a licence is
+    // installed: renewal and the usage report. Off with
+    // BULWARK_LICENSE_SYNC=off. See https://bulwarkmail.org/docs/licensing
+    const license = await import("./lib/license");
     // All run on one replica of the deployment, the scheduler leader
     // (#1066); a single instance always leads.
-    const { startSchedulerLeader } = await import("./lib/scheduler-leader");
+    const { startSchedulerLeader, stopSchedulerLeader } = await import("./lib/scheduler-leader");
     await startSchedulerLeader([
       { name: "telemetry", start: startScheduler, stop: stopScheduler },
       { name: "telemetry-errors", start: instantErrors.startInstantErrors, stop: instantErrors.stopInstantErrors },
       { name: "version-check", start: versionCheck.startScheduler, stop: versionCheck.stopScheduler },
+      // A desktop app is one person's mail client, not a server someone licenses.
+      ...(process.env.NEXT_PUBLIC_BULWARK_DESKTOP === "1"
+        ? []
+        : [{ name: "license", start: license.startScheduler, stop: license.stopScheduler }]),
     ]);
+    // On SIGTERM (an update swapping the container, a rollout) the jobs stop
+    // and the lease goes to another replica; Next's own handler still exits.
+    const { stopOnTerminate } = await import("./lib/server/stop-on-terminate");
+    stopOnTerminate(() => {
+      logger.info("Stopping scheduled jobs for shutdown");
+      return stopSchedulerLeader();
+    });
     if (process.env.NEXT_PUBLIC_BULWARK_DESKTOP === "1") {
       (await import("./lib/desktop/server-links")).installDesktopServerLinks();
     }
   })
   .catch((err) => {
-    logger.warn("Admin dashboard init skipped", { error: err instanceof Error ? err.message : String(err) });
+    logger.warn("Admin dashboard init skipped", { error: errorMessage(err) });
+    if (!shared && localBootState() === "starting") setLocalBootState("failed");
   });

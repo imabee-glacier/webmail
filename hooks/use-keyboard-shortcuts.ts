@@ -2,7 +2,7 @@
 
 import { useEffect, useCallback, useRef } from "react";
 import { Email } from "@/lib/jmap/types";
-import { isActivatableEventTarget, isAppShortcutBlocked, isEventInside, isSingleCharacterKey } from "@/lib/keyboard";
+import { isActivatableEventTarget, isAppShortcutBlocked, isEventInside, isSingleCharacterKey, shortcutKey } from "@/lib/keyboard";
 import { keyboardHooks } from "@/lib/plugin-hooks";
 
 export interface KeyboardShortcutHandlers {
@@ -13,6 +13,8 @@ export interface KeyboardShortcutHandlers {
   onCloseEmail?: () => void;
   /** `n`: open the next unread message below the current one (#514). */
   onNextUnread?: () => void;
+  /** `Space` / `Shift + Space`: page down / page up in the reading pane (#2154). */
+  onPageMessage?: (direction: 1 | -1) => void;
 
   // Email actions
   onReply?: () => void;
@@ -74,38 +76,15 @@ export interface UseKeyboardShortcutsOptions {
    */
   singleKeyShortcuts?: boolean;
   /**
-   * Where the arrow keys move the selection: only while the focus is in the
-   * message list, so they still scroll the reading pane or move a resize
-   * handle elsewhere on the page.
+   * Where the arrow keys and Ctrl/Cmd+A act: only while the focus is in the
+   * message list, so elsewhere they still scroll the reading pane, move a
+   * resize handle or select the page's text.
    */
   listSelector?: string;
   emails: Email[];
   selectedEmailId?: string;
   selectionCount?: number;
   handlers: KeyboardShortcutHandlers;
-}
-
-// Shortcuts must fire regardless of the active keyboard layout (e.g. Cyrillic,
-// Greek). Derive the key from the PHYSICAL key (event.code) instead of the
-// layout-dependent event.key: letters from KeyA..KeyZ, and the symbol shortcuts
-// (/, ?, #, !) from their US-QWERTY positions so they stay reachable on non-Latin
-// layouts. Arrows/Enter/Escape keep event.key, which is already layout-neutral.
-function physicalShortcutKey(event: KeyboardEvent): string {
-  const code = event.code;
-  if (code && code.length === 4 && code.startsWith("Key")) {
-    return code.charAt(3).toLowerCase();
-  }
-  switch (code) {
-    case "Slash":
-      return event.shiftKey ? "?" : "/";
-    case "Digit1":
-      if (event.shiftKey) return "!";
-      break;
-    case "Digit3":
-      if (event.shiftKey) return "#";
-      break;
-  }
-  return event.key.toLowerCase();
 }
 
 export function useKeyboardShortcuts({
@@ -147,7 +126,7 @@ export function useKeyboardShortcuts({
       if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !isEventInside(event, listSelector)) return;
 
       const h = handlersRef.current;
-      const key = physicalShortcutKey(event);
+      const key = shortcutKey(event);
       const keyName = `${event.ctrlKey || event.metaKey ? "mod+" : ""}${event.shiftKey && key.length === 1 && /[a-z]/.test(key) ? "shift+" : ""}${key}`;
       // Runs a shortcut's action. Plugins may stop it first (onBeforeShortcut)
       // and hear about it after; with no plugin listening it runs at once.
@@ -170,9 +149,10 @@ export function useKeyboardShortcuts({
       if (event.ctrlKey || event.metaKey) {
         switch (key) {
           case "a":
-            // Ctrl/Cmd + A: Select all. With nothing to select here (a Pro
-            // message tab) it stays the browser's select-all.
-            if (!h.onSelectAll) return;
+            // Ctrl/Cmd + A: Select all, from the message list only. With
+            // nothing to select here (a Pro message tab), or from the reading
+            // pane, it stays the browser's select-all (#1993).
+            if (!h.onSelectAll || !isEventInside(event, listSelector)) return;
             event.preventDefault();
             run("select-all", h.onSelectAll);
             return;
@@ -284,6 +264,7 @@ export function useKeyboardShortcuts({
           break;
 
         case "#":
+        case "d":
         case "delete":
         case "backspace":
           if (hasBatchTarget) {
@@ -364,6 +345,17 @@ export function useKeyboardShortcuts({
           if (!event.shiftKey && h.onNextUnread) {
             event.preventDefault();
             run("next-unread", h.onNextUnread);
+          }
+          break;
+
+        // Reading pane paging: Space / Shift+Space (#2154)
+        case " ":
+          if (isActivatableEventTarget(event)) break;
+          if (selectedEmailId && h.onPageMessage) {
+            event.preventDefault();
+            const page = h.onPageMessage;
+            const direction: 1 | -1 = event.shiftKey ? -1 : 1;
+            run(direction === 1 ? "page-down-message" : "page-up-message", () => page(direction));
           }
           break;
       }

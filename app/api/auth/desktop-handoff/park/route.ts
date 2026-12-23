@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { logger } from '@/lib/logger';
+import { loggableError } from '@/lib/oauth/answer-summary';
 import { configManager } from '@/lib/admin/config-manager';
+import { getPasswordLoginScope } from '@/lib/oauth/tokens';
 import { loginClientAddress } from '@/lib/auth/client-address';
 import { resolveDesktopHandoffServer } from '@/lib/auth/desktop-handoff-server';
 import { isHandoffCodeChallenge, reserveDesktopHandoffPark, stashHandoff } from '@/lib/auth/handoff-store';
@@ -11,6 +13,7 @@ import { JmapAuthVerificationError, verifyJmapAuth } from '@/lib/auth/verify-jma
 import { DEFAULT_CLIENT_ID } from '@/lib/oauth/token-exchange';
 import { readFileEnv } from '@/lib/read-file-env';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
+import { readJsonBody } from '@/lib/api/json-body';
 
 // The desktop app's "Sign in with your browser", on the browser's side, after the user
 // said yes. /check tested the password; until now it has only been in the page. It goes
@@ -38,7 +41,7 @@ export async function POST(request: NextRequest) {
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
   try {
-    const body = await request.json().catch(() => null);
+    const body = await readJsonBody(request);
     const challenge = body?.code_challenge;
     const state = typeof body?.state === 'string' ? body.state : '';
     const totp = typeof body?.totp === 'string' && body.totp ? body.totp : undefined;
@@ -85,6 +88,7 @@ export async function POST(request: NextRequest) {
       trusted,
       clientIp,
       registerUnknownClient: !configuredClientId,
+      scope: configuredClientId ? getPasswordLoginScope() : undefined,
     });
 
     let parked: Parameters<typeof stashHandoff>[0];
@@ -107,6 +111,9 @@ export async function POST(request: NextRequest) {
     } else if (login.error === 'totp_required') {
       await refundLogin();
       return answer('totp_required', 401);
+    } else if (login.error === 'server_too_old') {
+      await refundLogin();
+      return answer('server_too_old', 409);
     } else if (totp) {
       await refundLogin();
       return answer('login_failed', 502);
@@ -130,7 +137,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ code }, { headers: NO_STORE });
   } catch (error) {
     if (isStoreUnavailable(error)) return storeUnavailableResponse(NO_STORE);
-    logger.error('Desktop hand-off park error', { error: error instanceof Error ? error.message : 'Unknown error' });
+    logger.error('Desktop hand-off park error', { error: loggableError(error) });
     return answer('Internal server error', 500);
   }
 }

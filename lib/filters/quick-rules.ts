@@ -1,6 +1,7 @@
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import type { FilterAction, FilterCondition, FilterRule } from '@/lib/jmap/sieve-types';
 import { hasPeriod } from '@/lib/sieve/period';
+import { singleLine } from '@/lib/sieve/strings';
 
 /**
  * Rules made from a message: "Always move messages from Anna to…", "Block
@@ -36,6 +37,8 @@ export interface QuickRuleSubject {
   domain: string | null;
   /** The one List-Id every message carries. */
   listId: string | null;
+  /** True when a source message was kept out of Junk only via address-book / trusted-reply override (#2076). */
+  includeSpam?: boolean;
 }
 
 export type Translate = (key: string, values?: Record<string, string | number>) => string;
@@ -124,6 +127,22 @@ export function headerValue(headers: Email['headers'], name: string): string | s
     if (key.toLowerCase() === wanted) return value;
   }
   return undefined;
+}
+
+const SPAM_BYPASS_REASON = /\breason\s*=\s*(?:card-exists|trusted-reply)\b/i;
+
+/**
+ * True when an `X-Spam-Status` header indicates Stalwart kept a spam-scoring
+ * message out of Junk because the sender is in the address book (`card-exists`)
+ * or answers the user's own mail (`trusted-reply`). Sieve runs before that
+ * override, so move/copy rules must set `includeSpam` to file such mail (#2076).
+ */
+export function isSpamBypassedStatus(raw: unknown): boolean {
+  const values = Array.isArray(raw) ? raw : [raw];
+  return values.some((value) => {
+    const line = unfoldHeader(value);
+    return !!line && SPAM_BYPASS_REASON.test(line);
+  });
 }
 
 const SUBJECT_PREFIX = /^\s*(?:re|fwd?|aw|wg)\s*(?:\[\d+\])?\s*:\s*/i;
@@ -216,10 +235,12 @@ export function buildPresetRule(
 ): FilterRule {
   const sender = senderNameFor(subject.senders, t);
   const base = { id, enabled: true, matchType: 'all' as const, stopProcessing: true };
+  const spamOpt = subject.includeSpam ? { includeSpam: true as const } : {};
   switch (preset.kind) {
     case 'move_sender':
       return {
         ...base,
+        ...spamOpt,
         name: t('quick_rule_names.move_sender', { sender, folder: preset.mailbox.name }),
         conditions: [senderCondition(subject.senders)],
         actions: [moveAction(preset.mailbox)],
@@ -227,6 +248,7 @@ export function buildPresetRule(
     case 'move_domain':
       return {
         ...base,
+        ...spamOpt,
         name: t('quick_rule_names.move_domain', { domain: subject.domain ?? '', folder: preset.mailbox.name }),
         conditions: [domainCondition(subject.domain ?? '')],
         actions: [moveAction(preset.mailbox)],
@@ -234,6 +256,7 @@ export function buildPresetRule(
     case 'move_list':
       return {
         ...base,
+        ...spamOpt,
         name: t('quick_rule_names.move_list', { list: subject.listId ?? '', folder: preset.mailbox.name }),
         conditions: [listIdCondition(subject.listId ?? '')],
         actions: [moveAction(preset.mailbox)],
@@ -268,7 +291,12 @@ export function buildPresetRule(
  * The rule "Create rule…" opens with: From = the senders, one Move with no
  * folder chosen yet, stop after it.
  */
-export function buildPrefillRule(subject: QuickRuleSubject, t: Translate, id: string): FilterRule {
+export function buildPrefillRule(
+  subject: QuickRuleSubject,
+  t: Translate,
+  id: string,
+  options: { fromSpam?: boolean } = {},
+): FilterRule {
   const hasSenders = subject.senders.length > 0;
   return {
     id,
@@ -280,11 +308,58 @@ export function buildPrefillRule(subject: QuickRuleSubject, t: Translate, id: st
     conditions: hasSenders ? [senderCondition(subject.senders)] : [],
     actions: [{ type: 'move', value: '' }],
     stopProcessing: true,
+    ...(options.fromSpam || subject.includeSpam ? { includeSpam: true } : {}),
   };
 }
 
 export function isBulwarkRule(rule: FilterRule): boolean {
   return !rule.origin || rule.origin === 'bulwark';
+}
+
+/**
+ * Whether another sender can go into the rule so that it then also matches
+ * that sender's mail: the rule has a list of exact senders to extend, or a
+ * From condition can be added as one more alternative. A rule that needs
+ * all of several conditions can't take one, since a From condition added
+ * there would narrow it to that sender's mail instead.
+ */
+export function takesSenders(rule: FilterRule): boolean {
+  if (rule.conditions.some(isSenderCondition)) return true;
+  return rule.conditions.length > 0 && (rule.matchType === 'any' || rule.conditions.length === 1);
+}
+
+/**
+ * Add one or more senders to a rule without changing what it does for the
+ * mail it matched before. An exact From-address condition is extended as an
+ * OR-list; without one, a From condition is added as an alternative (a rule
+ * with a single condition becomes "any", which means the same for that
+ * condition). A rule that can't take senders (takesSenders) stays as it is.
+ */
+export function addSendersToRule(
+  rule: FilterRule,
+  senders: RuleSender[],
+): { rule: FilterRule; added: string[] } {
+  const addresses = [...new Set(senders
+    .map(sender => normalizeAddress(sender.email))
+    .filter(address => address.includes('@')))];
+  if (addresses.length === 0 || !takesSenders(rule)) return { rule, added: [] };
+
+  const known = new Set(rule.conditions.filter(isSenderCondition)
+    .flatMap(condition => valueList(condition.value))
+    .map(address => address.toLowerCase()));
+  const added = addresses.filter(address => !known.has(address));
+  if (added.length === 0) return { rule, added };
+
+  const existingIndex = rule.conditions.findIndex(isSenderCondition);
+  const value = (values: string[]) => values.length === 1 ? values[0] : values;
+  const conditions = [...rule.conditions];
+  if (existingIndex >= 0) {
+    const existing = valueList(conditions[existingIndex].value);
+    conditions[existingIndex] = { ...conditions[existingIndex], value: value([...existing, ...added]) };
+    return { rule: { ...rule, conditions }, added };
+  }
+  conditions.push({ field: 'from', comparator: 'address_is', value: value(added) });
+  return { rule: { ...rule, matchType: 'any', conditions }, added };
 }
 
 /**
@@ -383,11 +458,15 @@ export function applyQuickRule(rules: FilterRule[], candidate: FilterRule): Quic
     known.add(key);
     added.push(value);
   }
-  if (added.length === 0) return { kind: 'covered', rule: target };
+  const enableSpam = !!candidate.includeSpam && !target.includeSpam;
+  if (added.length === 0 && !enableSpam) return { kind: 'covered', rule: target };
 
   const merged: FilterRule = {
     ...target,
-    conditions: [{ ...target.conditions[0], value: [...existing, ...added] }],
+    conditions: added.length > 0
+      ? [{ ...target.conditions[0], value: [...existing, ...added] }]
+      : target.conditions,
+    ...(enableSpam ? { includeSpam: true } : {}),
   };
   return {
     kind: 'merged',
@@ -395,7 +474,9 @@ export function applyQuickRule(rules: FilterRule[], candidate: FilterRule): Quic
     rule: merged,
     added: {
       ...merged,
-      conditions: [{ ...merged.conditions[0], value: added.length === 1 ? added[0] : added }],
+      conditions: added.length > 0
+        ? [{ ...merged.conditions[0], value: added.length === 1 ? added[0] : added }]
+        : [{ ...merged.conditions[0], value: condition.value }],
     },
   };
 }
@@ -404,8 +485,6 @@ export function applyQuickRule(rules: FilterRule[], candidate: FilterRule): Quic
 export interface RuleAccountInfo {
   /** Identifies the login + JMAP account, so a selection can be compared. */
   key: string;
-  /** A shared or group account: its filters are not the user's to set. */
-  shared: boolean;
   supportsSieve: boolean;
 }
 
@@ -421,7 +500,7 @@ export function rulesMenuAvailability(accounts: Array<RuleAccountInfo | null>): 
   const known = accounts as RuleAccountInfo[];
   if (new Set(known.map(a => a.key)).size > 1) return 'cross_account';
   const [account] = known;
-  if (account.shared || !account.supportsSieve) return 'hidden';
+  if (!account.supportsSieve) return 'hidden';
   return 'available';
 }
 
@@ -482,7 +561,9 @@ export function buildSuggestions(
     }
   }
 
-  const topic = stripSubjectPrefixes(anchor.subject);
+  // A subject can carry line breaks (an encoded word may hold any byte); the
+  // header the rule compares with has none.
+  const topic = stripSubjectPrefixes(singleLine(anchor.subject ?? ''));
   if (topic) {
     suggestions.push({
       id: 'subject',

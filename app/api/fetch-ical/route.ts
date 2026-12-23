@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
 import { getStalwartCredentials, type StalwartCredentials } from '@/lib/stalwart/credentials';
-import { DisallowedUrlError, fetchPublicUrl, type PublicFetchResponse } from '@/lib/security/url-guard';
+import { DisallowedUrlError, fetchPublicUrl, isAllowedPrivateUrl, type PublicFetchResponse } from '@/lib/security/url-guard';
 import { readBodyCapped } from '@/lib/security/capped-body';
 import { configManager } from '@/lib/admin/config-manager';
 import { feedForSubject, intranetFeedHost } from '@/lib/admin/company-feeds';
 import { companyFeedCache, type FeedResult } from '@/lib/admin/company-feed-cache';
 import type { CompanyFeed } from '@/lib/admin/organisation-policy';
 import { serverPolicySubject } from '@/lib/admin/server-policy-subject';
+import { notAuthenticated } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
 
 const DEFAULT_MAX_BYTES = 25 * 1024 * 1024; // 25MB
 // Base budget for a default-sized feed; scaled up with the configured cap so a
@@ -63,11 +65,19 @@ type FetchOutcome =
  * `fetchPublicUrl`, which validates the resolved address inside the socket
  * lookup so a rebinding DNS server cannot steer the connection at an
  * internal host (GHSA-24w9-8r42-8jwm). `allowPrivateHost` lifts that for the
- * one hostname of a company calendar the admin entered (an intranet host).
+ * one hostname of a company calendar the admin entered (an intranet host);
+ * `allowedPrivateUrls` lifts it for exact origins the admin configured through
+ * ICAL_ALLOWED_LOCAL_ORIGINS, which any signed-in user may use.
  */
 async function fetchIcal(
   url: string,
-  options: { allowPrivateHost?: string; etag?: string | null; lastModified?: string | null; requireCalendar?: boolean } = {},
+  options: {
+    allowPrivateHost?: string;
+    allowedPrivateUrls?: readonly string[];
+    etag?: string | null;
+    lastModified?: string | null;
+    requireCalendar?: boolean;
+  } = {},
 ): Promise<FetchOutcome> {
   const fail = (error: string, status: number): FetchOutcome => ({ kind: 'error', response: NextResponse.json({ error }, { status }) });
   const extracted = extractBasicAuth(url);
@@ -99,9 +109,17 @@ async function fetchIcal(
       try {
         const init = { signal: controller.signal, headers };
         // The intranet exception holds for the admin's own address only, not
-        // for a redirect to another port or host.
-        response = options.allowPrivateHost && new URL(currentUrl).origin === originalOrigin
-          ? await fetchPublicUrl(currentUrl, init, { allowPrivateHost: options.allowPrivateHost })
+        // for a redirect to another port or host. Private URL exceptions are
+        // exact origins: they cover a redirect only to another listed origin.
+        const fetchOptions: NonNullable<Parameters<typeof fetchPublicUrl>[2]> = {};
+        if (options.allowPrivateHost && new URL(currentUrl).origin === originalOrigin) {
+          fetchOptions.allowPrivateHost = options.allowPrivateHost;
+        }
+        if (options.allowedPrivateUrls?.length) {
+          fetchOptions.allowedPrivateUrls = options.allowedPrivateUrls;
+        }
+        response = Object.keys(fetchOptions).length
+          ? await fetchPublicUrl(currentUrl, init, fetchOptions)
           : await fetchPublicUrl(currentUrl, init);
       } catch (error) {
         if (error instanceof DisallowedUrlError) {
@@ -141,7 +159,10 @@ async function fetchIcal(
     if (!buffer) {
       return { kind: 'error', response: tooLarge(maxResponseSize) };
     }
-    if (options.requireCalendar && !looksLikeCalendar(buffer)) {
+    // Every signed-in user may fetch from a listed origin, so it hands back
+    // calendars only, not whatever else that server has on other paths.
+    const listedOrigin = isAllowedPrivateUrl(currentUrl, options.allowedPrivateUrls);
+    if ((options.requireCalendar || listedOrigin) && !looksLikeCalendar(buffer)) {
       return fail('The address did not answer with a calendar', 502);
     }
     return { kind: 'ok', buffer, etag: response.headers.get('etag'), lastModified: response.headers.get('last-modified') };
@@ -238,16 +259,10 @@ export async function POST(request: NextRequest) {
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
   const creds = await getStalwartCredentials(request);
-  if (!creds) {
-    return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
-  }
+  if (!creds) return notAuthenticated();
 
-  let body: { url?: string; feedId?: unknown };
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
-  }
+  const body: { url?: string; feedId?: unknown } = await readJsonBody(request);
+  if (body === undefined) return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
 
   if (body && body.feedId !== undefined) {
     if (typeof body.feedId !== 'string' || !body.feedId) {
@@ -262,7 +277,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'URL is required' }, { status: 400 });
   }
 
-  const outcome = await fetchIcal(url);
+  // The admin configures these exact origins for the deployment; every
+  // signed-in mailbox user may use them. Without the setting, only public URLs
+  // are fetched.
+  const allowedPrivateUrls = (process.env.ICAL_ALLOWED_LOCAL_ORIGINS ?? '')
+    .split(',').map((entry) => entry.trim()).filter(Boolean);
+
+  const outcome = await fetchIcal(url, { allowedPrivateUrls });
   if (outcome.kind === 'ok') return icalResponse(outcome.buffer);
   if (outcome.kind === 'error') return outcome.response;
   return NextResponse.json({ error: 'Failed to fetch calendar' }, { status: 502 });

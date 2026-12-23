@@ -1,7 +1,7 @@
-import type { Mailbox } from '@/lib/jmap/types';
+import { DEFAULT_MAILBOX_RIGHTS, type Mailbox } from '@/lib/jmap/types';
 
-const RIGHTS_SYSTEM = { mayReadItems: true, mayAddItems: true, mayRemoveItems: true, maySetSeen: true, maySetKeywords: true, mayCreateChild: true, mayRename: false, mayDelete: false, maySubmit: true };
-const RIGHTS_CUSTOM = { ...RIGHTS_SYSTEM, mayRename: true, mayDelete: true };
+const RIGHTS_SYSTEM = { ...DEFAULT_MAILBOX_RIGHTS, mayRename: false, mayDelete: false };
+const RIGHTS_CUSTOM = { ...DEFAULT_MAILBOX_RIGHTS };
 
 // Counts are left at zero here; DemoJMAPClient recomputes them from the mail
 // when it starts, so they can never drift from the fixtures.
@@ -58,6 +58,8 @@ export const SMB = {
   inbox: 'demo-support-inbox',
   sent: 'demo-support-sent',
   resolved: 'demo-support-resolved',
+  // Where the team's notes live (fixtures/team-notes.ts); Bulwark never lists it.
+  notes: 'demo-support-team-notes',
 } as const;
 
 export function createDemoSupportMailboxes(): Mailbox[] {
@@ -65,6 +67,7 @@ export function createDemoSupportMailboxes(): Mailbox[] {
     system(SMB.inbox, 'Inbox', 'inbox', 1),
     system(SMB.sent, 'Sent', 'sent', 2),
     custom(SMB.resolved, 'Resolved', 10),
+    { ...custom(SMB.notes, 'Team notes', 90), isSubscribed: false },
   ];
 }
 

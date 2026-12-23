@@ -47,9 +47,33 @@ describe('EventCard', () => {
   it.each(['chip', 'span', 'block'] as const)('strikes through an occurrence the user declined (%s)', (variant) => {
     render(<EventCard event={makeOccurrence('a', 'declined')} variant={variant} currentUserEmails={me} />);
     const card = screen.getByRole('button');
-    expect(card.style.boxShadow).toContain('inset 0 0 0 1px');
+    expect(card.style.boxShadow).toContain('inset');
+    expect(card.style.boxShadow).toMatch(/\b0(?:px)? 0(?:px)? 0(?:px)? 1px\b/);
     expect(card.getAttribute('aria-label')).toMatch(/, participants\.declined$/);
     expect(screen.getByText('Standup a')).toHaveClass('line-through');
+  });
+
+  // #2000: a padlock or crossed-out eye after the title of a block or chip, none
+  // in the month view's chips; every variant names it.
+  it.each([
+    ['block', 'private', 'with an icon after its title'],
+    ['chip', 'secret', 'with an icon after its title'],
+    ['span', 'private', 'with no icon'],
+  ] as const)('names a %s event that is %s, %s', (variant, privacy, shape) => {
+    const event = { ...makeOccurrence('a', 'accepted'), privacy } as CalendarEvent;
+    render(<EventCard event={event} variant={variant} currentUserEmails={me} />);
+    const label = `form.visibility_${privacy}`;
+    expect(screen.getByRole('button').getAttribute('aria-label')).toContain(`, ${label}`);
+    const icon = document.querySelector(`[data-event-privacy="${privacy}"]`);
+    expect(icon !== null).toBe(shape !== 'with no icon');
+    if (icon) expect(icon.previousElementSibling).toHaveTextContent('Standup a');
+  });
+
+  it('names nothing for a public event', () => {
+    const event = { ...makeOccurrence('a', 'accepted'), privacy: 'public' } as CalendarEvent;
+    render(<EventCard event={event} variant="block" currentUserEmails={me} />);
+    expect(screen.getByRole('button').getAttribute('aria-label')).not.toContain('visibility');
+    expect(document.querySelector('[data-event-privacy]')).toBeNull();
   });
 
   it('leaves accepted and unanswered occurrences alone', () => {
@@ -118,7 +142,8 @@ describe('EventCard fill', () => {
       render(<EventCard event={makeOccurrence('a', 'declined')} calendar={calendar} variant="block" currentUserEmails={me} />);
       const card = screen.getByRole('button');
       expect(card).not.toHaveClass('start-bar');
-      expect(card.style.boxShadow).toContain('inset 0 0 0 1px');
+      expect(card.style.boxShadow).toContain('inset');
+    expect(card.style.boxShadow).toMatch(/\b0(?:px)? 0(?:px)? 0(?:px)? 1px\b/);
     });
   });
 });

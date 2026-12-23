@@ -31,14 +31,19 @@ vi.mock('@/components/email/email-viewer', () => ({
     </div>
   ),
 }));
+const sendOutcome = vi.hoisted(() => ({ current: null as Promise<unknown> | null }));
 vi.mock('@/components/email/email-composer', () => ({
   EmailComposer: ({ onSend, onDiscardDraft }: {
-    onSend?: (data: unknown) => Promise<void>;
+    onSend?: (data: unknown) => Promise<unknown>;
     onDiscardDraft?: (id: string, draft?: { accountId?: string; localAccountId?: string }) => void;
   }) => (
     <div>
       <button onClick={() => { void onSend?.({ to: ['c@example.org'], cc: [], bcc: [], subject: 'Re: GRP one', body: 'Hi' }); }}>
         stub send
+      </button>
+      {/* From an identity of login B, which has no client. */}
+      <button onClick={() => { sendOutcome.current = onSend?.({ to: ['c@example.org'], cc: [], bcc: [], subject: 'Re: GRP one', body: 'Hi', identityId: 'b', fromEmail: 'b@example.org', localAccountId: 'login-b' }) ?? null; }}>
+        stub send as b
       </button>
       {/* A draft login B saved in its own account `cg`. */}
       <button onClick={() => onDiscardDraft?.('maaaaad', { accountId: 'cg', localAccountId: 'login-b' })}>stub discard</button>
@@ -107,6 +112,8 @@ beforeEach(() => {
     getAccountId: () => 'cf', getUsername: () => 'a@example.org',
     getSieveAccountId: () => null, hasDelayedSend: () => false, getSession: () => null,
     getMailboxes: vi.fn().mockResolvedValue(folders),
+    // The reader reads the body of a message selected without one: the listed row, as this server has it.
+    getEmail: vi.fn(async (id: string) => { const listed = useEmailStore.getState().emails.find((e) => e.id === id); return listed ? { ...listed, bodyValues: {} } : null; }),
   };
   useAuthStore.setState({
     isAuthenticated: true, isLoading: false, client: client as never, activeAccountId: 'login-a', identities: [],
@@ -119,7 +126,7 @@ beforeEach(() => {
   useEmailStore.setState({
     emails: [groupMessage], selectedEmail: groupMessage, selectedMailbox: '', selectedKeyword: 'red', mailboxes: folders,
     viewingAccountId: null, accountMailboxes: {}, isUnifiedView: false, unifiedRole: null,
-    isScheduledView: false, isLoadingEmail: false, isLoading: false, searchQuery: '',
+    isScheduledView: false, isLoadingEmail: false, isLoading: false, error: null, searchQuery: '',
     searchFilters: { ...DEFAULT_SEARCH_FILTERS }, searchMailboxId: '',
     selectedEmailKeys: new Set(),
     fetchMailboxes: vi.fn().mockResolvedValue(undefined), fetchEmails: vi.fn().mockResolvedValue(undefined),
@@ -135,8 +142,9 @@ afterEach(() => {
 
 describe('a reply to a message of the group\'s Inbox', () => {
   it('flags the group\'s message as answered after the own Inbox, with its own message of that id, was opened', async () => {
-    const setKeyword = vi.fn().mockResolvedValue(undefined);
-    client.setKeyword = setKeyword;
+    // $answered goes with $seen in one Email/set (#1756).
+    const batchUpdateKeywords = vi.fn().mockResolvedValue(undefined);
+    client.batchUpdateKeywords = batchUpdateKeywords;
     const sendEmail = vi.fn().mockResolvedValue({ scheduled: false });
     const unstamped = { ...groupMessage, sourceClientAccountId: undefined, sourceAccountId: undefined } as Email;
     useEmailStore.setState({ selectedMailbox: 'ce:a', selectedKeyword: null, emails: [unstamped], selectedEmail: unstamped, sendEmail } as never);
@@ -149,8 +157,26 @@ describe('a reply to a message of the group\'s Inbox', () => {
     act(() => { useEmailStore.setState({ selectedMailbox: 'a', emails: [ownMessage], selectedEmail: null } as never); });
     fireEvent.click(send);
 
-    await waitFor(() => expect(setKeyword).toHaveBeenCalled());
-    expect(setKeyword).toHaveBeenCalledWith('eaaaaab', '$answered', 'ce');
+    await waitFor(() => expect(batchUpdateKeywords).toHaveBeenCalled());
+    expect(batchUpdateKeywords).toHaveBeenCalledWith(['eaaaaab'], { 'keywords/$answered': true, 'keywords/$seen': true }, 'ce');
+  });
+});
+
+describe('a send from the identity of a login that has no client', () => {
+  it('sends nothing through the active login, keeps the composer and says why', async () => {
+    const sendEmail = vi.fn().mockResolvedValue({ scheduled: false });
+    useEmailStore.setState({ sendEmail } as never);
+    sendOutcome.current = null;
+
+    render(<MailApp />);
+    fireEvent.click(await screen.findByText('stub reply', {}, { timeout: 5000 }));
+    fireEvent.click(await screen.findByText('stub send as b', {}, { timeout: 5000 }));
+
+    await waitFor(() => expect(sendOutcome.current).not.toBeNull());
+    await expect(sendOutcome.current).resolves.toBe(false);
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(useToastStore.getState().toasts.map(t => t.title)).toContain('notifications.error_sending');
+    expect(screen.getByText('stub send as b')).toBeTruthy();
   });
 });
 
@@ -275,7 +301,8 @@ describe('shared message deep link from the personal Inbox (#1491)', () => {
       // Fetched without opening: it opens with its conversation, in the reading pane.
       await waitFor(() => expect(fetchContent).toHaveBeenCalledWith(client, 'eaaaaab', 'ce', { select: false }));
       await waitFor(() => expect(useEmailStore.getState().selectedMailbox).toBe('ce:a'));
-      expect(fetchEmails).toHaveBeenCalledWith(client, 'ce:a', { background: true });
+      // Selected first, its list loading after under the list's loading state.
+      expect(fetchEmails).toHaveBeenCalledWith(client, 'ce:a');
       expect(useEmailStore.getState().selectedEmail?.subject).toBe('GRP one');
     } finally {
       mounted.unmount();

@@ -1,6 +1,6 @@
 import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const nav = vi.hoisted(() => ({ pathname: '/', push: vi.fn() }));
 
@@ -42,6 +42,16 @@ function CalendarApp({ newEvent = () => {}, todayVisible = true }: { newEvent?: 
   return null;
 }
 
+// The palette's code loads the first time it opens (lazyComponent). Open it
+// once up front, so every test below finds it drawn as soon as it opens.
+beforeAll(async () => {
+  useAuthStore.setState({ isAuthenticated: true, client: null } as never);
+  const view = render(<CommandPaletteHost />);
+  pressCtrlK();
+  await screen.findByRole('dialog', undefined, { timeout: 10_000 });
+  view.unmount();
+}, 15_000);
+
 beforeEach(() => {
   nav.pathname = '/calendar';
   nav.push.mockClear();
@@ -52,19 +62,20 @@ beforeEach(() => {
 });
 
 describe('commands an app registers', () => {
-  it('are listed above the global ones while the app is mounted, and go when it unmounts', () => {
+  it("lead the actions outside Mail while the app is mounted, and go when it unmounts", () => {
     const { rerender } = render(<><CalendarApp /><CommandPaletteHost /></>);
     pressCtrlK();
     const ids = optionIds();
-    expect(ids.slice(0, 2)).toEqual(['app:Calendar:new-event', 'app:Calendar:today']);
-    expect(ids.indexOf('app:Calendar:today')).toBeLessThan(ids.indexOf('go-mail'));
-    expect(screen.getByText('Calendar')).toBeInTheDocument();
+    expect(ids.slice(0, 5)).toEqual(['app:Calendar:new-event', 'app:Calendar:today', 'compose', 'search', 'search-everything']);
+    expect(ids.indexOf('search-everything')).toBeLessThan(ids.indexOf('go-mail'));
+    // One Actions heading over the app's and the global actions.
+    expect(screen.getAllByText('group_actions')).toHaveLength(1);
     act(() => { fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' }); });
 
     rerender(<CommandPaletteHost />);
     pressCtrlK();
     expect(optionIds()).not.toContain('app:Calendar:new-event');
-    expect(screen.queryByText('Calendar')).toBeNull();
+    expect(optionIds()[0]).toBe('compose');
   });
 
   it('are found by label and keywords and run from the palette', () => {
@@ -91,6 +102,55 @@ describe('commands an app registers', () => {
     expect(commandMatches('event new', 'New event')).toBe(true);
     expect(commandMatches('meeting', 'New event', ['appointment', 'meeting'])).toBe(true);
     expect(commandMatches('event task', 'New event')).toBe(false);
+  });
+});
+
+function MailApp() {
+  useRegisterCommands('Mail', [
+    { id: 'reply', label: 'Reply', shortcut: 'r', run: () => {} },
+    { id: 'go-archive', kind: 'place', label: 'Archive', keywords: ['Go to Archive'], run: () => {} },
+    { id: 'go-2025', kind: 'place', label: '2025', detail: 'in Archive', keywords: ['Go to 2025'], run: () => {} },
+  ], true, 'Folders');
+  useRegisterCommands('Accessibility', [
+    { id: 'panel', kind: 'general', label: 'Accessibility options', run: () => {} },
+  ]);
+  return null;
+}
+
+describe('the order in Mail', () => {
+  beforeEach(() => { nav.pathname = '/'; });
+
+  it('puts New message and Search first, then the apps by name, then the folders, then the general entries', () => {
+    render(<><MailApp /><CommandPaletteHost /></>);
+    pressCtrlK();
+    const ids = optionIds();
+    expect(ids.slice(0, 4)).toEqual(['compose', 'search', 'search-everything', 'app:Mail:reply']);
+    expect(screen.getAllByRole('option')[0]).toHaveAttribute('aria-selected', 'true');
+    // Registered after the folders' app, listed after them all the same.
+    expect(ids.indexOf('app:Accessibility:panel')).toBeGreaterThan(ids.indexOf('app:Mail:go-2025'));
+    expect(ids.indexOf('go-settings')).toBeLessThan(ids.indexOf('app:Mail:go-archive'));
+    expect(ids.indexOf('go-mail')).toBeGreaterThan(ids.indexOf('app:Mail:reply'));
+    const headings = [...document.querySelectorAll('[role="listbox"] div[aria-hidden="true"]')].map((h) => h.textContent);
+    expect(headings.slice(0, 4)).toEqual(['group_actions', 'group_navigation', 'Folders', 'group_general']);
+    // An app by its name; a subfolder with its parent after it.
+    expect(screen.getByRole('option', { name: 'mail' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '2025 in Archive' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox')).toHaveAttribute('placeholder', 'placeholder_folders');
+  });
+
+  it('still finds apps and folders by "go to" and a folder by its parent', () => {
+    render(<><MailApp /><CommandPaletteHost /></>);
+    pressCtrlK();
+    search('go to sett');
+    expect(optionIds()).toEqual(['go-settings']);
+    search('2025 archive');
+    expect(optionIds()).toEqual(['app:Mail:go-2025']);
+  });
+
+  it('says "a command" alone where no folders are listed', () => {
+    render(<CommandPaletteHost />);
+    pressCtrlK();
+    expect(screen.getByRole('combobox')).toHaveAttribute('placeholder', 'placeholder');
   });
 });
 
@@ -126,17 +186,19 @@ describe('global commands', () => {
 });
 
 describe('the ? key', () => {
-  it('opens the keyboard shortcuts in any app, but not while typing or with a modifier', () => {
+  it('opens the keyboard shortcuts in any app, but not while typing or with a modifier', async () => {
     render(<><input aria-label="field" /><CommandPaletteHost /></>);
     act(() => { fireEvent.keyDown(screen.getByLabelText('field'), { key: '?', code: 'Slash', shiftKey: true }); });
     act(() => { fireEvent.keyDown(document.body, { key: '?', code: 'Slash', shiftKey: true, ctrlKey: true }); });
+    // The help's code comes with its first open: let a wrongly opened one arrive before looking.
+    await act(async () => { await import('@/components/keyboard-shortcuts-modal'); });
     expect(screen.queryByText('shortcuts help')).toBeNull();
 
     const appHandler = vi.fn();
     document.addEventListener('keydown', appHandler);
     act(() => { fireEvent.keyDown(document.body, { key: '?', code: 'Slash', shiftKey: true }); });
     document.removeEventListener('keydown', appHandler);
-    expect(screen.getByText('shortcuts help')).toBeInTheDocument();
+    expect(await screen.findByText('shortcuts help')).toBeInTheDocument();
     // Mail's own handler doesn't open a second copy.
     expect(appHandler).not.toHaveBeenCalled();
   });

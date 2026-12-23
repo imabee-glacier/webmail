@@ -64,7 +64,8 @@ describe('EventCard of an invitation', () => {
     render(<EventCard event={event} calendar={calendar} variant={variant} currentUserEmails={me} onReply={onReply} />);
     const card = screen.getByRole('button', { name: /UXFIX-grid weekly sync/ });
     expect(card.dataset.replyState).toBe('needs-action');
-    expect(card.style.boxShadow).toContain('inset 0 0 0 1.5px');
+    expect(card.style.boxShadow).toContain('inset');
+    expect(card.style.boxShadow).toMatch(/\b0(?:px)? 0(?:px)? 0(?:px)? 1\.5px\b/);
     expect(card.style.backgroundImage).toContain('repeating-linear-gradient');
     // Said in words too, not only by the look.
     expect(card.getAttribute('aria-label')).toContain('status_needs_action');
@@ -152,6 +153,18 @@ describe('EventContextMenu answers', () => {
     expect(screen.getAllByRole('menuitem').map((item) => item.textContent))
       .toEqual(['participants.accept', 'participants.maybe', 'participants.decline']);
   });
+
+  // #1797: Forward… passes the meeting on; the calendar offers it for meetings.
+  it('forwards the meeting when the calendar offers it', () => {
+    const onForward = vi.fn();
+    const { unmount } = render(<EventContextMenu {...base} menuRef={createRef()} onForward={onForward} />);
+    fireEvent.click(screen.getByTestId('event-forward'));
+    expect(onForward).toHaveBeenCalledTimes(1);
+    unmount();
+
+    render(<EventContextMenu {...base} menuRef={createRef()} />);
+    expect(screen.queryByTestId('event-forward')).toBeNull();
+  });
 });
 
 describe('CalendarAgendaView invitations', () => {
@@ -176,5 +189,8 @@ describe('CalendarAgendaView invitations', () => {
     const reply = screen.getByRole('button', { name: 'reply' });
     fireEvent.click(reply);
     expect(onReplyEvent).toHaveBeenCalledWith(reply, event);
+    // "Reply" says it already: the words beside the title left a phone four letters of it.
+    expect(screen.queryByText('status_needs_action')).toBeNull();
+    expect(screen.getByText('status_tentative')).toBeInTheDocument();
   });
 });

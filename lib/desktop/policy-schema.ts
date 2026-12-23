@@ -80,6 +80,7 @@ export interface PolicyValues {
   AutoSelectCertificateForUrls: CertificateRule[];
   KeystoreEnabled: boolean;
   KeystoreAllowedOrigins: string[];
+  KeystoreUnwrapGrant: '15m' | 'always';
   BrowserSignIn: boolean;
   WipeOfflineData: string | null;
   OpenWithEnabled: boolean;
@@ -88,6 +89,7 @@ export interface PolicyValues {
   FilesDriveEnabled: boolean;
   FilesFolderSyncEnabled: boolean;
   FilesDriveLetter: string | null;
+  ComposeInNewWindow: boolean;
 }
 
 export type PolicyKey = keyof PolicyValues;
@@ -448,6 +450,23 @@ export const POLICY_SCHEMA: Record<PolicyKey, PolicyDefinition> = {
       de: 'Die Bulwark-Server, nach https-Adresse, deren Plugins mit den Zertifikaten im Speicher des Betriebssystems signieren und entschlüsseln dürfen, ohne dass der Benutzer für jede Website gefragt wird. Eine pro Zeile.',
     },
   },
+  KeystoreUnwrapGrant: {
+    category: 'signIn',
+    forcedOnly: true,
+    type: 'enum',
+    default: '15m',
+    onInvalid: '15m',
+    sample: '15m',
+    values: [
+      { value: '15m', title: { en: 'Allow for 15 minutes', de: 'Für 15 Minuten zulassen' } },
+      { value: 'always', title: { en: 'Always allow', de: 'Immer zulassen' } },
+    ],
+    title: { en: 'How long to remember permission to decrypt mail', de: 'Gültigkeitsdauer der Erlaubnis zum Entschlüsseln von E-Mails' },
+    description: {
+      en: 'By default, permission expires after 15 minutes of inactivity. With Always allow, users can let a site decrypt mail with a particular certificate across screen locks and restarts. They can take back permission in Privacy & security. Signing still asks every time.',
+      de: 'Die Erlaubnis erlischt standardmäßig nach 15 Minuten ohne Nutzung. Mit „Immer zulassen“ können Benutzer einer Website erlauben, E-Mails mit einem bestimmten Zertifikat auch nach einer Bildschirmsperre oder einem Neustart zu entschlüsseln. Unter „Datenschutz und Sicherheit“ können sie die Erlaubnis zurücknehmen. Vor dem Signieren fragt die App weiterhin jedes Mal.',
+    },
+  },
   BrowserSignIn: {
     category: 'signIn',
     type: 'boolean',
@@ -557,6 +576,18 @@ export const POLICY_SCHEMA: Record<PolicyKey, PolicyDefinition> = {
     description: {
       en: 'Windows only. A letter from D to Z gives the Files drive that letter for every user, and they can\'t change it. Enter none to never give it a letter. When not configured, people choose under Settings, and there is no letter until they do. A value the app can\'t read counts as none.',
       de: 'Nur unter Windows. Ein Buchstabe von D bis Z gibt dem Laufwerk Dateien für jeden Benutzer diesen Buchstaben, und Benutzer können ihn nicht ändern. Geben Sie none ein, damit es nie einen Buchstaben bekommt. Wenn nicht konfiguriert, wählen Benutzer in den Einstellungen, und bis dahin gibt es keinen Buchstaben. Ein Wert, den die App nicht lesen kann, gilt als none.',
+    },
+  },
+  ComposeInNewWindow: {
+    category: 'system',
+    type: 'boolean',
+    default: false,
+    onInvalid: false,
+    sample: true,
+    title: { en: 'Write messages in a new window', de: 'Nachrichten in einem neuen Fenster schreiben' },
+    description: {
+      en: 'When enabled, every new message, reply, forward and draft opens in a window of its own instead of inside the main window. When disabled, they open inside the main window, and "Open in new window" still moves one out. Forced, the setting is locked. As a recommendation, it is the starting value of the setting under Settings, which people can change. When not configured, the setting is off until the user turns it on.',
+      de: 'Wenn aktiviert, öffnet sich jede neue Nachricht, Antwort, Weiterleitung und jeder Entwurf in einem eigenen Fenster statt im Hauptfenster. Wenn deaktiviert, öffnen sie sich im Hauptfenster, und „In neuem Fenster öffnen“ verschiebt sie weiterhin in ein eigenes Fenster. Erzwungen ist die Einstellung gesperrt. Als Empfehlung ist es der Anfangswert der Einstellung in den Einstellungen, den Benutzer ändern können. Wenn nicht konfiguriert, ist die Einstellung aus, bis der Benutzer sie einschaltet.',
     },
   },
 };
@@ -1028,6 +1059,7 @@ const PAGE_POLICY_KEYS: readonly PolicyKey[] = [
   'RecentFilesInAttach',
   'FilesDriveEnabled',
   'FilesFolderSyncEnabled',
+  'ComposeInNewWindow',
 ];
 
 /**
@@ -1077,6 +1109,7 @@ export const POLICY_CONSUMERS: Record<PolicyKey, PolicyConsumer> = {
   AutoSelectCertificateForUrls: { repo: 'shell', file: 'src/main/features/client-certificates.ts' },
   KeystoreEnabled: { repo: 'shell', file: 'src/main/features/policies.ts' },
   KeystoreAllowedOrigins: { repo: 'shell', file: 'src/main/features/policies.ts' },
+  KeystoreUnwrapGrant: { repo: 'shell', file: 'src/main/features/policies.ts' },
   BrowserSignIn: { repo: 'shell', file: 'src/main/features/browser-sign-in.ts' },
   OpenWithEnabled: { repo: 'shell', file: 'src/main/features/os-default-app.ts' },
   DeveloperToolsAvailability: { repo: 'shell', file: 'src/main/features/dev-tools.ts' },
@@ -1084,6 +1117,7 @@ export const POLICY_CONSUMERS: Record<PolicyKey, PolicyConsumer> = {
   FilesDriveEnabled: { repo: 'shell', file: 'src/main/features/files-drive.ts' },
   FilesFolderSyncEnabled: { repo: 'shell', file: 'src/main/features/files-folders.ts' },
   FilesDriveLetter: { repo: 'shell', file: 'src/main/features/files-drive.ts' },
+  ComposeInNewWindow: { repo: 'webmail', file: 'lib/desktop/preferences.ts' },
 };
 
 /** The part the embedded server enforces. Sent to it by message. */

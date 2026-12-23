@@ -10,46 +10,56 @@ import type { ReactNode } from "react";
 import {
   Accessibility,
   Bell,
-  CalendarEvent,
-  Folder,
   Grid3x3,
   Keyboard,
   Mail,
   Menu,
+  PenSquare,
   Plus,
   Search,
-  Settings,
-  Shield,
-  Users,
+  Settings, Calendar, ListCheck, Users, Shield, Folder,
 } from "@/components/icons";
 import { cn } from "@/lib/cn";
-import { Bar, Circle, SkeletonRegion, type SkeletonSurface } from "./kit";
+import { Bar, Block, Circle, repeat, SkeletonRegion, type SkeletonSurface } from "./kit";
 import { LoginSkeleton } from "./login-skeleton";
-import { ProFrameSkeleton } from "./pro-skeleton";
+import { ProFrameSkeleton } from "./pro-frame-skeleton";
 import { PRO_SURFACES, type BootSurface } from "@/lib/boot-skeleton/surfaces";
 import { ServerMarkup } from "./server-markup";
 
-export type RailApp = "mail" | "calendar" | "contacts" | "files" | "settings";
+export type RailApp = "mail" | "calendar" | "tasks" | "contacts" | "files" | "settings";
 
 /** A rail item drawn as current: an app, or the admin panel (NavigationRail adminActive). */
 export type RailActive = RailApp | "admin";
 
 /** Translated rail labels for the phone bottom bar; bars are drawn where one is missing. */
-export type RailLabels = Partial<Record<RailApp | "admin", string>>;
+export type RailLabels = Partial<Record<RailApp | "admin" | "compose", string>>;
 
 const RAIL_BORDER = { borderRight: "1px solid rgba(128, 128, 128, 0.3)" } as const;
 const DIVIDER = { borderColor: "rgba(128, 128, 128, 0.3)" } as const;
 
-/** Hidden when the last session's rail didn't show the app (bulwark-boot-hints). */
-const APP_HIDE: Record<"calendar" | "contacts" | "files", string> = {
+/**
+ * Hidden when the last session's rail didn't show the app (bulwark-boot-hints).
+ * Tasks are an app of their own only when the user chose that, so they show
+ * only when the last rail had them.
+ */
+const APP_HIDE: Record<"calendar" | "tasks" | "contacts" | "files", string> = {
   calendar: "boot-no-calendar:hidden",
+  tasks: "hidden boot-rail-tasks:flex",
   contacts: "boot-no-contacts:hidden",
   files: "boot-no-files:hidden",
 };
 
+/**
+ * Plugin page entries (api.ui.setPages) the skeleton can draw: as many as the
+ * last rail listed show (bulwark-boot-hints pluginPages, data-boot-rail-plugins,
+ * app/boot-skeleton.css), where the plugins' own entries arrive.
+ */
+const RAIL_PLUGIN_PAGES = 12;
+
 const APPS = [
   { id: "mail", icon: Mail },
-  { id: "calendar", icon: CalendarEvent },
+  { id: "calendar", icon: Calendar },
+  { id: "tasks", icon: ListCheck },
   { id: "contacts", icon: Users },
   { id: "files", icon: Folder },
 ] as const;
@@ -78,17 +88,41 @@ export function RailSkeleton({
   return (
     <div aria-hidden="true" className={cn("w-14 bg-secondary flex-col flex-shrink-0", className)} style={RAIL_BORDER}>
       <div className="flex flex-col h-full items-center">
+        {/* The logo above the entries, where the last rail had one: its own
+            picture, from the address it was loaded from (bulwark-boot-hints). */}
+        <div className="hidden boot-rail-logo:flex items-center justify-center py-3 px-1">
+          <span className="sk-rail-logo block w-8 h-8" />
+        </div>
         <div className="flex flex-col flex-1 min-h-0 items-center gap-1 py-3 px-1">
+          {/* Compose heads the rail; not on the Pro shell's rail, and only with rail hints on the admin panel's. */}
+          {search ? null : (
+            <span className={cn(
+              "items-center justify-center w-10 h-10 mb-2 rounded-lg bg-primary text-primary-foreground",
+              active === "admin" ? "hidden boot-has-rail:flex" : "flex",
+            )}>
+              <PenSquare className="w-[18px] h-[18px] flex-shrink-0" />
+            </span>
+          )}
           {search ? (
             <span className={item(false)}>
               <Search className="w-[18px] h-[18px] flex-shrink-0" />
             </span>
           ) : null}
           {APPS.map(({ id, icon: Icon }) => (
-            <span key={id} data-sk-rail={id} className={cn(item(active === id), id !== "mail" && APP_HIDE[id])}>
+            <span key={id} data-sk-rail={id} className={cn(item(active === id), id !== "mail" && !(id === "tasks" && active === id) && APP_HIDE[id])}>
               <Icon className={cn("w-[18px] h-[18px] flex-shrink-0", active === id && "text-primary")} />
             </span>
           ))}
+          {/* The plugins' pages, after the apps; the admin panel lists none. */}
+          {active === "admin" ? null : (
+            <span className="contents">
+              {repeat(RAIL_PLUGIN_PAGES, () => (
+                <span data-sk-rail-plugin="" className={cn(item(false), "hidden")}>
+                  <Block className="w-[18px] h-[18px] rounded" />
+                </span>
+              ))}
+            </span>
+          )}
           <span className={cn(item(false), "hidden boot-rail-add-app:flex")}>
             <Plus className="w-[18px] h-[18px] flex-shrink-0" />
           </span>
@@ -110,15 +144,14 @@ export function RailSkeleton({
           <span className={footerItem}>
             <Keyboard className="w-[18px] h-[18px]" />
           </span>
-          {/* The admin panel's rail has no mailbox: no quota, no account. */}
-          {active === "admin" ? null : (
-            <>
-              <Circle className="hidden boot-rail-quota:block w-8 h-8" />
-              <span className="flex items-center justify-center w-10 h-10 pointer-coarse:w-11 pointer-coarse:h-11">
-                <Circle className="w-8 h-8" />
-              </span>
-            </>
-          )}
+          {/* On the admin panel, show quota/account placeholders only when rail hints exist (signed-in webmail user). */}
+          <Circle className="hidden boot-rail-quota:block w-8 h-8" />
+          <span className={cn(
+            "items-center justify-center w-10 h-10 pointer-coarse:w-11 pointer-coarse:h-11",
+            active === "admin" ? "hidden boot-has-rail:flex" : "flex",
+          )}>
+            <Circle className="w-8 h-8" />
+          </span>
         </div>
       </div>
     </div>
@@ -142,8 +175,31 @@ export function BottomBarSkeleton({
   const items: { id: RailActive; icon: typeof Mail }[] = [
     ...APPS,
     ...(active === "admin" ? [{ id: "admin" as const, icon: Shield }] : []),
-    { id: "settings", icon: Settings },
   ];
+  // The real bar's entries (navigation-rail/tab-bar.tsx): 52px or wider, sharing the width.
+  const entry = "flex-col items-center justify-center gap-1 py-2 px-0.5 min-h-[44px] grow shrink-0 basis-[52px]";
+  const tab = (id: RailActive, Icon: typeof Mail) => (
+    <span
+      key={id}
+      className={cn(
+        "flex", entry,
+        active === id ? "text-primary" : "text-muted-foreground",
+        (id === "calendar" || id === "contacts" || id === "files" || (id === "tasks" && active !== id)) && APP_HIDE[id],
+      )}
+    >
+      <span className={cn("relative", active === id && "mv:min-w-14 mv:rounded-full mv:bg-primary/15 mv:px-4 mv:py-[3px]")}>
+        <Icon className="w-5 h-5" />
+        {active === id ? (
+          <span className="mv:hidden absolute -bottom-1 left-1/2 -translate-x-1/2 w-4 h-0.5 rounded-full bg-primary" />
+        ) : null}
+      </span>
+      {labels?.[id] ? (
+        <span className="text-[0.625rem] font-medium leading-tight truncate max-w-full">{labels[id]}</span>
+      ) : (
+        <Bar className="h-2 my-px" w="2rem" />
+      )}
+    </span>
+  );
   return (
     <div
       aria-hidden="true"
@@ -153,28 +209,24 @@ export function BottomBarSkeleton({
         className,
       )}
     >
-      {items.map(({ id, icon: Icon }) => (
-        <span
-          key={id}
-          className={cn(
-            "flex flex-col items-center justify-center gap-1 py-2 px-1 min-h-[44px] grow shrink-0 basis-[64px]",
-            active === id ? "text-primary" : "text-muted-foreground",
-            (id === "calendar" || id === "contacts" || id === "files") && APP_HIDE[id],
-          )}
-        >
-          <span className={cn("relative", active === id && "mv:min-w-14 mv:rounded-full mv:bg-primary/15 mv:px-4 mv:py-[3px]")}>
-            <Icon className="w-5 h-5" />
-            {active === id ? (
-              <span className="mv:hidden absolute -bottom-1 left-1/2 -translate-x-1/2 w-4 h-0.5 rounded-full bg-primary" />
-            ) : null}
+      {/* As the real bar: the apps and the plugins' pages share a part that may
+          overflow (it takes the free width once a hint says there are plugin
+          pages, app/boot-skeleton.css); Settings stays outside it. */}
+      <div data-sk-tab-scroll="" className="flex items-center min-w-0 overflow-hidden" style={{ flex: "4 1 208px" }}>
+        {items.map(({ id, icon }) => tab(id, icon))}
+        {/* The plugins' pages, after the apps (the rail's order). */}
+        {active !== "admin" ? (
+          <span className="contents">
+            {repeat(RAIL_PLUGIN_PAGES, () => (
+              <span data-sk-rail-plugin="" className={cn("hidden text-muted-foreground", entry)}>
+                <Block className="w-5 h-5 rounded" />
+                <Bar className="h-2 my-px" w="2rem" />
+              </span>
+            ))}
           </span>
-          {labels?.[id] ? (
-            <span className="text-[0.625rem] font-medium leading-tight truncate max-w-full">{labels[id]}</span>
-          ) : (
-            <Bar className="h-2 my-px" w="2rem" />
-          )}
-        </span>
-      ))}
+        ) : null}
+      </div>
+      {tab("settings", Settings)}
     </div>
   );
 }
@@ -183,11 +235,13 @@ export function BottomBarSkeleton({
 export function MvTopBarSkeleton({
   search = true,
   menu = true,
+  active,
   className,
 }: {
   search?: boolean;
   /** The sidebar toggle before the brand (MvTopBar showMenuButton). */
   menu?: boolean;
+  active?: RailActive;
   className?: string;
 }) {
   const round = "grid place-items-center w-12 h-12 rounded-full text-muted-foreground";
@@ -216,7 +270,7 @@ export function MvTopBarSkeleton({
         <span className={round}>
           <Keyboard className="w-5 h-5" />
         </span>
-        <span className={cn(round, "hidden boot-rail-admin:grid")}>
+        <span className={cn(round, active === "admin" ? "bg-primary/10 text-primary" : "hidden boot-rail-admin:grid")}>
           <Shield className="w-5 h-5" />
         </span>
         <span className={round}>
@@ -226,7 +280,10 @@ export function MvTopBarSkeleton({
           <Grid3x3 className="w-5 h-5" />
         </span>
         {/* The account switcher (AccountSwitcher variant="header"). */}
-        <span className="flex items-center justify-center w-10 h-10 pointer-coarse:w-11 pointer-coarse:h-11 ms-1">
+        <span className={cn(
+          "items-center justify-center w-10 h-10 pointer-coarse:w-11 pointer-coarse:h-11 ms-1",
+          active === "admin" ? "hidden boot-has-rail:flex" : "flex",
+        )}>
           <Circle className="w-8 h-8" />
         </span>
       </div>

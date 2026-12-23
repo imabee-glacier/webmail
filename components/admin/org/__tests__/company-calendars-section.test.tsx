@@ -1,6 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => {
+  const { createTranslator } = await import('use-intl/core');
+  const messages = (await import('@/locales/en/common.json')).default;
+  return {
+    useTranslations: (namespace?: string) => createTranslator({ locale: 'en', messages, namespace: namespace as never }),
+    useLocale: () => 'en',
+    useFormatter: () => ({ dateTime: (d: Date | string) => String(d), relativeTime: (d: Date | string) => String(d), number: (n: number) => String(n) }),
+  };
+});
+
 // Organisation > Calendars > Company calendars: the feeds list
 // (organisation.calendars.feeds), per scope, with the notes on Lite and the
 // upload limit.
@@ -24,7 +35,7 @@ import { sanitizeOrganisationPolicy } from '@/lib/admin/organisation-policy';
 
 const POLICY = {
   restrictions: {}, features: {}, defaults: {}, themePolicy: {},
-  forceEnabledPlugins: [], approvedPlugins: [], forceEnabledThemes: [],
+  forceEnabledPlugins: [], forceEnabledThemes: [],
   organisation: { calendars: { feeds: [{ id: 'hol', name: 'Holidays', url: 'https://cal.example.org/h.ics', color: '#16a34a', refreshMinutes: 60 }], freeBusyGroup: '' } },
   scopes: [{ id: 'team', label: 'Team', match: { groups: ['ent-team@example.org'] }, policy: {} }],
 };
@@ -73,12 +84,14 @@ describe('Company calendars section', () => {
     expect(latest!.policy?.organisation?.calendars.feeds.map((f) => f.name)).toEqual(['Holidays']);
   });
 
-  it('says what Lite needs and what a refresh costs', async () => {
+  it('says what Lite needs and what a refresh costs, in two short lines', async () => {
     render(<Harness />);
     const notes = await screen.findByTestId('org-feed-notes');
-    expect(notes).toHaveTextContent('Access-Control-Allow-Origin');
-    expect(notes).toHaveTextContent('policy.json is a public file');
-    expect(notes).toHaveTextContent('1000 files or 50 MB an hour');
+    expect(notes).toHaveTextContent('CORS headers');
+    expect(notes).toHaveTextContent('the addresses are public');
+    expect(notes).toHaveTextContent('upload limit');
     expect(notes).toHaveTextContent('intranet');
+    // The details live on the docs page the link opens.
+    expect((notes.textContent ?? '').replace(/\s+/g, ' ').length).toBeLessThan(400);
   });
 });

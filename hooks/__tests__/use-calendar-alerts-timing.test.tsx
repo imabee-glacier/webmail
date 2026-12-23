@@ -80,3 +80,95 @@ describe('reminder timing', () => {
     expect(queryCalendarEvents).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('a login switch', () => {
+  // The reminder would ring two seconds in: fake time gets there at once.
+  const later = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+  });
+
+  it('rings no reminder for an event the login before read ahead', async () => {
+    const due = eventWithAlertAt('old', Date.now() + 2_000);
+    const own = { queryCalendarEvents: vi.fn<IJMAPClient['queryCalendarEvents']>().mockResolvedValue([due]), getAccountId: () => 'a' } as unknown as IJMAPClient;
+    const other = { queryCalendarEvents: vi.fn<IJMAPClient['queryCalendarEvents']>().mockResolvedValue([]), getAccountId: () => 'b' } as unknown as IJMAPClient;
+    useAuthStore.setState({ client: own, activeAccountId: 'login-a' });
+    renderHook(() => useCalendarAlerts());
+    await vi.waitFor(() => expect(own.queryCalendarEvents).toHaveBeenCalledTimes(1));
+    act(() => { useAuthStore.setState({ client: other, activeAccountId: 'login-b' }); });
+    await later(20);
+    await later(2_600);
+    expect(toastTitles()).toEqual([]);
+    // The login switched to has its next hours read at once.
+    expect(other.queryCalendarEvents).toHaveBeenCalled();
+  });
+
+  it('drops the read-ahead of the login before when it answers after the switch', async () => {
+    const due = eventWithAlertAt('late', Date.now() + 2_000);
+    let answer: (events: CalendarEvent[]) => void = () => {};
+    const own = { queryCalendarEvents: vi.fn(() => new Promise<CalendarEvent[]>((resolve) => { answer = resolve; })), getAccountId: () => 'a' } as unknown as IJMAPClient;
+    const other = { queryCalendarEvents: vi.fn<IJMAPClient['queryCalendarEvents']>().mockResolvedValue([]), getAccountId: () => 'b' } as unknown as IJMAPClient;
+    useAuthStore.setState({ client: own, activeAccountId: 'login-a' });
+    renderHook(() => useCalendarAlerts());
+    await vi.waitFor(() => expect(own.queryCalendarEvents).toHaveBeenCalledTimes(1));
+    act(() => { useAuthStore.setState({ client: other, activeAccountId: 'login-b' }); });
+    await later(20);
+    answer([due]);
+    await later(2_600);
+    expect(toastTitles()).toEqual([]);
+  });
+});
+
+describe('a switch to a login without saved calendars', () => {
+  it('reads its next hours as soon as its calendar is known, not a minute later', async () => {
+    const own = { queryCalendarEvents: vi.fn<IJMAPClient['queryCalendarEvents']>().mockResolvedValue([]), getAccountId: () => 'a' } as unknown as IJMAPClient;
+    const other = { queryCalendarEvents: vi.fn<IJMAPClient['queryCalendarEvents']>().mockResolvedValue([]), getAccountId: () => 'b' } as unknown as IJMAPClient;
+    useAuthStore.setState({ client: own, activeAccountId: 'login-a' });
+    renderHook(() => useCalendarAlerts());
+    await waitFor(() => expect(own.queryCalendarEvents).toHaveBeenCalledTimes(1));
+    // The real order: signed over, the calendar store cleared, the new
+    // client, and the new login's calendar support only after that.
+    act(() => {
+      useAuthStore.setState({ client: null });
+      useCalendarStore.setState({ events: [], calendars: [], supportsCalendar: false });
+    });
+    act(() => { useAuthStore.setState({ client: other, activeAccountId: 'login-b' }); });
+    act(() => { useCalendarStore.setState({ supportsCalendar: true }); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(other.queryCalendarEvents).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('two reads ahead in quick succession', () => {
+  it('sends one request while the first is still on its way', async () => {
+    let answer: (events: CalendarEvent[]) => void = () => {};
+    const query = vi.fn(() => new Promise<CalendarEvent[]>((resolve) => { answer = resolve; }));
+    const client = { queryCalendarEvents: query, getAccountId: () => 'a' } as unknown as IJMAPClient;
+    useAuthStore.setState({ client, activeAccountId: 'login-a' });
+    renderHook(() => useCalendarAlerts());
+    await waitFor(() => expect(query).toHaveBeenCalledTimes(1));
+    // Turning reminders off and on asks for the next hours again.
+    act(() => { useSettingsStore.setState({ calendarNotificationsEnabled: false }); });
+    act(() => { useSettingsStore.setState({ calendarNotificationsEnabled: true }); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(query).toHaveBeenCalledTimes(1);
+    await act(async () => { answer([]); });
+  });
+});
+
+describe('a read ahead that fails', () => {
+  it('gives the throttle back, so the next check reads again', async () => {
+    const query = vi.fn<IJMAPClient['queryCalendarEvents']>()
+      .mockRejectedValueOnce(new Error('Server broke'))
+      .mockResolvedValue([]);
+    const client = { queryCalendarEvents: query, getAccountId: () => 'a' } as unknown as IJMAPClient;
+    useAuthStore.setState({ client, activeAccountId: 'login-a' });
+    renderHook(() => useCalendarAlerts());
+    await waitFor(() => expect(query).toHaveBeenCalledTimes(1));
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    // The next check: here turning reminders off and on, which reads ahead again.
+    act(() => { useSettingsStore.setState({ calendarNotificationsEnabled: false }); });
+    act(() => { useSettingsStore.setState({ calendarNotificationsEnabled: true }); });
+    await waitFor(() => expect(query).toHaveBeenCalledTimes(2));
+  });
+});

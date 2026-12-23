@@ -1,16 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { logger } from '@/lib/logger';
-import { decryptPayload } from '@/lib/auth/crypto';
 import { exchangeCodeForTokens, getRequiredConfig, getTokenEndpoint, hasClientSecret } from '@/lib/oauth/token-exchange';
+import { callbackIssuerAccepted } from '@/lib/oauth/discovery';
+import { loggableError } from '@/lib/oauth/answer-summary';
 import { pairingOwner, setPairReauthInStore } from '@/lib/auth/pair-reauth';
 import { stashGrant } from '@/lib/auth/pairing-store';
 import { isStoreUnavailable, storeUnavailableResponse } from '@/lib/auth/store-unavailable';
-import { readStalwartAuthContextFromStore } from '@/lib/stalwart/auth-context';
+import { readCurrentStalwartAuthContext } from '@/lib/stalwart/auth-context';
 import { isTrustedJmapServerUrl } from '@/lib/stalwart/server-fetch';
 import { JmapAuthVerificationError, verifyJmapIdentity } from '@/lib/auth/verify-jmap-auth';
 import { MAX_ACCOUNT_SLOTS } from '@/lib/account-utils';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
+import { rejectNonJsonBody } from '@/app/api/auth/json-request';
+import { SSO_PENDING_COOKIE, readSsoPending, ssoPendingExpired } from '@/lib/auth/sso-pending';
+import { readJsonBody } from '@/lib/api/json-body';
+import { invalidJsonBody } from '@/lib/api/responses';
+import { phoneSignInRefused, primarySignInRequired } from '@/lib/auth/extra-account';
 
 // Completes the step-up re-authentication for device pairing. The user was
 // sent to the IdP with prompt=login (see /api/auth/sso/start with
@@ -21,8 +27,6 @@ import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
 // do NOT issue a login session or touch the desktop's refresh-token cookies -
 // the user is already signed in, and the phone must not share that session.
 
-const SSO_PENDING_COOKIE = 'sso_pending';
-const SSO_PENDING_MAX_AGE_MS = 5 * 60 * 1000;
 /** Clock skew allowed between this server and the identity provider. */
 const AUTH_TIME_SKEW_MS = 2 * 60 * 1000;
 
@@ -45,19 +49,21 @@ export async function POST(request: NextRequest) {
   // so a cross-site top-level POST would otherwise reach this handler.
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
+  const notJson = rejectNonJsonBody(request);
+  if (notJson) return notJson;
   const cookieStore = await cookies();
   try {
-    const { code, state } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { code, state, iss } = json;
     if (!code || !state) {
       return NextResponse.json({ error: 'Missing code or state' }, { status: 400 });
     }
 
-    const pendingCookie = cookieStore.get(SSO_PENDING_COOKIE)?.value;
-    if (!pendingCookie) {
+    const pending = readSsoPending(cookieStore);
+    if (pending === undefined) {
       return NextResponse.json({ error: 'No pending re-auth session' }, { status: 400 });
     }
-
-    const pending = decryptPayload(pendingCookie, 'sso-pending');
     cookieStore.delete(SSO_PENDING_COOKIE);
     if (!pending) {
       return NextResponse.json({ error: 'Invalid re-auth session' }, { status: 400 });
@@ -71,10 +77,10 @@ export async function POST(request: NextRequest) {
     if (pending.state !== state) {
       return NextResponse.json({ error: 'State mismatch' }, { status: 400 });
     }
-    const createdAt = pending.created_at as number;
-    if (!createdAt || Date.now() - createdAt > SSO_PENDING_MAX_AGE_MS) {
+    if (ssoPendingExpired(pending)) {
       return NextResponse.json({ error: 'Re-auth session expired' }, { status: 400 });
     }
+    const createdAt = pending.created_at as number;
 
     const codeVerifier = pending.code_verifier as string;
     const redirectUri = pending.redirect_uri as string;
@@ -84,10 +90,24 @@ export async function POST(request: NextRequest) {
     if (!codeVerifier || !redirectUri) {
       return NextResponse.json({ error: 'Invalid re-auth session data' }, { status: 400 });
     }
+    // RFC 9207: only the issuer the step-up was sent to may answer it. The
+    // callback page passes `iss` on, so a missing one is refused when the
+    // provider says it sends it. The recorded issuer is that of metadata that
+    // passes the sign-in rule (signInIssuerRule), and the code goes only to
+    // such metadata's token endpoint.
+    if (!callbackIssuerAccepted(iss, pending.issuer, pending.iss_required === true)) {
+      logger.warn('Reauth complete: the answer came from another issuer than the one asked');
+      return NextResponse.json({ error: 'Issuer mismatch' }, { status: 400 });
+    }
 
-    const context = readStalwartAuthContextFromStore(cookieStore, slot);
+    const context = await readCurrentStalwartAuthContext(cookieStore, slot);
     if (!context) {
       return NextResponse.json({ error: 'not_signed_in' }, { status: 401 });
+    }
+    // The step-up's tokens are the paired phone's, which never gets a server
+    // that is only an extra account (lib/auth/extra-account.ts).
+    if (await phoneSignInRefused({ serverId: pendingServerId, serverUrl: context.serverUrl })) {
+      return primarySignInRequired();
     }
 
     // A successful exchange proves the user just authenticated at the IdP (the
@@ -146,7 +166,7 @@ export async function POST(request: NextRequest) {
     cookieStore.delete(SSO_PENDING_COOKIE);
     // The grant can't be kept without the shared store; the user tries again.
     if (isStoreUnavailable(error)) return storeUnavailableResponse();
-    logger.error('Reauth complete error', { error: error instanceof Error ? error.message : 'Unknown error' });
+    logger.error('Reauth complete error', { error: loggableError(error) });
     return NextResponse.json({ error: 'Re-authentication failed' }, { status: 401 });
   }
 }

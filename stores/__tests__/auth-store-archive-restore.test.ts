@@ -3,12 +3,15 @@ import { createConfig } from '@/lib/__tests__/fixtures/config';
 
 // Accounts restored from the account list backup carry no credentials. They
 // must stay listed until signed in, and opening one must lead to the sign-in
-// form instead of dropping it like an account whose session ran out.
+// form, as does an account whose session could not be restored.
 vi.mock('@/lib/jmap/client', () => {
   class JMAPClient {
     constructor(public serverUrl: string, public username: string, public password: string) {}
     static withBearer() { throw new Error('not used'); }
-    async connect() { if (this.password === 'wrong') throw new Error('Authentication failed'); }
+    async connect() {
+      if (this.password === 'wrong') throw new Error('Authentication failed');
+      if (this.password === 'on-0.16') throw new Error('STALWART_TOO_OLD');
+    }
     getSessionUsername() { return this.username; }
     getUsername() { return this.username; }
     async getIdentities() { return [{ id: 'a', email: this.username, name: this.username, mayDelete: false }]; }
@@ -24,8 +27,7 @@ vi.mock('@/lib/jmap/client', () => {
     disconnect() {}
     getAccountId() { return 'acct'; }
   }
-  class RateLimitError extends Error {}
-  return { JMAPClient, RateLimitError };
+  return { JMAPClient };
 });
 vi.mock('@/lib/stalwart/principal', () => ({ fetchPrincipalDisplayName: async () => null }));
 
@@ -80,7 +82,7 @@ it('keeps a restored account through a reload and sends it to the sign-in form',
   expect(useAccountStore.getState().accounts.map(a => a.id)).toEqual([signedIn.id, 'alice@x.test@mail.x.test']);
 
   await useAuthStore.getState().switchAccount('alice@x.test@mail.x.test');
-  expect(redirect).toHaveBeenCalledWith(expect.stringMatching(/\/login\?mode=add-account&username=alice%40x\.test$/));
+  expect(redirect).toHaveBeenCalledWith('/en/login?mode=add-account&account=alice%40x.test%40mail.x.test');
   expect(useAccountStore.getState().accounts).toHaveLength(2);
   expect(useAuthStore.getState().activeAccountId).toBe(signedIn.id);
 });
@@ -118,6 +120,7 @@ it('treats a browser left with only accounts awaiting sign-in as signed out, not
   expect(useAuthStore.getState().isAuthenticated).toBe(false);
   expect(useAuthStore.getState().error).not.toBe('connection_failed');
   expect(useAccountStore.getState().accounts.map(a => a.id)).toEqual(['alice@x.test@mail.x.test']);
+  expect(useAccountStore.getState().accounts.every(a => a.awaitingSignIn)).toBe(true);
 });
 
 it('signs in to a restored account with its saved password without leaving the active one', async () => {
@@ -129,6 +132,9 @@ it('signs in to a restored account with its saved password without leaving the a
   const active = useAuthStore.getState().activeAccountId;
 
   expect(await useAuthStore.getState().signInRestoredAccount(alice, 'wrong', true)).toBe(false);
+  expect(useAccountStore.getState().getAccountById(alice)?.awaitingSignIn).toBe(true);
+  // A server too old for Bulwark is named, not just a failed sign-in.
+  expect(await useAuthStore.getState().signInRestoredAccount(alice, 'on-0.16', true)).toBe('server_too_old');
   expect(useAccountStore.getState().getAccountById(alice)?.awaitingSignIn).toBe(true);
 
   expect(await useAuthStore.getState().signInRestoredAccount(alice, 'alice-pw', true)).toBe(true);

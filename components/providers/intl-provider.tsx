@@ -14,6 +14,8 @@ import { addPlainLanguage } from '@/i18n/plain-language';
 import { loadEnglishMessages, withEnglishFallback } from '@/i18n/english-catalog';
 import { LITE_ENGLISH, LiteRouteSkeleton } from './lite-intl-assets';
 import { fillIn } from '@/i18n/first-screen';
+import { registerPartialCatalog } from '@/i18n/catalog-ready';
+import { afterSignInPage } from '@/lib/sign-in-hold';
 
 type Messages = Record<string, unknown>;
 
@@ -29,6 +31,7 @@ export const LOCALE_LOADERS: Record<string, () => Promise<Messages>> = {
   cs: () => import('@/locales/cs/common.json').then((m) => withEnglishFallback(m.default)),
   da: () => import('@/locales/da/common.json').then((m) => withEnglishFallback(m.default)),
   de: () => import('@/locales/de/common.json').then((m) => addPlainLanguage('de', m.default)).then(withEnglishFallback),
+  el: () => import('@/locales/el/common.json').then((m) => withEnglishFallback(m.default)),
   en: () => (LITE_ENGLISH ? Promise.resolve(LITE_ENGLISH) : loadEnglishMessages()),
   es: () => import('@/locales/es/common.json').then((m) => withEnglishFallback(m.default)),
   he: () => import('@/locales/he/common.json').then((m) => withEnglishFallback(m.default)),
@@ -43,11 +46,14 @@ export const LOCALE_LOADERS: Record<string, () => Promise<Messages>> = {
   mn: () => import('@/locales/mn/common.json').then((m) => withEnglishFallback(m.default)),
   nb: () => import('@/locales/nb/common.json').then((m) => withEnglishFallback(m.default)),
   nl: () => import('@/locales/nl/common.json').then((m) => withEnglishFallback(m.default)),
+  nn: () => import('@/locales/nn/common.json').then((m) => withEnglishFallback(m.default)),
   pl: () => import('@/locales/pl/common.json').then((m) => withEnglishFallback(m.default)),
   pt: () => import('@/locales/pt/common.json').then((m) => withEnglishFallback(m.default)),
   ro: () => import('@/locales/ro/common.json').then((m) => withEnglishFallback(m.default)),
   ru: () => import('@/locales/ru/common.json').then((m) => withEnglishFallback(m.default)),
   sk: () => import('@/locales/sk/common.json').then((m) => withEnglishFallback(m.default)),
+  sl: () => import('@/locales/sl/common.json').then((m) => withEnglishFallback(m.default)),
+  sv: () => import('@/locales/sv/common.json').then((m) => withEnglishFallback(m.default)),
   th: () => import('@/locales/th/common.json').then((m) => withEnglishFallback(m.default)),
   tr: () => import('@/locales/tr/common.json').then((m) => withEnglishFallback(m.default)),
   uk: () => import('@/locales/uk/common.json').then((m) => withEnglishFallback(m.default)),
@@ -109,31 +115,64 @@ export function IntlProvider({ locale: initialLocale, messages: initialMessages,
   // hold the gap, so only when one was asked for does the page draw again.
   const restPending = useRef(partial && !!seed);
   const missedEarly = useRef(false);
+  const clearPartialRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!restPending.current || !seed) return;
     let cancelled = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    const fetchRest = () => {
-      // The boot guard holds the rest back to see what the first screen asks for.
-      if ((window as unknown as { __holdCatalogRest?: boolean }).__holdCatalogRest) return;
+    let inFlight: Promise<boolean> | null = null;
+    const w = window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void };
+    let idle: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const loadNow = (force = false): Promise<boolean> => {
+      if (!restPending.current) return Promise.resolve(true);
+      // The boot guard holds the idle fetch back to see what the first screen asks for.
+      if (!force && (window as unknown as { __holdCatalogRest?: boolean }).__holdCatalogRest) {
+        return Promise.resolve(false);
+      }
+      if (inFlight) return inFlight;
+      if (idle !== undefined) {
+        w.cancelIdleCallback?.(idle);
+        idle = undefined;
+      }
+      clearTimeout(timer);
+      timer = undefined;
+      clearTimeout(retry);
+      retry = undefined;
       const load = LOCALE_LOADERS[initialLocale] ?? loadEnglishMessages;
-      load().then((full) => {
-        if (cancelled) return;
+      inFlight = load().then((full) => {
+        if (cancelled) return false;
         fillIn(seed, full);
         restPending.current = false;
+        registration.clear();
+        inFlight = null;
         if (missedEarly.current) {
           setCatalog((prev) => (prev && prev.messages === seed ? { locale: prev.locale, messages: { ...seed } } : prev));
         }
+        return true;
       }, () => {
+        inFlight = null;
         // Offline or a failed chunk: try again in a while; keys stay blank until then.
-        if (!cancelled) retry = setTimeout(fetchRest, 5_000);
+        if (!cancelled) retry = setTimeout(() => { void loadNow(false); }, 5_000);
+        return false;
       });
+      return inFlight;
     };
-    const w = window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void };
-    const idle = w.requestIdleCallback ? w.requestIdleCallback(fetchRest, { timeout: REST_OF_CATALOG_MS }) : undefined;
-    const timer = idle === undefined ? setTimeout(fetchRest, 200) : undefined;
+
+    const registration = registerPartialCatalog(() => loadNow(true));
+    clearPartialRef.current = registration.clear;
+
+    // The sign-in page draws all of its text from the first screen's part (lib/sign-in-hold.ts).
+    const release = afterSignInPage(() => {
+      idle = w.requestIdleCallback ? w.requestIdleCallback(() => { void loadNow(false); }, { timeout: REST_OF_CATALOG_MS }) : undefined;
+      timer = idle === undefined ? setTimeout(() => { void loadNow(false); }, 200) : undefined;
+    });
     return () => {
       cancelled = true;
+      registration.clear();
+      clearPartialRef.current = null;
+      release();
       if (idle !== undefined) w.cancelIdleCallback?.(idle);
       clearTimeout(timer);
       clearTimeout(retry);
@@ -187,6 +226,8 @@ export function IntlProvider({ locale: initialLocale, messages: initialMessages,
     (load ? load().catch(english) : english()).then((messages) => {
       if (stale) return;
       loadedRef.current[target] = messages;
+      restPending.current = false;
+      clearPartialRef.current?.();
       setCatalog({ locale: target, messages });
     });
     return () => { stale = true; };

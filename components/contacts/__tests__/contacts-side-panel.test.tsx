@@ -1,9 +1,11 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ContactCard } from '@/lib/jmap/types';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
 import { clearSlotOffers, framePropsOf, offerSlots } from '@/components/plugins/__tests__/fake-slot-offer';
 import { setActionDispatcher } from '@/lib/plugin-sandbox/actions';
+import { get as getActivePlugin } from '@/lib/plugin-sandbox/registry';
+import { resetPhoneViews } from '@/lib/plugin-sandbox/phone-views';
 
 // The plugin side panel (app-side-panel) in Contacts: a row of its own over
 // the contact and the panel, with the open contact's name and the button at
@@ -29,7 +31,7 @@ vi.mock('@/components/layout/mv-top-bar', () => ({ MvTopBar: () => null }));
 vi.mock('@/components/plugins/app-top-banner-slot', () => ({ AppTopBannerSlot: () => null }));
 vi.mock('@/hooks/use-sidebar-apps', () => ({
   useSidebarApps: () => ({
-    showAppsModal: false, inlineApp: null, loadedApps: [], handleManageApps: vi.fn(),
+    showAppsModal: false, inlineApp: null, handleManageApps: vi.fn(),
     handleInlineApp: vi.fn(), closeInlineApp: vi.fn(), closeAppsModal: vi.fn(),
   }),
 }));
@@ -65,6 +67,7 @@ afterEach(() => {
   media.mobile = false;
   setActionDispatcher(null);
   clearSlotOffers();
+  resetPhoneViews();
   localStorage.clear();
 });
 
@@ -77,11 +80,10 @@ describe('Contacts side panel', () => {
     expect(document.querySelector('[data-plugin-panel-toggle]')).toBeNull();
   });
 
-  it("puts the open contact's name and the button in an h-14 row over the contact and the panel", () => {
+  it("puts the open contact's name and the button in a row over the contact and the panel", () => {
     offerSlots('p1', ['app-side-panel']);
     renderContacts();
     const row = document.querySelector<HTMLElement>('[data-contacts-panel-row]')!;
-    expect(row.className).toContain('h-14');
     const toggle = row.querySelector<HTMLElement>('[data-plugin-panel-toggle]')!;
     expect(row.lastElementChild).toBe(toggle);
     expect(toggle).toHaveAccessibleName('plugin_panel');
@@ -106,25 +108,29 @@ describe('Contacts side panel', () => {
     renderContacts();
     fireEvent.click(screen.getByText('Alice Smith'));
     fireEvent.click(screen.getByRole('button', { name: /detail.edit|edit/ }));
-    fireEvent.change(screen.getByPlaceholderText('middle_name'), { target: { value: 'Marie' } });
-    const field = screen.getByPlaceholderText('middle_name');
+    fireEvent.change(screen.getByPlaceholderText('surname'), { target: { value: 'Marie' } });
+    const field = screen.getByPlaceholderText('surname');
     act(() => offerSlots('p1', ['app-side-panel']));
     expect(document.querySelector('[data-contacts-panel-row]')).not.toBeNull();
     // The same field, with what the user typed.
     expect(field.isConnected).toBe(true);
-    expect(screen.getByPlaceholderText('middle_name')).toHaveValue('Marie');
+    expect(screen.getByPlaceholderText('surname')).toHaveValue('Marie');
   });
 
-  it('puts the phone button over an open contact, where the list and its header are gone', () => {
+  it('puts the phone button over an open contact, where the list and its header are gone', async () => {
     media.mobile = true;
     const dispatch = vi.fn().mockResolvedValue(undefined);
     setActionDispatcher(dispatch);
     offerSlots('p1', ['app-side-panel']);
+    // A plugin with an onAction hook is asked first, with what the view shows.
+    (getActivePlugin('p1') as unknown as { background: Record<string, unknown> }).background.initPromise =
+      Promise.resolve({ hooks: ['onAction'], slots: [], shortcuts: [] });
     renderContacts();
     fireEvent.click(screen.getByText('Alice Smith'));
     const buttons = document.querySelectorAll<HTMLElement>('[data-app-side-panel-phone]');
     expect(buttons).toHaveLength(1);
-    fireEvent.click(buttons[0]);
+    await act(async () => { fireEvent.click(buttons[0]); });
+    await waitFor(() => expect(dispatch).toHaveBeenCalled());
     const [, surface, action, ctx] = dispatch.mock.calls[0];
     expect([surface, action]).toEqual(['app-side-panel', 'open']);
     expect((ctx as { context: { contact?: { fullName: string } } }).context.contact?.fullName).toBe('Alice Smith');

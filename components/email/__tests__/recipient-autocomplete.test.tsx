@@ -1,6 +1,6 @@
-import { render, screen, act } from '@testing-library/react';
+import { render, screen, act, waitFor } from '@testing-library/react';
 import { fireEvent } from '@testing-library/dom';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import React from 'react';
 import { EmailComposer } from '../email-composer';
 
@@ -8,7 +8,8 @@ import { EmailComposer } from '../email-composer';
 
 vi.mock('@/components/email/rich-text-editor', () => ({
   RichTextEditor: ({ onChange }: { onChange?: (html: string) => void }) => (
-    React.createElement('div', { 'data-testid': 'rich-text-editor', onClick: () => onChange?.('') })
+    // .ProseMirror and tabIndex so focusing the body can be checked.
+    React.createElement('div', { 'data-testid': 'rich-text-editor', className: 'ProseMirror', tabIndex: 0, onClick: () => onChange?.('') })
   ),
 }));
 
@@ -140,6 +141,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -162,19 +164,16 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/reply-identity', () => ({
-  resolveReplyFrom: () => null,
-  findComposeIdentityId: () => null,
-  findReplyIdentityId: () => null,
-  findDraftIdentityId: () => null,
+  pickAutoFrom: () => ({ kind: 'default' }),
 }));
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -209,12 +208,13 @@ const type = (input: HTMLInputElement, text: string) =>
   fireEvent.change(input, { target: { value: text } });
 
 /** Lets the 200 ms autocomplete debounce and its async merge run. */
-const settle = () => act(() => new Promise((r) => setTimeout(r, 300)));
+const settle = () => act(() => vi.advanceTimersByTimeAsync(300));
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe('recipient autocomplete', () => {
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(() => { vi.clearAllMocks(); vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
 
   it('is a search field, which Bitwarden never offers to fill', () => {
     // data-bwignore only works when the user opted in to it in Bitwarden.
@@ -281,5 +281,139 @@ describe('recipient autocomplete', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
 
     expect(screen.getByTitle('User C <userc@example.org>')).toBeInTheDocument();
+  });
+});
+
+describe('Tab out of the recipient fields (#1801)', () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  const body = () => screen.getByTestId('rich-text-editor');
+  const subjectInput = () => screen.getByLabelText('subject_label') as HTMLInputElement;
+  const flush = () => act(() => new Promise((r) => setTimeout(r, 0)));
+
+  it('goes to the subject while it is empty', () => {
+    render(<EmailComposer initialData={EMPTY_DATA} />);
+    toInput().focus();
+    fireEvent.keyDown(toInput(), { key: 'Tab' });
+    expect(document.activeElement).toBe(subjectInput());
+  });
+
+  it('goes to the body when the subject is already filled', () => {
+    render(<EmailComposer initialData={{ ...EMPTY_DATA, subject: 'Re: Plans' }} />);
+    toInput().focus();
+    fireEvent.keyDown(toInput(), { key: 'Tab' });
+    expect(document.activeElement).toBe(body());
+  });
+
+  it('goes to the body once a subject was typed', () => {
+    render(<EmailComposer initialData={EMPTY_DATA} />);
+    type(subjectInput(), 'Plans');
+    toInput().focus();
+    fireEvent.keyDown(toInput(), { key: 'Tab' });
+    expect(document.activeElement).toBe(body());
+  });
+
+  it('goes from Cc to an open Bcc, and from Bcc to the body', () => {
+    render(<EmailComposer initialData={{ ...EMPTY_DATA, subject: 'Re: Plans' }} />);
+    const cc = screen.getByPlaceholderText('cc_placeholder') as HTMLInputElement;
+    const bcc = screen.getByPlaceholderText('bcc_placeholder') as HTMLInputElement;
+    cc.focus();
+    fireEvent.keyDown(cc, { key: 'Tab' });
+    expect(document.activeElement).toBe(bcc);
+    fireEvent.keyDown(bcc, { key: 'Tab' });
+    expect(document.activeElement).toBe(body());
+  });
+
+  it('goes from Cc to the body when Bcc is closed', () => {
+    render(<EmailComposer initialData={{ ...EMPTY_DATA, subject: 'Re: Plans', showBcc: false }} />);
+    const cc = screen.getByPlaceholderText('cc_placeholder') as HTMLInputElement;
+    cc.focus();
+    fireEvent.keyDown(cc, { key: 'Tab' });
+    expect(document.activeElement).toBe(body());
+  });
+
+  it('adds a typed address on Tab and then goes to the body', async () => {
+    render(<EmailComposer initialData={{ ...EMPTY_DATA, subject: 'Re: Plans' }} />);
+    toInput().focus();
+    type(toInput(), 'someone@example.org');
+    fireEvent.keyDown(toInput(), { key: 'Tab' });
+    await flush();
+    expect(screen.getByText('someone@example.org')).toBeInTheDocument();
+    expect(document.activeElement).toBe(body());
+  });
+
+  /** Types a search and waits for the debounced lookup to highlight a row. */
+  const search = async (input: HTMLInputElement, text: string) => {
+    input.focus();
+    type(input, text);
+    await waitFor(() => expect(screen.getAllByRole('option')[0]).toHaveAttribute('aria-selected', 'true'));
+  };
+
+  it('stays in To after Tab takes a suggestion, then goes to the subject', async () => {
+    render(<EmailComposer initialData={EMPTY_DATA} />);
+    const to = toInput();
+    await search(to, 'userc');
+    const event = fireEvent.keyDown(to, { key: 'Tab' });
+    await flush();
+    expect(event).toBe(false); // the browser does not move the focus either
+    expect(screen.getByTitle('User C <userc@example.org>')).toBeInTheDocument();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(to);
+
+    fireEvent.keyDown(to, { key: 'Tab' });
+    await flush();
+    expect(document.activeElement).toBe(subjectInput());
+  });
+
+  it('stays in To after Tab takes a suggestion with a filled subject, then goes to the body', async () => {
+    render(<EmailComposer initialData={{ ...EMPTY_DATA, subject: 'Re: Plans' }} />);
+    const to = toInput();
+    await search(to, 'userc');
+    fireEvent.keyDown(to, { key: 'Tab' });
+    await flush();
+    expect(screen.getByTitle('User C <userc@example.org>')).toBeInTheDocument();
+    expect(document.activeElement).toBe(to);
+
+    fireEvent.keyDown(to, { key: 'Tab' });
+    await flush();
+    expect(document.activeElement).toBe(body());
+  });
+
+  it('stays in Cc after Tab takes a suggestion, then goes to Bcc', async () => {
+    render(<EmailComposer initialData={{ ...EMPTY_DATA, subject: 'Re: Plans' }} />);
+    const cc = screen.getByPlaceholderText('cc_placeholder') as HTMLInputElement;
+    const bcc = screen.getByPlaceholderText('bcc_placeholder') as HTMLInputElement;
+    await search(cc, 'userc');
+    fireEvent.keyDown(cc, { key: 'Tab' });
+    await flush();
+    expect(screen.getByTitle('User C <userc@example.org>')).toBeInTheDocument();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(cc);
+
+    fireEvent.keyDown(cc, { key: 'Tab' });
+    await flush();
+    expect(document.activeElement).toBe(bcc);
+  });
+
+  it('stays in Bcc after Tab takes a suggestion', async () => {
+    render(<EmailComposer initialData={{ ...EMPTY_DATA, subject: 'Re: Plans' }} />);
+    const bcc = screen.getByPlaceholderText('bcc_placeholder') as HTMLInputElement;
+    await search(bcc, 'userc');
+    fireEvent.keyDown(bcc, { key: 'Tab' });
+    await flush();
+    expect(screen.getByTitle('User C <userc@example.org>')).toBeInTheDocument();
+    expect(document.activeElement).toBe(bcc);
+  });
+
+  it('leaves Shift+Tab to the browser after adding a typed address', async () => {
+    render(<EmailComposer initialData={{ ...EMPTY_DATA, subject: 'Re: Plans' }} />);
+    toInput().focus();
+    type(toInput(), 'someone@example.org');
+    const event = fireEvent.keyDown(toInput(), { key: 'Tab', shiftKey: true });
+    await flush();
+    expect(event).toBe(true); // default not prevented
+    expect(screen.getByText('someone@example.org')).toBeInTheDocument();
+    expect(document.activeElement).not.toBe(body());
+    expect(document.activeElement).not.toBe(subjectInput());
   });
 });

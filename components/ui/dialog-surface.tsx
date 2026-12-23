@@ -11,6 +11,9 @@ import { dialogSurfacesAvailable, openDialogSurface, type DialogSurface } from "
  */
 export const DialogSurfaceContext = createContext<DialogSurface | null>(null);
 
+/** True inside the shared Dialog (dialog.tsx): a menu opened there is drawn above it. */
+export const InDialogContext = createContext(false);
+
 export function useDialogSurfaceContext(): DialogSurface | null {
   return useContext(DialogSurfaceContext);
 }
@@ -20,13 +23,6 @@ export function usePortalRoot(): HTMLElement | null {
   const surface = useContext(DialogSurfaceContext);
   if (surface) return surface.doc.body;
   return typeof document === "undefined" ? null : document.body;
-}
-
-/** The window and document a component is drawn in: the dialog window's inside one. */
-export function useOwnerWindow(): Window | null {
-  const surface = useContext(DialogSurfaceContext);
-  if (surface) return surface.win;
-  return typeof window === "undefined" ? null : window;
 }
 
 const noChanges = () => () => {};

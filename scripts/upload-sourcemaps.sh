@@ -7,7 +7,10 @@
 #   BUGSINK_AUTH_TOKEN  upload token; without it the upload is skipped with a notice
 #   BUGSINK_URL         default https://bugsink.internal.bulwarkmail.org/
 #   BUGSINK_PROJECTS    default "bulwark-instances bulwark-telemetry"
-#   SENTRY_CLI_VERSION  default 3.8.2
+#
+# sentry-cli is the @sentry/cli devDependency, at the version and integrity
+# package-lock.json holds: run `npm ci` (`--ignore-scripts` is enough) first.
+# Nothing is fetched here.
 #
 # https://bulwarkmail.org/docs/deployment/monitoring
 set -euo pipefail
@@ -22,21 +25,28 @@ if [ -z "$(find "$dir" -name '*.map' -print -quit 2>/dev/null)" ]; then
   exit 0
 fi
 
+if ! npx --no-install sentry --version >/dev/null 2>&1; then
+  echo "::error::sentry is not installed: run npm ci --ignore-scripts first (it comes from package-lock.json)"
+  exit 1
+fi
+
 url="${BUGSINK_URL:-https://bugsink.internal.bulwarkmail.org/}"
-cli="@sentry/cli@${SENTRY_CLI_VERSION:-3.8.2}"
-# Release builds upload in parallel and Bugsink sometimes answers one with a
-# 500, so each project gets three tries before the build fails.
+# Bugsink unpacks one bundle at a time, up to 80 s for a release's, and answers
+# other uploads with a 500 meanwhile. Release builds upload in parallel, so the
+# pauses add up to more than several bundles take, and differ between jobs.
+pauses=(30 90 120 180)
 for project in ${BUGSINK_PROJECTS:-bulwark-instances bulwark-telemetry}; do
-  for attempt in 1 2 3; do
-    if SENTRY_AUTH_TOKEN="$BUGSINK_AUTH_TOKEN" npx --yes "$cli" --url "$url" \
-      sourcemaps --org bugsinkhasnoorgs --project "$project" upload "$dir"; then
+  for attempt in 1 2 3 4 5; do
+    if SENTRY_AUTH_TOKEN="$BUGSINK_AUTH_TOKEN" SENTRY_URL="$url" npx --no-install sentry \
+      sourcemap upload "bugsinkhasnoorgs/$project" "$dir"; then
       break
     fi
-    if [ "$attempt" = 3 ]; then
-      echo "::error::uploading source maps to ${project} failed 3 times"
+    if [ "$attempt" = 5 ]; then
+      echo "::error::uploading source maps to ${project} failed 5 times"
       exit 1
     fi
-    echo "::warning::uploading source maps to ${project} failed, trying again in $((attempt * 15)) s"
-    sleep $((attempt * 15))
+    pause=$((pauses[attempt - 1] + RANDOM % 30))
+    echo "::warning::uploading source maps to ${project} failed, trying again in ${pause} s"
+    sleep "$pause"
   done
 done

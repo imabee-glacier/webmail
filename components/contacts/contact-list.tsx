@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslations, useLocale } from "next-intl";
-import { Search, BookUser, Trash2, Users, Download, X, UserPlus, CheckSquare, Square, Filter, Mail, Phone, Image as ImageIcon, RotateCcw, Menu, ArrowDownAZ, Loader2, FolderInput, Upload, Printer, Merge } from "@/components/icons";
+import { Search, Users, X, UserPlus, Filter, Mail, Phone, Image as ImageIcon, RotateCcw, Menu, Upload, Printer, ArrowUpDown } from "@/components/icons";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -10,16 +10,17 @@ import { IconButton } from "@/components/ui/icon-button";
 import { ToolbarButton, ToolbarSearch, ToolbarSearchAction } from "@/components/ui/toolbar";
 import { ContactListItem } from "./contact-list-item";
 import { ContactContextMenu } from "./contact-context-menu";
-import { useContactExportBusy } from "./contact-export";
 import { ContactListPrint } from "./contact-print-views";
-import { PluginActions } from "@/components/plugins/plugin-actions";
+import { SelectBox } from "@/components/ui/select-box";
+import { useIsMobile, useMediaQuery } from "@/hooks/use-media-query";
 import { isContextMenuKey, useContextMenu } from "@/hooks/use-context-menu";
 import { PhoneHeaderActions } from "@/components/layout/phone-header-actions";
-import { cn } from "@/lib/utils";
-import type { AnniversaryDate, ContactCard } from "@/lib/jmap/types";
+import { cn } from "@/lib/cn";
+import type { AnniversaryDate, ContactAddress, ContactCard } from "@/lib/jmap/types";
 import { getContactDisplayName, getContactSortName, hasContactPhoto } from "@/stores/contact-store";
 import { useSettingsStore } from "@/stores/settings-store";
-import { isAppShortcutBlocked } from "@/lib/keyboard";
+import { usePolicyStore } from "@/stores/policy-store";
+import { isAppShortcutBlocked, shortcutKey } from "@/lib/keyboard";
 import { isSingleKeyShortcutOff } from "@/lib/single-key-shortcuts";
 import { useDesktopCommands } from "@/lib/desktop/commands";
 import { ContactRowsSkeleton } from "@/components/boot-skeleton/contacts-skeleton";
@@ -70,6 +71,11 @@ function matchTri(actual: boolean, filter: TriState): boolean {
   return actual === filter;
 }
 
+function addressMatches(a: ContactAddress, lower: string): boolean {
+  const parts = [a.full, a.fullAddress, a.locality, a.region, a.country, a.postcode, a.street, ...(a.components ?? []).map((c) => c.value)];
+  return parts.some((p) => p?.toLowerCase().includes(lower));
+}
+
 function getAnniversaryMonth(date: AnniversaryDate): number | null {
   if (typeof date === "string") {
     const iso = date.match(/^(\d{4})-(\d{2})/);
@@ -81,18 +87,19 @@ function getAnniversaryMonth(date: AnniversaryDate): number | null {
   if ("month" in date && date.month) return date.month;
   if ("utc" in date && date.utc) {
     const d = new Date(date.utc);
-    return isNaN(d.getTime()) ? null : d.getMonth() + 1;
+    return isNaN(d.getTime()) ? null : d.getUTCMonth() + 1;
   }
   return null;
 }
 
-function ToggleChip({ icon, label, value, onClick }: { icon: React.ReactNode; label: string; value: TriState; onClick: () => void }) {
+function ToggleChip({ icon, label, value, onClick, disabled }: { icon: React.ReactNode; label: string; value: TriState; onClick: () => void; disabled?: boolean }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       className={cn(
-        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors border",
+        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors border disabled:pointer-events-none disabled:opacity-50",
         value === true && "bg-primary/10 border-primary/30 text-primary",
         value === false && "bg-muted border-border text-muted-foreground line-through",
         value === null && "bg-background border-border text-muted-foreground hover:text-foreground hover:border-muted-foreground",
@@ -129,6 +136,8 @@ interface ContactListProps {
   onComposeContact?: (contact: ContactCard) => void;
   /** "Merge with…" for one contact. */
   onMergeContact?: (contact: ContactCard) => void;
+  /** "Copy to new contact" for one contact. */
+  onCopyContactToNew?: (contact: ContactCard) => void;
   /** Two or more ticked: merge them. */
   onBulkMerge?: () => void;
   /** One new message to everyone ticked. */
@@ -174,6 +183,7 @@ export function ContactList({
   onAddContactToGroup,
   onComposeContact,
   onMergeContact,
+  onCopyContactToNew,
   onBulkMerge,
   onBulkCompose,
   banner,
@@ -188,12 +198,15 @@ export function ContactList({
 }: ContactListProps) {
   const t = useTranslations("contacts");
   const tx = useTranslations("ux_pim_contact");
-  const tMerge = useTranslations("ux_pim_cimport");
   const tCommon = useTranslations("common");
   const locale = useLocale();
+  const isMobile = useIsMobile();
   const density = useSettingsStore((state) => state.density);
   const groupByLetter = useSettingsStore((state) => state.groupContactsByLetter);
   const sortByLastName = useSettingsStore((state) => state.sortContactsByLastName);
+  // The same setting as on /settings/contacts, so the admin's lock or hide holds here too.
+  const sortLocked = usePolicyStore((state) => state.isSettingLocked("sortContactsByLastName"));
+  const sortHidden = usePolicyStore((state) => state.isSettingHidden("sortContactsByLastName"));
   const updateSetting = useSettingsStore((state) => state.updateSetting);
   const { contextMenu, openContextMenu, openContextMenuFrom, closeContextMenu, menuRef } = useContextMenu<ContactCard>();
   // Opened by a long-press: the menu also offers Select, as touch has no Ctrl+click.
@@ -201,7 +214,8 @@ export function ContactList({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [filters, setFilters] = useState<ListFilters>(EMPTY_FILTERS);
   const activeFilters = countActiveFilters(filters);
-  const exporting = useContactExportBusy();
+  // Touch layout (a phone): the rows' boxes come with a selection, started by a long press.
+  const touch = useMediaQuery("(pointer: coarse)") && isMobile;
 
   const monthNames = useMemo(() => {
     const fmt = new Intl.DateTimeFormat(locale, { month: "long" });
@@ -241,23 +255,7 @@ export function ContactList({
       }
 
       if (locLower) {
-        const match = addresses.some((a) => {
-          const parts: string[] = [];
-          if (a.full) parts.push(a.full);
-          if (a.fullAddress) parts.push(a.fullAddress);
-          if (a.locality) parts.push(a.locality);
-          if (a.region) parts.push(a.region);
-          if (a.country) parts.push(a.country);
-          if (a.postcode) parts.push(a.postcode);
-          if (a.street) parts.push(a.street);
-          if (a.components) {
-            for (const comp of a.components) {
-              if (comp.value) parts.push(comp.value);
-            }
-          }
-          return parts.some((p) => p.toLowerCase().includes(locLower));
-        });
-        if (!match) return false;
+        if (!addresses.some((a) => addressMatches(a, locLower))) return false;
       }
 
       if (domainLower) {
@@ -280,6 +278,9 @@ export function ContactList({
       if (emails.some((e) => e.address?.toLowerCase().includes(lower))) return true;
       if (phones.some((p) => p.number?.toLowerCase().includes(lower))) return true;
       if (orgs.some((o) => o.name?.toLowerCase().includes(lower))) return true;
+      if (orgs.some((o) => o.units?.some((u) => u.name?.toLowerCase().includes(lower)))) return true;
+      if (titles.some((ti) => ti.name?.toLowerCase().includes(lower))) return true;
+      if (addresses.some((a) => addressMatches(a, lower))) return true;
       return false;
     });
   }, [contacts, searchQuery, filters]);
@@ -320,7 +321,6 @@ export function ContactList({
   }, [sorted, locale, sortByLastName]);
 
   const hasSelection = selectedContactIds.size > 0;
-  const pluginContext = useMemo(() => ({ contactIds: [...selectedContactIds] }), [selectedContactIds]);
   const allSelected = sorted.length > 0 && sorted.every(c => selectedContactIds.has(c.id));
 
   // ---- Keyboard (R8): the list keys Mail and Files share --------------------
@@ -367,7 +367,7 @@ export function ContactList({
     } else if (e.key === " " && contact) {
       e.preventDefault();
       onToggleSelection(contact.id);
-    } else if (mod && e.code === "KeyA") {
+    } else if (mod && shortcutKey(e) === "a") {
       e.preventDefault();
       onSelectAll(sortedIds);
     } else if ((e.key === "Delete" || e.key === "Backspace") && !e.altKey) {
@@ -416,23 +416,16 @@ export function ContactList({
                 <Menu />
               </ToolbarButton>
             )}
-            <ToolbarButton
-              label={hasSelection ? (allSelected ? t("bulk.clear") : t("bulk.select_all")) : t("filters.select")}
-              onClick={() => {
-                if (hasSelection) {
-                  if (allSelected) onClearSelection();
-                  else onSelectAll(sortedIds);
-                } else if (sortedIds.length > 0) {
-                  const target = selectedContactId && sortedIds.includes(selectedContactId)
-                    ? selectedContactId
-                    : sortedIds[0];
-                  onToggleSelection(target);
-                }
-              }}
-              active={hasSelection}
-            >
-              {hasSelection ? <CheckSquare /> : <Square />}
-            </ToolbarButton>
+            {/* Select all: the list's one box over the rows' boxes. */}
+            <span className="flex w-6 shrink-0 justify-center">
+              <SelectBox
+                checked={allSelected}
+                mixed={hasSelection && !allSelected}
+                visible
+                onToggle={() => (allSelected ? onClearSelection() : onSelectAll(sortedIds))}
+                label={allSelected ? t("bulk.clear") : t("bulk.select_all")}
+              />
+            </span>
             <ToolbarSearch
               ref={searchRef}
               className="flex-1"
@@ -575,9 +568,10 @@ export function ContactList({
             </div>
 
             {/* Sort order (persisted setting, also on /settings/contacts) */}
+            {!sortHidden && (
             <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-border/50">
               <span className="text-xs text-muted-foreground inline-flex items-center gap-1">
-                <ArrowDownAZ className="w-3.5 h-3.5" />
+                <ArrowUpDown className="w-3.5 h-3.5" />
                 {t("filters.sort_by")}
               </span>
               <ToggleChip
@@ -585,84 +579,18 @@ export function ContactList({
                 label={t("filters.sort_first_name")}
                 value={sortByLastName ? null : true}
                 onClick={() => updateSetting("sortContactsByLastName", false)}
+                disabled={sortLocked}
               />
               <ToggleChip
                 icon={null}
                 label={t("filters.sort_last_name")}
                 value={sortByLastName ? true : null}
                 onClick={() => updateSetting("sortContactsByLastName", true)}
+                disabled={sortLocked}
               />
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Bulk action bar */}
-      {hasSelection && (
-        // One line at any width: below 28rem the buttons show only their icons.
-        <div className="@container px-3 py-1.5 border-b border-border bg-accent/30 flex items-center gap-1 flex-nowrap min-w-0">
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={allSelected ? true : "mixed"}
-            aria-label={allSelected ? t("bulk.clear") : t("bulk.select_all")}
-            title={allSelected ? t("bulk.clear") : t("bulk.select_all")}
-            onClick={() => {
-              if (allSelected) {
-                onClearSelection();
-              } else {
-                onSelectAll(sortedIds);
-              }
-            }}
-            className="p-1 rounded hover:bg-muted/50 transition-colors"
-          >
-            {allSelected ? (
-              <CheckSquare className="w-4 h-4 text-primary" />
-            ) : (
-              <Square className="w-4 h-4 text-muted-foreground" />
             )}
-          </button>
-          <span className="text-xs font-medium text-foreground whitespace-nowrap">
-            {t("bulk.selected", { count: selectedContactIds.size })}
-          </span>
-          <div className="flex-1" />
-          <Button variant="ghost" size="xs" onClick={onBulkAddToGroup} aria-label={t("bulk.add_to_group")} title={t("bulk.add_to_group")} className="shrink-0">
-            <Users className="w-3.5 h-3.5 @md:me-1" />
-            <span className="hidden @md:inline">{t("bulk.add_to_group")}</span>
-          </Button>
-          {onMoveContacts && (
-            <Button variant="ghost" size="xs" onClick={() => onMoveContacts([...selectedContactIds])} aria-label={t("address_books.move_to")} title={t("address_books.move_to")} className="shrink-0">
-              <FolderInput className="w-3.5 h-3.5 @md:me-1" />
-              <span className="hidden @md:inline">{t("address_books.move_to")}</span>
-            </Button>
-          )}
-          {onBulkMerge && selectedContactIds.size > 1 && (
-            <Button variant="ghost" size="xs" onClick={onBulkMerge} aria-label={tMerge("merge_selected")} title={tMerge("merge_selected")} className="shrink-0">
-              <Merge className="w-3.5 h-3.5 @md:me-1" />
-              <span className="hidden @md:inline">{tMerge("merge_selected")}</span>
-            </Button>
-          )}
-          <Button variant="ghost" size="xs" onClick={onBulkExport} disabled={exporting} aria-busy={exporting} aria-label={t("bulk.export")} title={t("bulk.export")} className="shrink-0">
-            {exporting
-              ? <Loader2 className="w-3.5 h-3.5 @md:me-1 animate-spin" />
-              : <Download className="w-3.5 h-3.5 @md:me-1" />}
-            <span className="hidden @md:inline">{exporting ? t("export.exporting") : t("bulk.export")}</span>
-          </Button>
-          <Button
-            variant="ghost"
-            size="xs"
-            onClick={onBulkDelete}
-            aria-label={t("bulk.delete")}
-            title={t("bulk.delete")}
-            className="shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
-          >
-            <Trash2 className="w-3.5 h-3.5 @md:me-1" />
-            <span className="hidden @md:inline">{t("bulk.delete")}</span>
-          </Button>
-          <PluginActions surface="contact-list-actions" context={pluginContext} />
-          <IconButton label={t("bulk.clear")} onClick={onClearSelection}>
-            <X />
-          </IconButton>
+          </div>
         </div>
       )}
 
@@ -710,7 +638,7 @@ export function ContactList({
             // or group on screen: each says so, and both offer New and Import.
             <EmptyState
               compact
-              icon={BookUser}
+              icon={Users}
               title={emptyView ? t("empty_view_title") : t("empty_state_title")}
               description={emptyView ? t("empty_view_hint") : t("empty_state_subtitle")}
               actions={
@@ -761,10 +689,8 @@ export function ContactList({
                     onSelectContact(contact.id);
                   }
                 }}
-                onCheckboxClick={(e) => {
-                  e.stopPropagation();
-                  onToggleSelection(contact.id);
-                }}
+                onCheckboxToggle={() => onToggleSelection(contact.id)}
+                touch={touch}
                 onContextMenu={(e, c) => { setMenuByTouch(false); openContextMenu(e, c); }}
                 onLongPress={(row) => { setMenuByTouch(true); openContextMenuFrom(row, contact); }}
               />
@@ -814,6 +740,7 @@ export function ContactList({
           onAddToGroup={() => onAddContactToGroup(contextMenu.data!.id)}
           onCompose={onComposeContact ? () => onComposeContact(contextMenu.data!) : undefined}
           onMergeWith={onMergeContact ? () => onMergeContact(contextMenu.data!) : undefined}
+          onCopyToNew={onCopyContactToNew ? () => onCopyContactToNew(contextMenu.data!) : undefined}
           onMoveTo={onMoveContacts ? () => onMoveContacts([contextMenu.data!.id]) : undefined}
           onBatchMoveTo={onMoveContacts ? () => onMoveContacts([...selectedContactIds]) : undefined}
           onBatchExport={onBulkExport}

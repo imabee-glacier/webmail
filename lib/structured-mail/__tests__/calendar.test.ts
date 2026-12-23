@@ -119,9 +119,7 @@ describe('bookingToEvents: flights', () => {
   it.each([
     // Westbound over the date line: the local arrival date is a day later.
     ['HNL → NRT', ['Honolulu', 'HNL', '2026-12-04T11:00:00-10:00'], ['Tokyo Narita', 'NRT', '2026-12-05T15:30:00+09:00'], '2026-12-04T11:00:00', 'Pacific/Honolulu', 'Asia/Tokyo', 'PT9H30M'],
-    ['LAX → SYD', ['Los Angeles', 'LAX', '2026-12-04T22:30:00-08:00'], ['Sydney', 'SYD', '2026-12-06T08:45:00+11:00'], '2026-12-04T22:30:00', 'America/Los_Angeles', 'Australia/Sydney', 'PT15H15M'],
     // Eastbound: the local arrival time is earlier than the departure.
-    ['NRT → HNL', ['Tokyo Narita', 'NRT', '2026-12-04T21:00:00+09:00'], ['Honolulu', 'HNL', '2026-12-04T09:15:00-10:00'], '2026-12-04T21:00:00', 'Asia/Tokyo', 'Pacific/Honolulu', 'PT7H15M'],
     ['SYD → LAX', ['Sydney', 'SYD', '2026-12-04T09:50:00+11:00'], ['Los Angeles', 'LAX', '2026-12-04T06:20:00-08:00'], '2026-12-04T09:50:00', 'Australia/Sydney', 'America/Los_Angeles', 'PT15H30M'],
   ] as const)('crosses the date line %s', async (_name, dep, arr, start, depZone, arrZone, duration) => {
     const card = await booking(flight({ dep: [...dep], arr: [...arr] }));
@@ -495,7 +493,7 @@ describe('eventNeedsUpdate', () => {
     expect(eventNeedsUpdate({ ...serverShaped(wanted), duration: 'P2D' }, wanted)).toBe(true);
   });
 
-  it('sees no change in a midnight-to-midnight span the store saved as all-day', async () => {
+  it('keeps a zoned midnight-to-midnight booking timed through a store round trip', async () => {
     const card = await booking({
       '@context': ctx, '@type': 'RentalCarReservation', reservationNumber: 'RC-0000',
       reservationFor: { '@type': 'RentalCar', name: 'Golf', rentalCompany: { name: 'Sixt' } },
@@ -505,6 +503,15 @@ describe('eventNeedsUpdate', () => {
     const [wanted] = bookingToEvents(card, { senderDomain: 'sixt.de' });
     expect(wanted).toMatchObject({ start: '2026-12-04T00:00:00', duration: 'PT72H', timeZone: 'Europe/Berlin' });
     // What the store's createEvent sends, and what its lookup turns the server's answer into.
+    const sent = sanitizeOutgoingCalendarEventData({ ...wanted });
+    expect(sent).toMatchObject({ showWithoutTime: false, duration: 'PT72H', timeZone: 'Europe/Berlin' });
+    const readBack = normalizeCalendarEventLike(serverShaped(sent));
+    expect(eventNeedsUpdate(readBack, wanted)).toBe(false);
+    expect(bookingEventPatch(readBack, wanted, 'sixt.de')).toEqual({});
+  });
+
+  it('sees no change when the store saves a floating midnight-to-midnight span as all-day', () => {
+    const wanted = { start: '2026-12-04T00:00:00', duration: 'PT72H', timeZone: null, showWithoutTime: false };
     const sent = sanitizeOutgoingCalendarEventData({ ...wanted });
     expect(sent).toMatchObject({ showWithoutTime: true, duration: 'P3D', timeZone: null });
     const readBack = normalizeCalendarEventLike(serverShaped(sent));

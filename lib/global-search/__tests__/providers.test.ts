@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseSearchQuery } from '../query-parser';
+import { runGlobalSearch } from '../run-global-search';
+import { DEFAULT_SEARCH_FILTERS } from '@/lib/jmap/search-utils';
 import type { SearchAccount } from '../types';
+import { makeClientDouble } from '@/lib/__tests__/helpers/client-double';
 import {
   connectCalendarClient,
   expandingQueryAnswer,
@@ -14,7 +17,16 @@ import {
 // logins via account/auth stores; all of that is replaced with plain state.
 // ---------------------------------------------------------------------------
 
-const emailState = { emails: [] as unknown[], mailboxes: [] as unknown[] };
+const emailState = {
+  emails: [] as unknown[],
+  mailboxes: [] as unknown[],
+  accountMailboxes: {} as Record<string, unknown[]>,
+  viewingAccountId: null as string | null,
+  selectedMailbox: '',
+  searchQuery: '',
+  searchFilters: DEFAULT_SEARCH_FILTERS,
+  searchMailboxId: '',
+};
 const contactState = { contacts: [] as unknown[], addressBooks: [] as unknown[] };
 const calendarState = { events: [] as unknown[], calendars: [] as unknown[] };
 const fileState: Record<string, unknown> = { lastAction: null, uploadProgress: null, isLoading: false, currentAccountId: null };
@@ -30,8 +42,12 @@ function storeHook(state: object) {
   return hook;
 }
 
-vi.mock('@/stores/email-store', () => ({
+vi.mock('@/stores/email-store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/stores/email-store')>()),
   useEmailStore: storeHook(emailState),
+}));
+vi.mock('@/stores/email/account-clients', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/stores/email/account-clients')>()),
   buildUnifiedAccountClients: (opts?: unknown) => buildUnifiedAccountClients(opts),
 }));
 vi.mock('@/stores/contact-store', async (importOriginal) => ({
@@ -51,7 +67,7 @@ const { calendarProvider, calendarFilterFor } = await import('../providers/calen
 const { filesProvider, invalidateFileSearchCache, pathOfNode, rawFileNodeId } = await import('../providers/files');
 
 function fakeClient(overrides: Record<string, unknown> = {}) {
-  return {
+  return makeClientDouble({
     getAccountId: () => 'jmap-a',
     getContactsAccountId: () => 'jmap-a',
     getCalendarsAccountId: () => 'jmap-a',
@@ -60,7 +76,7 @@ function fakeClient(overrides: Record<string, unknown> = {}) {
     supportsCalendars: () => true,
     supportsFiles: () => true,
     ...overrides,
-  } as unknown as SearchAccount['client'];
+  });
 }
 
 function account(id: string, overrides: Record<string, unknown> = {}): SearchAccount {
@@ -72,6 +88,9 @@ const signal = new AbortController().signal;
 beforeEach(() => {
   emailState.emails = [];
   emailState.mailboxes = [];
+  emailState.accountMailboxes = {};
+  emailState.viewingAccountId = null;
+  emailState.selectedMailbox = '';
   contactState.contacts = [];
   contactState.addressBooks = [];
   calendarState.events = [];
@@ -95,9 +114,10 @@ describe('mail provider', () => {
   it('excludes Trash and Junk by default and lifts the exclusion for is:anything', () => {
     const boxes = [mailbox('in', 'inbox'), mailbox('tr', 'trash'), mailbox('ju', 'junk')];
     const filter = mailFilterFor(parseSearchQuery('report'), entry(boxes) as never);
-    expect(filter).toEqual({ operator: 'AND', conditions: [{ text: 'report' }, { inMailboxOtherThan: ['tr', 'ju'] }] });
+    expect(filter).toEqual({ operator: 'AND', conditions: [{ text: 'report' }, { notKeyword: '$bulwark-note' }, { inMailboxOtherThan: ['tr', 'ju'] }] });
+    // is:anything lifts Trash and Junk, never the team notes.
     const anything = mailFilterFor(parseSearchQuery('report is:anything'), entry(boxes) as never);
-    expect(anything).toEqual({ text: 'report' });
+    expect(anything).toEqual({ operator: 'AND', conditions: [{ text: 'report' }, { notKeyword: '$bulwark-note' }] });
   });
 
   it('searches only the role folder for in:trash, using originalId on shared entries', () => {
@@ -107,6 +127,72 @@ describe('mail provider', () => {
     expect(filter).toEqual({ operator: 'AND', conditions: [{ text: 'x' }, { inMailbox: 'tr' }] });
   });
 
+  it.each(['trash', 'junk'])('does not merge cached Inbox mail into in:%s results', async (role) => {
+    const boxes = [mailbox('in', 'inbox'), mailbox('special', role)];
+    const inbox = { id: 'cached-inbox', subject: 'Budget', keywords: {}, mailboxIds: { in: true } };
+    const scoped = { ...inbox, id: 'role-mail', mailboxIds: { special: true } };
+    emailState.mailboxes = boxes;
+    emailState.emails = [inbox];
+    const advancedSearchEmails = vi.fn(async () => ({ emails: [scoped], hasMore: false, total: 1 }));
+    buildUnifiedAccountClients.mockResolvedValue([entry(boxes, { advancedSearchEmails })]);
+
+    const onUpdate = vi.fn();
+    const result = await runGlobalSearch({
+      parsed: parseSearchQuery(`in:${role} budget`), providers: [mailProvider],
+      accounts: [account('login-a')], signal, localLimit: 10, remoteLimit: 10, onUpdate,
+    });
+
+    expect(advancedSearchEmails).toHaveBeenCalledTimes(1);
+    expect.soft(onUpdate.mock.calls[0][0].hits.mail.map((hit: { id: string }) => hit.id)).toEqual([]);
+    expect(result.hits.mail.map((hit) => hit.id)).toEqual(['role-mail']);
+  });
+
+  it('checks the mailbox role in each cached message’s own login and JMAP account', () => {
+    emailState.mailboxes = [mailbox('box', 'trash')];
+    emailState.accountMailboxes = {
+      'login-b|jmap-a': [mailbox('box', 'inbox')],
+      'login-a|team': [mailbox('team:tr', 'trash', { originalId: 'tr', isShared: true, accountId: 'team' })],
+    };
+    const row = { subject: 'Budget', keywords: {}, mailboxIds: { box: true }, sourceAccountId: 'jmap-a' };
+    emailState.emails = [
+      { ...row, id: 'own-trash', sourceClientAccountId: 'login-a' },
+      { ...row, id: 'other-inbox', sourceClientAccountId: 'login-b' },
+      { ...row, id: 'shared-trash', sourceClientAccountId: 'login-a', sourceAccountId: 'team', mailboxIds: { 'team:tr': true } },
+      { ...row, id: 'shared-inbox', sourceClientAccountId: 'login-a', sourceAccountId: 'team' },
+    ];
+
+    expect(mailProvider.local(parseSearchQuery('in:trash budget'), [account('login-a'), account('login-b')], 10))
+      .toMatchObject([
+        { id: 'own-trash', localAccountId: 'login-a', jmapAccountId: 'jmap-a' },
+        { id: 'shared-trash', localAccountId: 'login-a', jmapAccountId: 'team' },
+      ]);
+  });
+
+  it('uses the browsed login for cached mail without source stamps', () => {
+    emailState.viewingAccountId = 'login-b';
+    emailState.mailboxes = [mailbox('box', 'inbox')];
+    emailState.accountMailboxes = { 'login-b': [mailbox('box', 'junk')] };
+    emailState.emails = [{ id: 'junk-mail', subject: 'Budget', keywords: {}, mailboxIds: { box: true } }];
+
+    expect(mailProvider.local(parseSearchQuery('in:junk budget'), [account('login-a'), account('login-b')], 10))
+      .toMatchObject([{ id: 'junk-mail', localAccountId: 'login-b' }]);
+  });
+
+  it.each(['trash', 'junk'])('skips a shared account with no matching folder for in:%s', async (role) => {
+    const matchingSearch = vi.fn(async () => ({ emails: [{ id: 'matching', mailboxIds: { special: true } }], hasMore: false, total: 1 }));
+    const sharedSearch = vi.fn(async () => ({ emails: [{ id: 'shared-inbox', mailboxIds: { in: true } }], hasMore: false, total: 1 }));
+    buildUnifiedAccountClients.mockResolvedValue([
+      entry([mailbox('special', role)], { advancedSearchEmails: matchingSearch }),
+      entry([mailbox('in', 'inbox')], { isShared: true, jmapAccountId: 'shared', advancedSearchEmails: sharedSearch }),
+    ]);
+
+    const result = await mailProvider.remote(parseSearchQuery(`in:${role} budget`), account('login-a'), { limit: 10, signal });
+
+    expect(matchingSearch).toHaveBeenCalledTimes(1);
+    expect.soft(sharedSearch).not.toHaveBeenCalled();
+    expect(result.hits.map((hit) => hit.id)).toEqual(['matching']);
+  });
+
   it('sends every quoted phrase as its own condition beside the folder conditions', () => {
     const boxes = [mailbox('in', 'inbox'), mailbox('tr', 'trash'), mailbox('ju', 'junk')];
     const filter = mailFilterFor(parseSearchQuery('"annual report" 2024 "draft"'), entry(boxes) as never);
@@ -114,7 +200,7 @@ describe('mail provider', () => {
       operator: 'AND',
       conditions: [
         { text: '"annual report"' }, { text: '2024' }, { text: '"draft"' },
-        { inMailboxOtherThan: ['tr', 'ju'] },
+        { notKeyword: '$bulwark-note' }, { inMailboxOtherThan: ['tr', 'ju'] },
       ],
     });
     const trash = mailFilterFor(parseSearchQuery('in:trash "annual report" budg*'), entry(boxes) as never);
@@ -141,6 +227,25 @@ describe('mail provider', () => {
     expect(emailMatchesFilters(email as never, parseSearchQuery('after:2026-06-01'))).toBe(false);
   });
 
+  it('is:untagged leaves out every defined tag, on the server and in the cache', async () => {
+    const { useSettingsStore } = await import('@/stores/settings-store');
+    useSettingsStore.setState({ emailKeywords: [{ id: 'work' }] } as never);
+    try {
+      const boxes = [mailbox('in', 'inbox')];
+      expect(mailFilterFor(parseSearchQuery('report is:untagged'), entry(boxes) as never)).toEqual({
+        operator: 'AND',
+        conditions: [{ text: 'report' }, { notKeyword: '$label:work' }, { notKeyword: '$color:work' }, { notKeyword: '$bulwark-note' }],
+      });
+      const email = (keywords: Record<string, boolean>) => ({ id: 'm1', subject: 'x', keywords, mailboxIds: {} }) as never;
+      const untagged = parseSearchQuery('is:untagged');
+      expect(emailMatchesFilters(email({ $seen: true }), untagged)).toBe(true);
+      expect(emailMatchesFilters(email({ '$label:Work': true }), untagged)).toBe(false);
+      expect(emailMatchesFilters(email({ '$color:work': true }), untagged)).toBe(false);
+    } finally {
+      useSettingsStore.setState({ emailKeywords: undefined } as never);
+    }
+  });
+
   it('stamps local hits with login + owner and never returns another login’s cache rows', () => {
     emailState.emails = [
       { id: 'm1', subject: 'Report A', receivedAt: '2026-01-01T00:00:00Z', keywords: {}, mailboxIds: {}, sourceClientAccountId: 'login-a', sourceAccountId: 'jmap-a', sourceFolder: 'Inbox' },
@@ -162,8 +267,8 @@ describe('mail provider', () => {
     ]);
     const result = await mailProvider.remote(parseSearchQuery('zebra'), account('login-a'), { limit: 25, signal });
     expect(buildUnifiedAccountClients).toHaveBeenCalledWith({ includeGroup: true, scopeToClientAccountId: 'login-a' });
-    // The stub login has no trash/junk role folders, so no exclusion is added.
-    expect(advancedSearchEmails).toHaveBeenCalledWith({ text: 'zebra' }, undefined, 25, 0, { palette: true });
+    // The stub login has no trash/junk role folders: only the team notes are left out.
+    expect(advancedSearchEmails).toHaveBeenCalledWith({ operator: 'AND', conditions: [{ text: 'zebra' }, { notKeyword: '$bulwark-note' }] }, undefined, 25, 0, { palette: true });
     expect(result.hasMore).toBe(true);
     expect(result.hits[0]).toMatchObject({
       id: 'm9', localAccountId: 'login-a', jmapAccountId: 'jmap-a', source: 'remote', subtitle: 'Inbox',

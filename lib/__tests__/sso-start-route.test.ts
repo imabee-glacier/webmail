@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('next/server', () => ({
   NextResponse: {
@@ -45,16 +45,19 @@ vi.mock('@/lib/oauth/token-exchange', () => ({
   getDiscoveryValidator: () => undefined,
 }));
 
+const provider = vi.hoisted(() => ({ scopes: 'openid email', supported: undefined as string[] | undefined }));
 vi.mock('@/lib/oauth/discovery', () => ({
   discoverOAuth: async () => ({
     issuer: 'https://idp.example.com',
     authorization_endpoint: 'https://idp.example.com/authorize',
     token_endpoint: 'https://idp.example.com/token',
+    ...(provider.supported ? { scopes_supported: provider.supported } : {}),
   }),
 }));
 
 vi.mock('@/lib/oauth/tokens', () => ({
-  getOauthScopes: () => 'openid email',
+  getOauthScopes: () => provider.scopes,
+  refreshTokenCookieName: (slot: number) => `jmap_rt_${slot}`,
   refreshTokenServerCookieName: (slot: number) => `jmap_rt_server_${slot}`,
 }));
 
@@ -68,7 +71,7 @@ vi.mock('@/lib/auth/session-secret', () => ({
 
 const configValues = vi.hoisted(() => ({ desktopBrowserSignIn: true } as Record<string, unknown>));
 vi.mock('@/lib/admin/config-manager', () => ({
-  configManager: { get: (key: string) => (key in configValues ? configValues[key] : '') },
+  configManager: { ensureLoaded: async () => {}, get: (key: string) => (key in configValues ? configValues[key] : '') },
 }));
 
 function mockRequest(body: Record<string, unknown>): unknown {
@@ -76,7 +79,7 @@ function mockRequest(body: Record<string, unknown>): unknown {
     json: async () => body,
     headers: {
       get: (k: string) =>
-        k === 'origin' ? 'https://mail.example.com' : k === 'host' ? 'mail.example.com' : null,
+        k === 'origin' ? 'https://mail.example.com' : k === 'host' ? 'mail.example.com' : k === 'content-type' ? 'application/json' : null,
     },
     nextUrl: { origin: 'https://mail.example.com' },
   };
@@ -107,6 +110,38 @@ describe('sso start route', () => {
 
     expect(status).toBe(200);
     expect(getRequiredConfig).toHaveBeenCalledWith('server-b');
+  });
+
+  describe('on a host bound to a server (#2273)', () => {
+    beforeEach(() => {
+      configValues.jmapServers = [
+        { id: 'org1', label: 'Org 1', url: 'https://jmap.org1.example' },
+        { id: 'org2', label: 'Org 2', url: 'https://jmap.org2.example' },
+      ];
+      configValues.domainBranding = [{ host: 'mail.example.com', loginServerId: 'org2' }];
+    });
+    afterEach(() => {
+      delete configValues.jmapServers;
+      delete configValues.domainBranding;
+    });
+
+    it.each([['none', {}], ['another one', { server_id: 'org1' }]])('signs in to that server when the request names %s', async (_, named) => {
+      const { status, body } = await callRoute({ redirect_uri: 'https://mail.example.com/en/auth/callback', ...named });
+      expect(status).toBe(200);
+      expect(getRequiredConfig).toHaveBeenCalledWith('org2');
+      expect(encrypted.last).toMatchObject({ server_id: 'org2' });
+      expect(new URL(body.authorize_url).searchParams.get('redirect_uri')).toBe('https://mail.example.com/en/auth/callback');
+    });
+
+    it('sends nobody back to another host', async () => {
+      expect((await callRoute({ redirect_uri: 'https://mail.org1.example/en/auth/callback' })).status).toBe(400);
+    });
+
+    it('keeps a step-up with the account\'s own server', async () => {
+      cookieValues.set('jmap_rt_server_1', 'org1');
+      await callRoute({ redirect_uri: 'https://mail.example.com/en/auth/callback', purpose: 'reauth', slot: 1 });
+      expect(getRequiredConfig).toHaveBeenCalledWith('org1');
+    });
   });
 
   it('ignores the slot cookie for a regular login', async () => {
@@ -154,6 +189,40 @@ describe('sso start route', () => {
     const { body } = await callRoute({ redirect_uri: 'https://mail.example.com/auth/callback' });
 
     expect(new URL(body.authorize_url).searchParams.has('resource')).toBe(false);
+  });
+
+  // Pocket ID: the API's scopes are granted per resource and are not in the
+  // provider's own scopes_supported (#1583).
+  describe('configured Stalwart scopes and a provider that does not list them', () => {
+    const SECURITY = 'urn:stalwart:oauth:scope:security';
+    const configured = `openid email profile urn:ietf:params:oauth:scope:mail ${SECURITY}`;
+    const scopeOf = (url: string) => new URL(url).searchParams.get('scope');
+
+    beforeEach(() => {
+      provider.scopes = configured;
+      provider.supported = ['openid', 'profile', 'email', 'groups', 'offline_access'];
+    });
+    afterEach(() => {
+      provider.scopes = 'openid email';
+      provider.supported = undefined;
+    });
+
+    it('are sent with the resource they belong to', async () => {
+      getRequiredConfig.mockReturnValueOnce({
+        clientId: 'client',
+        discoveryUrl: 'https://idp.example.com',
+        resource: 'https://mail.example.com',
+      });
+      const { body } = await callRoute({ redirect_uri: 'https://mail.example.com/auth/callback' });
+
+      expect(scopeOf(body.authorize_url)).toBe(configured);
+    });
+
+    it('are left out without a resource, as for a server entry\'s own provider', async () => {
+      const { body } = await callRoute({ redirect_uri: 'https://mail.example.com/auth/callback' });
+
+      expect(scopeOf(body.authorize_url)).toBe('openid email profile urn:ietf:params:oauth:scope:mail');
+    });
   });
 });
 

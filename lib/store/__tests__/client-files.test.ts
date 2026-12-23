@@ -6,11 +6,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { JMAPClient } from '@/lib/jmap/client';
 import { fileNodeKind } from '@/lib/jmap/filenode-kind';
-import { setOfflineHooks, type OfflineHooks } from '@/lib/jmap/offline-hooks';
+import { setOfflineHooks } from '@/lib/jmap/offline-hooks';
+import { type OfflineHooks } from '@/lib/jmap/offline-hooks';
 import { DEFAULT_SCOPE } from '../area';
 import { AccountEngine } from '../engine/account-engine';
 import { filesArea } from '../files';
-import { FakeFiles, FILES, FILES_SESSION, SHARED_FILES_ACCOUNT, type FakeFilesOptions } from './helpers/fake-files';
+import { FakeFiles, FILES_SESSION, SHARED_FILES_ACCOUNT } from './helpers/fake-files';
 import { openMemoryStore } from './helpers/node-adapter';
 
 afterEach(() => setOfflineHooks(null));
@@ -40,12 +41,8 @@ async function offlineClient(server: FakeFiles): Promise<JMAPClient> {
 }
 
 describe('file listing offline', () => {
-  it.each<[string, FakeFilesOptions]>([
-    ['nodeType (0.16.6 and later, 1.0 as tested)', { style: 'nodeType' }],
-    ['blobId null only (0.16.0-5)', { style: 'blob' }],
-    ['@type and mediaType (1.0.0)', { style: 'draft' }],
-  ])('tells folders from files: %s', async (_label, options) => {
-    const server = new FakeFiles(options);
+  it('tells folders from files by @type', async () => {
+    const server = new FakeFiles();
     const folder = server.addFolder('Docs');
     server.addFile('note.txt', folder.id);
     const client = await offlineClient(server);
@@ -61,7 +58,7 @@ describe('file listing offline', () => {
   });
 
   it('lists an account larger than one /get, ending its paging cleanly', async () => {
-    const server = new FakeFiles({ getAll: 'refuse' });
+    const server = new FakeFiles();
     const folder = server.addFolder('Docs');
     for (let i = 0; i < 700; i += 1) server.addFile(`f${i}`, folder.id);
     const client = await offlineClient(server);
@@ -82,7 +79,6 @@ describe('file listing offline', () => {
     const server = new FakeFiles();
     const client = await offlineClient(server);
     await expect(client.createFileDirectory('New', null)).rejects.toThrow();
-    expect(FILES in FILES_SESSION.capabilities).toBe(true);
     expect(server.calls.some(([n]) => n === 'FileNode/set')).toBe(false);
   });
 });

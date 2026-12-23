@@ -11,6 +11,10 @@ vi.mock('node:fs/promises', async (orig) => ({
   }),
 }));
 
+const FRAME_KEY = { alg: 'mldsa65-ed25519', publicKey: 'S0VZ' };
+const signingKey = vi.hoisted(() => ({ get: async (): Promise<{ alg: string; publicKey: string }> => ({ alg: 'mldsa65-ed25519', publicKey: 'S0VZ' }) }));
+vi.mock('@/lib/admin/plugin-signing', () => ({ getFrameKey: () => signingKey.get() }));
+
 import { GET as untrusted } from '@/app/(sandbox)/plugin-sandbox/route';
 import { GET as privileged } from '@/app/(sandbox)/plugin-sandbox-privileged/route';
 
@@ -56,6 +60,20 @@ describe('plugin sandbox document', () => {
     expect(background).not.toContain('chunk-DOM.js');
   });
 
+  // Every file is a round trip in every frame (opaque origins get no HTTP cache).
+  it('gives slot frames their own script with the renderer in it, and only its chunks', async () => {
+    files.set(MANIFEST, JSON.stringify({ script: 'runtime-ABC.js', style: 'kit-123.css', preload: ['chunk-ICONS.js'], slotScript: 'slot-XYZ.js', slotPreload: ['chunk-REACT.js'] }));
+    const slot = await (await untrusted(new Request('http://localhost:3000/plugin-sandbox?frame=slot', { headers: { 'x-nonce': 'n' } }))).text();
+    const background = await (await untrusted(request())).text();
+
+    expect(slot).toContain('src="/plugin-sandbox-assets/slot-XYZ.js"');
+    expect(slot).toContain('href="/plugin-sandbox-assets/chunk-REACT.js"');
+    expect(slot).not.toContain('runtime-ABC.js');
+    expect(slot).not.toContain('chunk-ICONS.js');
+    expect(background).toContain('src="/plugin-sandbox-assets/runtime-ABC.js"');
+    expect(background).not.toContain('slot-XYZ.js');
+  });
+
   it('serves the assets under the base path', async () => {
     vi.stubEnv('NEXT_PUBLIC_BASE_PATH', '/webmail');
     const html = await (await untrusted(request())).text();
@@ -77,5 +95,50 @@ describe('plugin sandbox document', () => {
 
     expect(res.status).toBe(503);
     expect(await res.text()).toContain('build-plugin-sandbox');
+  });
+});
+
+// PLUGIN_FRAME_SUBDOMAIN (frame-origin.ts): on the plugin origin the runtime
+// takes its host from the document, which proxy.ts names in a request header.
+describe('the webmail origin in a plugin-origin document', () => {
+  const named = (origin: string) => new Request('http://plugins.localhost:3000/plugin-sandbox-privileged', {
+    headers: { 'x-nonce': 'n0nce', 'x-plugin-host-origin': origin },
+  });
+
+  it('is written for the runtime to read', async () => {
+    const html = await (await privileged(named('http://localhost:3000'))).text();
+
+    expect(html).toContain('<meta name="bulwark-host-origin" content="http://localhost:3000">');
+  });
+
+  it('is left out on the webmail origin', async () => {
+    expect(await (await privileged(request())).text()).not.toContain('bulwark-host-origin');
+    expect(await (await privileged(named(''))).text()).not.toContain('bulwark-host-origin');
+  });
+
+  it('comes with the key the frame checks its bundle against', async () => {
+    const html = await (await privileged(named('http://localhost:3000'))).text();
+
+    // The key with its algorithm, as JSON in the attribute.
+    expect(html).toContain('<meta name="bulwark-bundle-key" content="{&#34;alg&#34;:&#34;mldsa65-ed25519&#34;,&#34;publicKey&#34;:&#34;S0VZ&#34;}">');
+    const content = html.match(/name="bulwark-bundle-key" content="([^"]*)"/)?.[1].replace(/&#34;/g, '"');
+    expect(JSON.parse(content!)).toEqual(FRAME_KEY);
+    expect(await (await privileged(request())).text()).not.toContain('bulwark-bundle-key');
+  });
+
+  // The frame then runs nothing: it never falls back to taking the page's word.
+  it('carries no key when the server has none to give', async () => {
+    signingKey.get = async () => { throw new Error('no key'); };
+    const html = await (await privileged(named('http://localhost:3000'))).text();
+    signingKey.get = async () => FRAME_KEY;
+
+    expect(html).toContain('bulwark-host-origin');
+    expect(html).not.toContain('bulwark-bundle-key');
+  });
+
+  it('cannot break out of the attribute', async () => {
+    const html = await (await privileged(named('"><script>alert(1)</script>'))).text();
+
+    expect(html).not.toContain('<script>alert(1)');
   });
 });

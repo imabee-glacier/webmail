@@ -33,6 +33,7 @@ Bulwark Webmail is a self-hosted webmail client for [Stalwart Mail Server](https
 - [Documentation](#documentation)
 - [Development](#development)
 - [Use of AI](#use-of-ai)
+- [Sponsors](#sponsors)
 - [Community and support](#community-and-support)
 - [License](#license)
 
@@ -75,6 +76,8 @@ Then open `http://localhost:3000`. A setup wizard asks for your Stalwart server 
 
 | Method | Guide |
 | --- | --- |
+| Debian or Ubuntu server, with HTTPS and automatic updates | [Installer](https://bulwarkmail.org/docs/deployment/installer) |
+| VM image or Proxmox VE | [VM image](https://bulwarkmail.org/docs/deployment/installer/vm-image), [Proxmox VE](https://bulwarkmail.org/docs/deployment/installer/proxmox) |
 | Docker Compose | [Compose](https://bulwarkmail.org/docs/deployment/docker/compose) |
 | Behind a reverse proxy or on a sub-path | [Reverse proxy](https://bulwarkmail.org/docs/deployment/docker/reverse-proxy) |
 | From source, without Docker | [Manual install](https://bulwarkmail.org/docs/deployment/manual) |
@@ -146,10 +149,17 @@ Bulwark itself has no AI features and doesn't send your mail, contacts, calendar
 
 Contributors can use AI tools too, as long as they use capable, current models and not small or outdated ones. The [contributing guide](https://bulwarkmail.org/docs/development/contributing#ai-assisted-contributions) explains what we expect.
 
+## Sponsors
+
+<a href="https://neode.sk"><picture><source media="(prefers-color-scheme: dark)" srcset="screenshots/dark-sponsor-neodesk.svg" /><img src="screenshots/light-sponsor-neodesk.svg" alt="NeoDesk" height="40" /></picture></a>
+
+[NeoDesk](https://neode.sk) is a self-hosted remote desktop server for the RustDesk client, with a web console for your devices.
+
 ## Community and support
 
 - Questions: check [Troubleshooting](https://bulwarkmail.org/docs/guides/troubleshooting), then ask on [Discord](https://discord.gg/tYCujymGrT).
 - Bugs and feature requests: open a [GitHub issue](https://github.com/bulwarkmail/webmail/issues).
+- Support contracts: we are planning to offer support and enterprise support contracts. Tell us what your organisation needs through the [support request form](https://bulwarkmail.org/organisations#support).
 - Security vulnerabilities: report them privately to [dev@bulwarkmail.org](mailto:dev@bulwarkmail.org) or through a [security advisory](https://github.com/bulwarkmail/webmail/security/advisories/new), never in a public issue.
 - Release notes: [CHANGELOG.md](CHANGELOG.md) and the [GitHub releases](https://github.com/bulwarkmail/webmail/releases).
 

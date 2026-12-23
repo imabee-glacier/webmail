@@ -312,6 +312,75 @@ describe('api.calendar', () => {
       title: 'New', calendarId: BIRTHDAY_CALENDAR_ID, start: '2026-05-15T10:00', end: '2026-05-15T11:00',
     })).rejects.toThrow(/no calendar with id "__birthday-calendar__"/);
   });
+
+  it('includes birthdays from every address book without a choice, subscribed or not', async () => {
+    useSettingsStore.setState({ showBirthdayCalendar: true });
+    useContactStore.setState({
+      addressBooks: [
+        { id: 'ab-main', name: 'Contacts', isSubscribed: true } as never,
+        { id: 'ab-arch', name: 'Archive', isSubscribed: false } as never,
+      ],
+      contacts: [
+        {
+          id: 'c-main',
+          addressBookIds: { 'ab-main': true },
+          name: { full: 'Alice Main' },
+          anniversaries: { b1: { kind: 'birth', date: '1990-05-15' } },
+        } as never,
+        {
+          id: 'c-arch',
+          addressBookIds: { 'ab-arch': true },
+          name: { full: 'Bob Archive' },
+          anniversaries: { b1: { kind: 'birth', date: '1988-05-16' } },
+        } as never,
+      ],
+    });
+
+    const events = await call(READ_WITH_CONTACTS, 'calendar.getEvents', {
+      from: '2026-05-01', to: '2026-06-01',
+    }) as { id: string; calendarId: string }[];
+    expect(events.filter((e) => e.calendarId === BIRTHDAY_CALENDAR_ID).map((e) => e.id))
+      .toEqual(['birthday-c-main-b1-2026', 'birthday-c-arch-b1-2026']);
+
+    const archiveEvent = await call(READ_WITH_CONTACTS, 'calendar.getEvent', 'birthday-c-arch-b1-2026');
+    expect(archiveEvent).not.toBeNull();
+  });
+
+  it('respects explicit birthdayAddressBooks choices in getEvents and getEvent', async () => {
+    useSettingsStore.setState({
+      showBirthdayCalendar: true,
+      birthdayAddressBooks: { 'acc-1': { 'ab-main': false, 'ab-arch': true } },
+    } as never);
+    useContactStore.setState({
+      addressBooks: [
+        { id: 'ab-main', name: 'Contacts', isSubscribed: true, localAccountId: 'acc-1' } as never,
+        { id: 'ab-arch', name: 'Archive', isSubscribed: false, localAccountId: 'acc-1' } as never,
+      ],
+      contacts: [
+        {
+          id: 'c-main',
+          addressBookIds: { 'ab-main': true },
+          name: { full: 'Alice Main' },
+          anniversaries: { b1: { kind: 'birth', date: '1990-05-15' } },
+        } as never,
+        {
+          id: 'c-arch',
+          addressBookIds: { 'ab-arch': true },
+          name: { full: 'Bob Archive' },
+          anniversaries: { b1: { kind: 'birth', date: '1988-05-16' } },
+        } as never,
+      ],
+    });
+
+    const events = await call(READ_WITH_CONTACTS, 'calendar.getEvents', {
+      from: '2026-05-01', to: '2026-06-01',
+    }) as { id: string; calendarId: string }[];
+    expect(events.filter((e) => e.calendarId === BIRTHDAY_CALENDAR_ID).map((e) => e.id))
+      .toEqual(['birthday-c-arch-b1-2026']);
+
+    const archiveEvent = await call(READ_WITH_CONTACTS, 'calendar.getEvent', 'birthday-c-arch-b1-2026');
+    expect(archiveEvent).toEqual(expect.objectContaining({ id: 'birthday-c-arch-b1-2026' }));
+  });
 });
 
 describe('api.tasks', () => {
@@ -320,6 +389,24 @@ describe('api.tasks', () => {
     expect((await call(READ, 'tasks.list', { includeCompleted: true }) as { id: string }[]).map((t) => t.id)).toEqual(['t1', 't2']);
     expect(await call(READ, 'tasks.get', 't2')).toEqual(expect.objectContaining({ id: 't2', isComplete: true }));
     await expect(call(READ, 'tasks.list', { includeCompleted: 'yes' })).rejects.toThrow(/true or false/);
+  });
+
+  it('lists only the calendars named by calendarIds', async () => {
+    await call(READ, 'tasks.list');
+    expect(client.getCalendarTasks).toHaveBeenLastCalledWith(undefined);
+    await call(READ, 'tasks.list', { calendarIds: ['c1', 'shared:c2'] });
+    expect(client.getCalendarTasks).toHaveBeenLastCalledWith(['c1', 'shared:c2']);
+    await expect(call(READ, 'tasks.list', { calendarIds: [] })).rejects.toThrow(/1 to 100 ids/);
+    await expect(call(READ, 'tasks.list', { calendarIds: 'c1' })).rejects.toThrow(/1 to 100 ids/);
+    await expect(call(READ, 'tasks.list', { calendarIds: [7] })).rejects.toThrow(/calendarIds\[0\]/);
+  });
+
+  it('never asks the server for the birthday calendar, and reads nothing when it is the only one named', async () => {
+    await call(READ, 'tasks.list', { calendarIds: ['c1', BIRTHDAY_CALENDAR_ID, 'c1'] });
+    expect(client.getCalendarTasks).toHaveBeenLastCalledWith(['c1']);
+    client.getCalendarTasks.mockClear();
+    await expect(call(READ, 'tasks.list', { calendarIds: [BIRTHDAY_CALENDAR_ID] })).resolves.toEqual([]);
+    expect(client.getCalendarTasks).not.toHaveBeenCalled();
   });
 
   it('needs tasks:read and tasks:write', async () => {
@@ -681,5 +768,44 @@ describe('api.tasks links and relations', () => {
     await call(WRITE, 'tasks.update', 't1', { links: { mail: { href: 'https://mail.example/m1' } } });
     expect(updates()[0]).toEqual({ 'links/mail': link('https://mail.example/m1') });
     expect(Object.keys(useTaskStore.getState().tasks[0].links ?? {})).toEqual(['att', 'mail']);
+  });
+});
+
+describe('api.tasks keywords', () => {
+  const updates = () => client.updateCalendarTask.mock.calls.map((c) => c[1] as Record<string, unknown>);
+
+  it('creates a task with keywords and returns them', async () => {
+    await call(WRITE, 'tasks.create', { title: 'Call back', keywords: { 'follow-up': true } });
+    expect(client.createCalendarTask).toHaveBeenCalledWith(expect.objectContaining({
+      keywords: { 'follow-up': true },
+    }));
+    client.getCalendarTasks.mockResolvedValue([task({ keywords: { 'follow-up': true, other: true } })]);
+    expect(await call(READ, 'tasks.get', 't1')).toEqual(expect.objectContaining({
+      keywords: ['follow-up', 'other'],
+    }));
+  });
+
+  it('refuses bad keywords', async () => {
+    const create = (over: Record<string, unknown>) => call(WRITE, 'tasks.create', { title: 'x', ...over });
+    await expect(create({ keywords: { 'has space': true } })).rejects.toThrow(/1-64 letters/);
+    await expect(create({ keywords: { k: 'yes' } })).rejects.toThrow(/must be true/);
+    await expect(create({ keywords: ['k'] })).rejects.toThrow(/object keyed by id/);
+    const eleven = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`k${i}`, true]));
+    await expect(create({ keywords: eleven })).rejects.toThrow(/at most 10 entries/);
+    expect(client.createCalendarTask).not.toHaveBeenCalled();
+  });
+
+  it('merges by key with patch paths, keeping keywords another app wrote', async () => {
+    useTaskStore.setState({ tasks: [task({ keywords: null })] });
+    await call(WRITE, 'tasks.update', 't1', { keywords: { 'follow-up': true } });
+    // No keywords yet: written whole.
+    expect(updates()[0]).toEqual({ keywords: { 'follow-up': true } });
+
+    useTaskStore.setState({ tasks: [task({ keywords: { theirs: true, old: true } })] });
+    client.getCalendarEvent.mockImplementation(async (id: string) => (id === 't1'
+      ? { id: 't1', links: null, alerts: null, relatedTo: null, keywords: { theirs: true, old: true } }
+      : null));
+    await call(WRITE, 'tasks.update', 't1', { keywords: { 'follow-up': true, old: null } });
+    expect(updates()[1]).toEqual({ 'keywords/follow-up': true, 'keywords/old': null });
   });
 });

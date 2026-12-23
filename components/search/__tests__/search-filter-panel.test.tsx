@@ -35,6 +35,22 @@ describe('SearchFilterPanel', () => {
     expect(onChange).toHaveBeenLastCalledWith({ isStarred: null }, 'now');
   });
 
+  it('turns No tags on and off', () => {
+    const { onChange } = renderPanel();
+    const chip = screen.getByRole('button', { name: 'no_tags' });
+    expect(chip.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(chip);
+    expect(onChange).toHaveBeenLastCalledWith({ untagged: true }, 'now');
+  });
+
+  it('shows an active No tags chip as pressed and turns it off', () => {
+    const { onChange } = renderPanel({ untagged: true });
+    const chip = screen.getByRole('button', { name: 'no_tags' });
+    expect(chip.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(chip);
+    expect(onChange).toHaveBeenLastCalledWith({ untagged: false }, 'now');
+  });
+
   it('shows every field at once, and debounces the text ones', () => {
     const { onChange } = renderPanel();
     fireEvent.change(screen.getByLabelText('from'), { target: { value: 'alice' } });
@@ -58,7 +74,7 @@ describe('SearchFilterPanel', () => {
   it('opens the custom range with both dates', () => {
     renderPanel({ dateAfter: '2026-01-01', dateBefore: '2026-02-01' });
     expect((screen.getByLabelText('date_within') as HTMLSelectElement).value).toBe('custom');
-    expect((screen.getByLabelText('date_after') as HTMLInputElement).value).toBe('2026-01-01');
+    expect((screen.getByLabelText('date_after') as HTMLInputElement).value).toBe('01/01/2026');
   });
 
   it('shows the custom fields as soon as Custom is picked, before any date is set', () => {
@@ -86,5 +102,22 @@ describe('SearchFilterPanel', () => {
     fireEvent.submit(screen.getByLabelText('subject').closest('form')!);
     fireEvent.click(screen.getByRole('button', { name: 'search' }));
     expect(onDone).toHaveBeenCalledTimes(2);
+  });
+
+  // Save search sat alone on a row under the panel, in another size than Search.
+  it('puts the buttons it is given on the Search row', () => {
+    render(
+      <SearchFilterPanel
+        filters={DEFAULT_SEARCH_FILTERS}
+        onChange={vi.fn()}
+        onClearAll={vi.fn()}
+        onDone={vi.fn()}
+        footerStart={<button type="button">save search</button>}
+      />,
+    );
+    const save = screen.getByRole('button', { name: 'save search' });
+    const search = screen.getByRole('button', { name: 'search' });
+    expect(save.closest('form')).not.toBeNull();
+    expect(save.parentElement!.parentElement).toBe(search.parentElement);
   });
 });

@@ -1,3 +1,5 @@
+import { jmapErrorType } from './core/errors';
+
 /**
  * A listing across JMAP accounts where at least one account couldn't answer.
  * It carries what the others gave. An account that failed isn't an account
@@ -13,6 +15,24 @@ export class PartialAccountsError<T> extends Error {
     super(cause instanceof Error ? cause.message : 'An account could not answer');
     this.name = 'PartialAccountsError';
   }
+}
+
+/**
+ * Whether a method error from a shared account means it grants this user no
+ * access to that kind of data at all. Stalwart lists capabilities on a shared
+ * account that its shares don't cover, so the fan-outs over shared accounts
+ * probe on suspicion and this is the expected answer: nothing there, not a
+ * failure. Stalwart answers `accountNotSupportedByMethod` for an account
+ * that only shared a mail folder; `forbidden` and `accountNotFound` are the
+ * other answers a JMAP server gives for an account it keeps from the user.
+ */
+export function isAccountAccessDenial(type: string | undefined): boolean {
+  return type === 'forbidden' || type === 'accountNotFound' || type === 'accountNotSupportedByMethod';
+}
+
+/** isAccountAccessDenial for a thrown error. */
+export function deniesAccountAccess(error: unknown): boolean {
+  return isAccountAccessDenial(jmapErrorType(error));
 }
 
 /** By name: `instanceof` fails across Next's bundle copies. */

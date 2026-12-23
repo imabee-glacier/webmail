@@ -8,6 +8,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { usePolicyStore } from '@/stores/policy-store';
 import { useSettingsStore } from '@/stores/settings-store';
+import { resolveTimeZone } from '@/lib/timezone';
 import { useTaskStore } from '@/stores/task-store';
 import { useCalendarNotificationStore } from '@/stores/calendar-notification-store';
 import { useToastStore } from '@/stores/toast-store';
@@ -92,7 +93,8 @@ export function useCalendarAlerts() {
   // The main window rings; a pop-out would ring the same alert again.
   const isAuthenticated = signedIn && !isPopoutWindow() && !fromStore && calendarAllowed;
   const { events, calendars, supportsCalendar } = useCalendarStore();
-  const { calendarNotificationsEnabled, calendarNotificationSound, enableCalendarTasks } = useSettingsStore();
+  const { calendarNotificationsEnabled, calendarNotificationSound, enableCalendarTasks, timeZone } = useSettingsStore();
+  const floatingZone = resolveTimeZone(timeZone);
   const { tasks: storeTasks } = useTaskStore();
   const { acknowledgedAlerts, acknowledgeAlert, cleanupStaleAlerts } = useCalendarNotificationStore();
   const addToast = useToastStore((s) => s.addToast);
@@ -141,7 +143,7 @@ export function useCalendarAlerts() {
       const acknowledgedKeys = new Set(Object.keys(acknowledgedAlerts));
       const allEvents = [...events, ...proactiveEventsRef.current];
       // A minute-tick alone showed reminders up to a minute late.
-      const nextFire = getNextAlertFireTime(allEvents, enableCalendarTasks ? storeTasks : [], calendars, now);
+      const nextFire = getNextAlertFireTime(allEvents, enableCalendarTasks ? storeTasks : [], calendars, now, floatingZone);
       if (nextFire !== null) {
         wakeTimerRef.current = setTimeout(() => checkAlertsRef.current(), Math.min(nextFire - now, MAX_WAKE_DELAY_MS));
       }
@@ -194,7 +196,7 @@ export function useCalendarAlerts() {
 
       // Task alerts
       if (enableCalendarTasks && storeTasks.length > 0) {
-        const pendingTaskAlerts = getPendingTaskAlerts(storeTasks, calendars, acknowledgedKeys, now);
+        const pendingTaskAlerts = getPendingTaskAlerts(storeTasks, calendars, acknowledgedKeys, now, floatingZone);
         for (const taskAlert of pendingTaskAlerts) {
           const key = buildAlertKey(taskAlert.taskId, taskAlert.alertId, taskAlert.fireTimeMs);
           if (shownKeysRef.current.has(key)) continue;
@@ -239,7 +241,7 @@ export function useCalendarAlerts() {
   }, [
     calendarNotificationsEnabled, calendarNotificationSound,
     isAuthenticated, activeAccountId, events, calendars, acknowledgedAlerts,
-    acknowledgeAlert, addToast, t, locale, enableCalendarTasks, storeTasks, tellOutsideTheWindow,
+    acknowledgeAlert, addToast, t, locale, enableCalendarTasks, storeTasks, tellOutsideTheWindow, floatingZone,
   ]);
   checkAlertsRef.current = checkAlerts;
 
@@ -248,19 +250,26 @@ export function useCalendarAlerts() {
 
     const now = Date.now();
     if (!force && now - lastProactiveFetchRef.current < PROACTIVE_THROTTLE_MS) return;
+    // Stamped before the request, in the same step as the check: a second
+    // call while this one is on its way is throttled too. A failed read
+    // gives the stamp back, so the next check tries again.
+    const previous = lastProactiveFetchRef.current;
+    lastProactiveFetchRef.current = now;
 
     try {
       const start = new Date(now - 10 * 60 * 1000).toISOString();
       const end = new Date(now + PROACTIVE_FETCH_HOURS * 60 * 60 * 1000).toISOString();
       const fetched = await client.queryCalendarEvents({ after: start, before: end });
+      // The login switched while this was on its way: these are its events.
+      if (useAuthStore.getState().client !== client) return;
       // Without synthetic ids the server answers with a series' master, whose start can
       // be years ago: only its occurrences have a fire time. Passes real occurrences through.
       const stamp = (ms: number) => format(new Date(ms), "yyyy-MM-dd'T'HH:mm:ss");
       proactiveEventsRef.current = expandRecurringEvents(fetched, stamp(now - EXPAND_MARGIN_MS), stamp(now + PROACTIVE_FETCH_HOURS * 60 * 60 * 1000 + EXPAND_MARGIN_MS));
-      lastProactiveFetchRef.current = Date.now();
       checkAlertsRef.current();
     } catch {
       // Silently ignore proactive fetch errors
+      if (lastProactiveFetchRef.current === now) lastProactiveFetchRef.current = previous;
     }
   }, [client, supportsCalendar, calendarNotificationsEnabled, isAuthenticated]);
 
@@ -290,6 +299,24 @@ export function useCalendarAlerts() {
     if (!calendarNotificationsEnabled || !isAuthenticated) return;
     checkAlerts();
   }, [events, calendarNotificationsEnabled, isAuthenticated, checkAlerts]);
+
+  // A login switch: the next hours read for the login before are its own,
+  // and its reminders must not ring for the login switched to. They go at
+  // once, and the new login's are read as soon as its calendar is known
+  // (a switch clears the calendar store, which reports support again only
+  // once the new login's calendars are in), not a minute later.
+  const resetForRef = useRef(client);
+  const readForRef = useRef(client);
+  useEffect(() => {
+    if (resetForRef.current !== client) {
+      resetForRef.current = client;
+      proactiveEventsRef.current = [];
+      lastProactiveFetchRef.current = 0;
+    }
+    if (readForRef.current === client || !client || !supportsCalendar) return;
+    readForRef.current = client;
+    void proactiveFetch();
+  }, [client, supportsCalendar, proactiveFetch]);
 
   // An event created or moved elsewhere can have a reminder due within the
   // throttle window: read the next hours again when push reports a change.

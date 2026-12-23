@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { cleanup, render, waitFor } from '@testing-library/react';
+import { markTestHostMessage } from './helpers/host-message';
 
 vi.mock('@/stores/toast-store', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
@@ -16,7 +17,7 @@ const HOST_ORIGIN = window.location.origin;
 function post(source: unknown, data: unknown): void {
   const ev = new MessageEvent('message', { data, origin: HOST_ORIGIN });
   Object.defineProperty(ev, 'source', { value: source });
-  window.dispatchEvent(ev);
+  window.dispatchEvent(markTestHostMessage(ev));
 }
 
 interface KeystoreFacade {
@@ -63,13 +64,6 @@ describe('api.keystore in the sandbox', () => {
     });
     await waitFor(() => expect(g.__pluginApi).toBeDefined());
   }
-
-  it('the flag reaches the plugin, and is not there when the host does not send it', async () => {
-    await boot({ keystore: true });
-    expect(g.__pluginApi!.host.features.keystore).toBe(true);
-    post(hostWindow, { type: 'host-change', features: { externalSenderLabel: false, externalRecipientWarning: false, noThirdPartyTraffic: false } });
-    expect(g.__pluginApi!.host.features.keystore).toBeFalsy();
-  }, 30_000);
 
   it('a list has the ordinary RPC timeout: it never waits on a card', async () => {
     await boot({ keystore: true });

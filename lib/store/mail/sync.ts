@@ -10,6 +10,7 @@
 import type { SyncContext, Syncer } from '../area';
 import { deleteObject, putObject } from '../engine/core-schema';
 import { runChangesLoop } from '../engine/changes';
+import { NOTE_KEYWORD } from '@/lib/team-mailboxes/hidden-folders';
 import { JmapMethodError, responseFor, type MethodCall } from '../engine/transport';
 import {
   deleteEmail,
@@ -36,7 +37,18 @@ function windowFilter(ctx: SyncContext): Record<string, unknown> | undefined {
   return { after: new Date(ctx.now() - ctx.scope.days * 86_400_000).toISOString() };
 }
 
+/**
+ * Team notes (lib/team-mailboxes/hidden-folders.ts) are never kept on the
+ * device: Bulwark doesn't show them as mail, and the notes view reads them
+ * from the server. Checked where messages are stored, so every sync path
+ * (full list, sweep, changes) leaves them out.
+ */
+function isNote(email: EmailObject): boolean {
+  return Boolean((email.keywords as Record<string, boolean> | undefined)?.[NOTE_KEYWORD]);
+}
+
 function inWindow(ctx: SyncContext, email: EmailObject): boolean {
+  if (isNote(email)) return false;
   if (ctx.scope.days === null) return true;
   return (Date.parse(String(email.receivedAt)) || 0) >= ctx.now() - ctx.scope.days * 86_400_000;
 }
@@ -184,7 +196,7 @@ async function runFullList(ctx: SyncContext, jmap: string, start: ListCursor): P
     }
     cursor.position += got;
     ctx.db.transaction(() => {
-      for (const list of lists) for (const email of ctx.overlay(jmap, 'Email', list)) upsertEmail(ctx.db, jmap, email, cursor.gen);
+      for (const list of lists) for (const email of ctx.overlay(jmap, 'Email', list.filter((e) => !isNote(e)))) upsertEmail(ctx.db, jmap, email, cursor.gen);
       ctx.setSyncState(jmap, 'Email', { cursor: { ...cursor } });
     });
     ctx.emit({ type: 'progress', account: ctx.account, area: 'mail', phase: 'list', done: cursor.position, total });
@@ -340,6 +352,7 @@ async function backfillBodies(ctx: SyncContext, jmap: string): Promise<void> {
     ctx.db.transaction(() => {
       for (const row of asked) {
         const full = fetched.get(String(row.id));
+        // A message deleted while its body was on the way is left out.
         if (full) storeBody(ctx.db, Number(row.rowid), String(row.json), full);
         else ctx.db.run('UPDATE email SET body_state = 2 WHERE rowid = ?', [row.rowid]);
       }
@@ -352,7 +365,9 @@ async function backfillBodies(ctx: SyncContext, jmap: string): Promise<void> {
 // ---- Identities and quotas ----
 
 const IDENTITY_USING = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission'];
-const QUOTA_USING = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:quota'];
+// The mail capability too: a server lists only the quota types of the
+// capabilities named (RFC 9425), so without it the mail quota is left out.
+const QUOTA_USING = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:quota', 'urn:ietf:params:jmap:mail'];
 
 async function fullIdentities(ctx: SyncContext, jmap: string): Promise<void> {
   const response = await ctx.transport.request([['Identity/get', { accountId: jmap, ids: null }, 'i']], IDENTITY_USING);
@@ -402,6 +417,12 @@ export const quotaSyncer: Syncer = {
   async run(ctx, jmap) {
     const response = await ctx.transport.request([['Quota/get', { accountId: jmap, ids: null }, 'q']], QUOTA_USING);
     const [, result] = responseFor(response, 'q');
+    const list = result.list as Array<{ id: string }>;
+    const kept = ctx.db.all<{ id: string; json: string }>("SELECT id, json FROM object WHERE jmap = ? AND type = 'Quota' ORDER BY id", [jmap]);
+    const same = kept.length === list.length
+      && [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).every((quota, i) => kept[i].id === quota.id && kept[i].json === JSON.stringify(quota));
+    // Asked every pass, and it rarely moves: the same answer again writes nothing.
+    if (same && ctx.syncState(jmap, 'Quota').state === (typeof result.state === 'string' ? result.state : null)) return;
     ctx.db.transaction(() => {
       ctx.db.run("DELETE FROM object WHERE jmap = ? AND type = 'Quota'", [jmap]);
       for (const quota of result.list as Array<{ id: string }>) putObject(ctx.db, jmap, 'Quota', quota.id, quota);

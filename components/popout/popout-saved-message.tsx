@@ -23,6 +23,7 @@ import { usePolicyStore } from "@/stores/policy-store";
 import type { ProComposeTabData } from "@/stores/pro-tab-store";
 import { toast } from "@/stores/toast-store";
 import { PopoutNotice, PopoutSkeleton } from "./popout-shell";
+import { importKeywords } from "@/lib/file-drop/import-keywords";
 
 type ComposeData = Omit<ProComposeTabData, "sessionId">;
 
@@ -49,7 +50,12 @@ export function PopoutSavedMessage({ blobId, name, accountId, openCompose, onImp
   const tDrop = useTranslations("fileDrop");
   const tWindows = useTranslations("pwaWindows");
   const login = useAuthStore((s) => accountId ?? s.activeAccountId ?? undefined);
-  const client = useAuthStore((s) => (login ? s.getClientForAccount(login) : undefined) ?? s.client);
+  // The login the file was uploaded through, and no other: its blob id is
+  // another file, or none, in any other login.
+  useAuthStore((s) => s.connectedAccountsRevision);
+  const client = useAuthStore((s) => (login
+    ? s.getClientForAccount(login) ?? (login === s.activeAccountId ? s.client : null)
+    : null));
   const mailboxes = useEmailStore((s) => s.mailboxes);
   const identities = useIdentityStore((s) => s.identities);
   const [email, setEmail] = useState<Email | null>(null);
@@ -64,7 +70,7 @@ export function PopoutSavedMessage({ blobId, name, accountId, openCompose, onImp
     let cancelled = false;
     // The folders are what Move offers.
     void Promise.resolve(useEmailStore.getState().fetchMailboxes(client)).catch(() => {});
-    if (typeof client.parseEmailBlob !== "function") {
+    if (!client.hasClientFeature('parseEmailBlob')) {
       setFailed(true);
       return;
     }
@@ -105,11 +111,11 @@ export function PopoutSavedMessage({ blobId, name, accountId, openCompose, onImp
   }, [identities, openCompose, t]);
 
   // No sourceEmailId: there is no stored message to mark answered or forwarded.
-  const reply = useCallback((mode: "reply" | "replyAll", draftText?: string) => {
+  const reply = useCallback((mode: "reply" | "replyAll", draftText?: string, attachOriginals = false) => {
     if (!email) return;
     compose({
       mode,
-      replyTo: buildReplyContext(email, writeSource),
+      replyTo: { ...buildReplyContext(email, writeSource), ...(attachOriginals ? { attachOriginals: true } : {}) },
       initialDraftText: draftText,
       title: buildReplySubject(email.subject || t("email_composer.new_message"), t("email_composer.prefix.reply")),
     }, email, draftText);
@@ -131,7 +137,7 @@ export function PopoutSavedMessage({ blobId, name, accountId, openCompose, onImp
     try {
       // The file drop overlay's import: the message as it is, marked read.
       const raw = await client.fetchBlob(blobId, name, "message/rfc822");
-      const emailId = await client.importRawEmail(raw, { [mailbox.id]: true }, { $seen: true }, mailbox.accountId);
+      const emailId = await client.importRawEmail(raw, { [mailbox.id]: true }, importKeywords(mailbox.role), mailbox.accountId);
       toast.success(tDrop("import_done", { count: 1, folder }));
       announceMailChanged(login ?? null);
       const own = client.getAccountId?.();
@@ -152,6 +158,13 @@ export function PopoutSavedMessage({ blobId, name, accountId, openCompose, onImp
     "message.forward": !!email,
   });
 
+  if (!client) {
+    return (
+      <PopoutNotice title={tWindows("session_ended_title")} body={tWindows("session_ended_body")}>
+        <Button onClick={closePopoutWindow}>{tWindows("close_window")}</Button>
+      </PopoutNotice>
+    );
+  }
   if (failed) {
     return (
       <PopoutNotice title={tLaunch("open_failed")} body={name ?? ""}>
@@ -171,6 +184,7 @@ export function PopoutSavedMessage({ blobId, name, accountId, openCompose, onImp
           blobSource={blobSource}
           onReply={(draftText) => reply("reply", draftText)}
           onReplyAll={() => reply("replyAll")}
+          onReplyWithAttachments={(all) => reply(all ? "replyAll" : "reply", undefined, true)}
           onForward={forward}
           onQuickReply={async (body) => reply("reply", body)}
           onDownloadAttachment={(attachmentBlobId, attachmentName, type) => {

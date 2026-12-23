@@ -125,7 +125,8 @@ beforeEach(() => {
     fetchMailboxes: vi.fn().mockResolvedValue(undefined), fetchEmails: vi.fn().mockResolvedValue(undefined),
     fetchQuota: vi.fn().mockResolvedValue(undefined), fetchTagCounts: vi.fn().mockResolvedValue(undefined),
     refreshScheduledMetadata: vi.fn().mockResolvedValue(undefined),
-    fetchEmailContent: vi.fn().mockResolvedValue(undefined),
+    // The reader's own body fetch (rethrow) gets the message it has open; other callers get nothing, as before.
+    fetchEmailContent: vi.fn(async (_client: unknown, id: string, _owner?: string, options?: { rethrow?: boolean }) => { if (!options?.rethrow) return undefined; const { emails, selectedEmail } = useEmailStore.getState(); const known = emails.find((e) => e.id === id) ?? (selectedEmail?.id === id ? selectedEmail : undefined); return known ? { ...known, bodyValues: {} } : null; }),
     refreshCurrentMailbox: vi.fn().mockResolvedValue(undefined),
     batchMoveToMailbox,
   } as never);
@@ -198,6 +199,41 @@ describe('the Message menu with three messages selected', () => {
     act(() => { runDesktopCommand('message.move'); });
     expect(useMoveDialogStore.getState().request).toBeNull();
     expect(batchMoveToMailbox).not.toHaveBeenCalled();
+  });
+});
+
+describe('File > Save as…', () => {
+  const withBlob = (email: Email) => ({ ...email, blobId: `blob-${email.id}` }) as Email;
+  const shell = () => {
+    const begin = vi.fn(async () => ({ cancelled: true }));
+    (window as unknown as { bulwarkDesktop: { saveAs: unknown } }).bulwarkDesktop.saveAs = { begin, write: vi.fn(), end: vi.fn() };
+    return begin;
+  };
+
+  it('saves all three selected messages, into a folder the shell asks for', async () => {
+    useEmailStore.setState({ emails: [a, b, c].map(withBlob), selectedEmail: withBlob(a) } as never);
+    const begin = shell();
+    render(<MailApp />);
+    await waitFor(() => expect(reported['file.saveAs']).toBe(true));
+    act(() => { runDesktopCommand('file.saveAs'); });
+    await waitFor(() => expect(begin).toHaveBeenCalledTimes(1));
+    expect((begin.mock.calls[0] as unknown as [{ names: string[] }])[0].names).toHaveLength(3);
+  });
+
+  it('saves the open message when none is selected, and is off for a message with nothing to save', async () => {
+    useEmailStore.setState({ emails: [withBlob(a), b, c], selectedEmail: withBlob(a), selectedEmailKeys: new Set() } as never);
+    const begin = shell();
+    render(<MailApp />);
+    await waitFor(() => expect(reported['file.saveAs']).toBe(true));
+    act(() => { runDesktopCommand('file.saveAs'); });
+    await waitFor(() => expect(begin).toHaveBeenCalledTimes(1));
+    expect((begin.mock.calls[0] as unknown as [{ names: string[] }])[0].names).toHaveLength(1);
+    cleanup();
+    reported = {};
+    useEmailStore.setState({ emails: [a, b, c], selectedEmail: a, selectedEmailKeys: new Set() } as never);
+    render(<MailApp />);
+    await waitFor(() => expect(reported['message.reply']).toBe(true));
+    expect(reported['file.saveAs']).toBe(false);
   });
 });
 

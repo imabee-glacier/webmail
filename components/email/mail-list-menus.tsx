@@ -1,11 +1,15 @@
 "use client";
 
-import { memo } from "react";
+import { memo, useRef } from "react";
 import { useTranslations } from "next-intl";
-import { ArrowUpDown, CheckCheck, FolderX, MailOpen, MoreVertical, RefreshCw } from "@/components/icons";
+import { ArrowUpDown, CheckCheck, MoreVertical, RefreshCw, TrashX } from "@/components/icons";
 import { ToolbarButton } from "@/components/ui/toolbar";
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator, ContextMenuSubMenu, ContextMenuCheckItem } from "@/components/ui/context-menu";
 import { useContextMenu } from "@/hooks/use-context-menu";
+import { PluginMenuSection } from "@/components/plugins/plugin-actions";
+
+/** Top-bar actions are about nothing in particular. */
+const NO_CONTEXT: Record<string, unknown> = {};
 import { useSettingsStore, getMessageListOrderFor } from "@/stores/settings-store";
 import { usePolicyStore } from "@/stores/policy-store";
 import { useAuthStore } from "@/stores/auth-store";
@@ -63,7 +67,9 @@ export function applySortChoice(key: SortChoiceKey, folderRole: string | null | 
 
 /**
  * The Sort entries (MAIL-30), as a submenu of the list header's ⋮. Nothing
- * when policy hides the order setting.
+ * when policy hides the order setting. Disabled outside the Inbox while the
+ * admin keeps the order to the Inbox: a pick there would have to turn on
+ * "Apply to all folders", which the admin fixed.
  */
 export function MailSortSubMenu({ folderRole, onPicked }: { folderRole: string | null | undefined; onPicked: () => void }) {
   const t = useTranslations("email_list.sort");
@@ -71,9 +77,11 @@ export function MailSortSubMenu({ folderRole, onPicked }: { folderRole: string |
   const locked = usePolicyStore((s) => s.isSettingLocked("messageListOrder"));
   // Re-render when the order changes elsewhere (Settings, another device).
   useSettingsStore((s) => s.messageListOrder);
-  useSettingsStore((s) => s.messageListOrderScope);
+  const scope = useSettingsStore((s) => s.messageListOrderScope);
+  const scopeFixed = usePolicyStore((s) => s.isSettingLocked("messageListOrderScope") || s.isSettingHidden("messageListOrderScope"));
   const client = useAuthStore((s) => s.client);
   if (hidden) return null;
+  const pickNeedsScope = scope === "inbox" && folderRole !== "inbox";
 
   const current = sortChoiceFor(getMessageListOrderFor(folderRole));
   // A server without hasKeyword can't order by read state or stars.
@@ -81,7 +89,7 @@ export function MailSortSubMenu({ folderRole, onPicked }: { folderRole: string |
   const keywordSort = sortOptions === null || sortOptions.includes("hasKeyword");
 
   return (
-    <ContextMenuSubMenu icon={ArrowUpDown} label={t("title")} disabled={locked} testId="mail-sort">
+    <ContextMenuSubMenu icon={ArrowUpDown} label={t("title")} disabled={locked || (scopeFixed && pickNeedsScope)} testId="mail-sort">
       {SORT_CHOICES.filter((choice) => keywordSort || !("keyword" in choice)).map((choice) => (
         <SortItem
           key={choice.key}
@@ -104,13 +112,37 @@ export function MailSortSubMenu({ folderRole, onPicked }: { folderRole: string |
   );
 }
 
+/**
+ * "Group by date" for the list's ⋮: date headers while the list runs by
+ * date. Nothing when policy hides the setting.
+ */
+export function MailGroupByDateItem({ onPicked }: { onPicked: () => void }) {
+  const t = useTranslations("email_list");
+  const checked = useSettingsStore((s) => s.groupListByDate);
+  const hidden = usePolicyStore((s) => s.isSettingHidden("groupListByDate"));
+  const locked = usePolicyStore((s) => s.isSettingLocked("groupListByDate"));
+  if (hidden) return null;
+  return (
+    <ContextMenuCheckItem
+      label={t("group_by_date")}
+      checked={checked}
+      disabled={locked}
+      testId="mail-group-by-date"
+      onClick={() => {
+        onPicked();
+        useSettingsStore.getState().updateSetting("groupListByDate", !checked);
+      }}
+    />
+  );
+}
+
 /** A checkable entry of the Sort menu, as in Files'. */
 function SortItem({ label, checked, onClick, testId }: { label: string; checked: boolean; onClick: () => void; testId?: string }) {
   return <ContextMenuCheckItem kind="radio" label={label} checked={checked} onClick={onClick} testId={testId} />;
 }
 
 /**
- * The list header's ⋮: Refresh, Sort and what the Mountain View list ⋮
+ * The list header's ⋮: Refresh, Sort, Group by date and what the Mountain View list ⋮
  * offers for the folder (MAIL-29). On the phone the folder entries sit in
  * the header's ⋮.
  */
@@ -123,7 +155,10 @@ export const MailFolderMenu = memo(function MailFolderMenu({
   onEmptyFolder,
   disabled,
   className,
+  pluginActions,
 }: {
+  /** List the plugin buttons (top-bar-actions) of the bar the menu's button sits in that didn't fit, at its end. */
+  pluginActions?: boolean;
   /** The open folder's role, for the order the Sort submenu checks. */
   folderRole?: string | null;
   onRefresh?: () => void;
@@ -138,6 +173,7 @@ export const MailFolderMenu = memo(function MailFolderMenu({
   const t = useTranslations("email_list");
   const tCommon = useTranslations("common");
   const menu = useContextMenu<null>();
+  const barRef = useRef<HTMLElement | null>(null);
   return (
     <>
       <ToolbarButton
@@ -151,7 +187,10 @@ export const MailFolderMenu = memo(function MailFolderMenu({
         onMouseDown={(e) => { if (menu.contextMenu.isOpen) e.stopPropagation(); }}
         onClick={(e) => {
           if (menu.contextMenu.isOpen) menu.closeContextMenu();
-          else menu.openContextMenuFrom(e.currentTarget, null, "end");
+          else {
+            barRef.current = e.currentTarget.parentElement;
+            menu.openContextMenuFrom(e.currentTarget, null, "end");
+          }
         }}
       >
         <MoreVertical />
@@ -167,6 +206,7 @@ export const MailFolderMenu = memo(function MailFolderMenu({
           />
         )}
         <MailSortSubMenu folderRole={folderRole} onPicked={menu.closeContextMenu} />
+        <MailGroupByDateItem onPicked={menu.closeContextMenu} />
         <ContextMenuSeparator />
         <MailFolderMenuItems
           onMarkFolderRead={onMarkFolderRead}
@@ -175,6 +215,7 @@ export const MailFolderMenu = memo(function MailFolderMenu({
           folderRole={folderRole}
           onPicked={menu.closeContextMenu}
         />
+        {pluginActions && <PluginMenuSection surface="top-bar-actions" context={NO_CONTEXT} root={barRef} onRan={menu.closeContextMenu} />}
       </ContextMenu>
     </>
   );
@@ -200,7 +241,7 @@ export function MailFolderMenuItems({
   return (
     <>
       <ContextMenuItem
-        icon={MailOpen}
+        icon={CheckCheck}
         label={tFolder("mark_folder_read")}
         disabled={!onMarkFolderRead}
         onClick={() => { onPicked(); onMarkFolderRead?.(); }}
@@ -216,7 +257,7 @@ export function MailFolderMenuItems({
         <>
           <ContextMenuSeparator />
           <ContextMenuItem
-            icon={FolderX}
+            icon={TrashX}
             label={tRoot(emptyFolderLabelKey(folderRole) ?? "mailbox_context_menu.empty_folder")}
             destructive
             testId="mail-empty-folder"

@@ -5,8 +5,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 /* Settings > Accessibility > Large targets: on a touch screen (System), or
    everywhere when it is On. TOUCH_HIT_AREA (components/ui/button.tsx) uses it.
-   Plugin frames (app/(sandbox)/plugin-kit.css) have no data-large-targets,
-   so there it is the touch-screen half only. */
+   Plugin frames (app/(sandbox)/plugin-kit.css) get data-large-targets from
+   the page through the theme snapshot (lib/plugin-sandbox/host-theme.ts). */
 @custom-variant large-targets {
   @media (pointer: coarse) {
     @slot;
@@ -47,6 +47,9 @@
   --color-warning-foreground: var(--color-warning-foreground);
   --color-info: var(--color-info);
   --color-info-foreground: var(--color-info-foreground);
+  --color-note: var(--color-note);
+  --color-note-foreground: var(--color-note-foreground);
+  --color-note-border: var(--color-note-border);
   --color-selection: var(--color-selection);
   --color-selection-foreground: var(--color-selection-foreground);
   --color-unread: var(--color-unread);

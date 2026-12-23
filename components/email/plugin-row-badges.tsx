@@ -7,16 +7,38 @@ import { renderHooks } from "@/lib/plugin-hooks";
 import { emailSummary } from "@/lib/plugin-projection";
 import { rowBadgeGeneration, subscribeRowBadges } from "@/lib/plugin-sandbox/row-badges";
 import { PLUGIN_ICON_RE } from "@/lib/plugin-sandbox/actions";
-import { cn } from "@/lib/utils";
-import { iconForName } from "@/components/icons";
+import { isFilterEmpty } from "@/lib/jmap/search-utils";
+import { useEmailStore } from "@/stores/email-store";
+import { mailboxesInView, resolveUnstampedEmailAccountId } from "@/stores/email/routing";
+import { useAuthStore } from "@/stores/auth-store";
+import { cn } from "@/lib/cn";
+import { useNamedIcon } from "@/components/icons/use-named-icon";
 import { TAG_GROUP_CLASS, TAG_LOZENGE_CLASS } from "./tag-badge";
+import { allKeywordBadges, keywordBadgesFor, subscribeKeywordBadges } from "@/lib/plugin-sandbox/keyword-badges";
+import { TONE_TEXT_CLASS, type PluginTone } from "@/lib/plugin-sandbox/surface-data";
+
+// The catalogue's name for the keyword badges (lib/plugin-slot-catalog.ts).
+const surface = 'keyword-badges';
+
+/**
+ * A keyword badge as the kit's Badge draws it: small text with a dot in its
+ * tone (or its icon in the tone), no box around it.
+ */
+const TONE_DOT_CLASS: Record<PluginTone, string> = {
+  neutral: "",
+  info: "bg-info",
+  success: "bg-success",
+  warning: "bg-warning",
+  danger: "bg-destructive",
+};
 
 // Badges plugins add to a message-list row through onEmailListItemRender.
 //
 // The hook is async and would otherwise run for every row on every render, so
 // the answer is kept per message and keyword state: scrolling a row back into
 // view, or re-rendering the list, reuses it. A keyword change (read, flagged,
-// a tag) asks again, since that is what most badges are about.
+// a tag) asks again, since that is what most badges are about. A message is
+// named by its login, account and id, since ids repeat across accounts.
 
 /** At most this many plugin badges per row; the row has little room. */
 export const MAX_ROW_BADGES = 3;
@@ -27,7 +49,7 @@ const CACHE_LIMIT = 2000;
 const cache = new Map<string, EmailListBadge[]>();
 const inflight = new Map<string, Promise<EmailListBadge[]>>();
 
-function cacheKey(email: Email, listeners: number, generation: number): string {
+function cacheKey(email: Email, source: string, listeners: number, generation: number): string {
   const keywords = Object.keys(email.keywords ?? {})
     .filter((k) => email.keywords?.[k])
     .sort()
@@ -35,7 +57,30 @@ function cacheKey(email: Email, listeners: number, generation: number): string {
   // The listener count is part of the key so a plugin being switched on or
   // off doesn't leave the old answer behind.
   // The generation moves on when a plugin asks for a refresh.
-  return `${generation}|${listeners}|${email.id}|${keywords}`;
+  return `${generation}|${listeners}|${source}|${email.id}|${keywords}`;
+}
+
+/**
+ * The login and JMAP account a row's message is in, as one string. A stamped
+ * row (merged views) says where it is from; an unstamped row is in the shared
+ * account of the folder listed, or else the browsed login's own account.
+ * Without a badge handler it reads nothing: every list row runs this.
+ */
+export function useRowSource(email: Email, enabled: boolean): string {
+  const activeLogin = useAuthStore((state) => state.activeAccountId);
+  return useEmailStore((state) => {
+    if (!enabled) return "";
+    if (email.sourceClientAccountId && email.sourceAccountId) {
+      return `${email.sourceClientAccountId}/${email.sourceAccountId}`;
+    }
+    const account = resolveUnstampedEmailAccountId({
+      mailboxes: mailboxesInView(state),
+      selectedMailbox: state.selectedMailbox,
+      searchActive: !!state.searchQuery || !isFilterEmpty(state.searchFilters),
+      searchMailboxId: state.searchMailboxId,
+    });
+    return `${state.viewingAccountId ?? activeLogin ?? ""}/${account ?? ""}`;
+  });
 }
 
 // A colour the badge may use: hex, rgb()/hsl() with plain numbers, a CSS
@@ -114,7 +159,8 @@ export function clearRowBadgeCache(): void {
 export function usePluginRowBadges(email: Email): EmailListBadge[] {
   const listeners = renderHooks.onEmailListItemRender.size;
   const generation = useSyncExternalStore(subscribeRowBadges, rowBadgeGeneration, rowBadgeGeneration);
-  const key = listeners > 0 ? cacheKey(email, listeners, generation) : null;
+  const source = useRowSource(email, listeners > 0);
+  const key = listeners > 0 ? cacheKey(email, source, listeners, generation) : null;
   const [state, setState] = useState<{ key: string | null; badges: EmailListBadge[] }>(() => ({
     key,
     badges: key ? cache.get(key) ?? [] : [],
@@ -142,40 +188,76 @@ export function usePluginRowBadges(email: Email): EmailListBadge[] {
   return state.key === key ? state.badges : cache.get(key) ?? [];
 }
 
-/** Plugin badges next to a row's subject. Renders nothing when there are none. */
+/**
+ * Plugin badges next to a row's subject: those declared for the message's
+ * keywords (api.ui.setKeywordBadges), then the hook's, at most
+ * MAX_ROW_BADGES together. Renders nothing when there are none.
+ */
 export function PluginRowBadges({ email, className }: { email: Email; className?: string }) {
   const badges = usePluginRowBadges(email);
-  if (badges.length === 0) return null;
+  const keywordDefs = useSyncExternalStore(subscribeKeywordBadges, allKeywordBadges, allKeywordBadges);
+  const fromKeywords = keywordBadgesFor(keywordDefs, email.keywords).slice(0, MAX_ROW_BADGES);
+  if (badges.length === 0 && fromKeywords.length === 0) return null;
   return (
     <span className={cn(TAG_GROUP_CLASS, className)} data-testid="plugin-row-badges">
-      {badges.map((badge) => {
-        const Icon = iconForName(badge.icon);
-        // An icon-only badge is read out by its title.
-        const iconOnly = !badge.label && !!Icon;
-        return (
-          <span
-            key={badge.key}
-            title={badge.title}
-            role={iconOnly ? "img" : undefined}
-            aria-label={iconOnly ? badge.title || badge.key : undefined}
-            data-plugin-row-badge={badge.key}
-            className={cn(
-              TAG_LOZENGE_CLASS,
-              "max-w-[8rem] truncate border",
-              Icon && "gap-0.5",
-              !badge.color && "border-border bg-muted text-muted-foreground",
-            )}
-            style={badge.color ? {
-              color: badge.color,
-              borderColor: badge.color,
-              backgroundColor: `color-mix(in srgb, ${badge.color} 12%, transparent)`,
-            } : undefined}
-          >
-            {Icon && <Icon className="w-3 h-3 flex-shrink-0" aria-hidden data-badge-icon={badge.icon} />}
-            {Icon ? (badge.label ? <span className="truncate">{badge.label}</span> : null) : badge.label}
-          </span>
-        );
-      })}
+      {fromKeywords.map((badge) => (
+        <KeywordRowBadge key={badge.key} badge={badge} />
+      ))}
+      {badges.slice(0, MAX_ROW_BADGES - fromKeywords.length).map((badge) => (
+        <PluginRowBadgeItem key={badge.key} badge={badge} />
+      ))}
+    </span>
+  );
+}
+
+function KeywordRowBadge({ badge }: { badge: ReturnType<typeof keywordBadgesFor>[number] }) {
+  const Icon = useNamedIcon(badge.icon);
+  const iconOnly = !badge.label && !!Icon;
+  return (
+    <span
+      title={badge.title}
+      role={iconOnly ? "img" : undefined}
+      aria-label={iconOnly ? badge.title : undefined}
+      data-plugin-row-badge={badge.key}
+      data-plugin-keyword-badge={badge.keyword}
+      data-plugin-surface={surface}
+      className={cn(
+        "inline-flex items-center gap-1 max-w-[8rem] text-xs font-medium whitespace-nowrap",
+        badge.tone === "neutral" ? "text-muted-foreground" : "text-foreground",
+      )}
+    >
+      {Icon
+        ? <Icon className={cn("w-3 h-3 flex-shrink-0", TONE_TEXT_CLASS[badge.tone])} aria-hidden data-badge-icon={badge.icon} />
+        : badge.tone !== "neutral" && <span aria-hidden className={cn("h-1.5 w-1.5 shrink-0 rounded-full", TONE_DOT_CLASS[badge.tone])} data-badge-dot="" />}
+      {badge.label ? <span className="truncate">{badge.label}</span> : null}
+    </span>
+  );
+}
+
+function PluginRowBadgeItem({ badge }: { badge: EmailListBadge & { key: string } }) {
+  const Icon = useNamedIcon(badge.icon);
+  // An icon-only badge is read out by its title.
+  const iconOnly = !badge.label && !!Icon;
+  return (
+    <span
+      title={badge.title}
+      role={iconOnly ? "img" : undefined}
+      aria-label={iconOnly ? badge.title || badge.key : undefined}
+      data-plugin-row-badge={badge.key}
+      className={cn(
+        TAG_LOZENGE_CLASS,
+        "max-w-[8rem] truncate border",
+        Icon && "gap-0.5",
+        !badge.color && "border-border bg-muted text-muted-foreground",
+      )}
+      style={badge.color ? {
+        color: badge.color,
+        borderColor: badge.color,
+        backgroundColor: `color-mix(in srgb, ${badge.color} 12%, transparent)`,
+      } : undefined}
+    >
+      {Icon && <Icon className="w-3 h-3 flex-shrink-0" aria-hidden data-badge-icon={badge.icon} />}
+      {Icon ? (badge.label ? <span className="truncate">{badge.label}</span> : null) : badge.label}
     </span>
   );
 }

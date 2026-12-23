@@ -5,6 +5,7 @@ import type { Editor } from '@tiptap/core';
 import { EmailComposer } from '../email-composer';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useTemplateStore } from '@/stores/template-store';
+import { useIdentityStore } from '@/stores/identity-store';
 
 // The real composer around the real editor: applying a template to a reply
 // the user has already started (#911, follow-up to #540).
@@ -19,6 +20,7 @@ const TEMPLATE = vi.hoisted(() => ({
   isFavorite: false,
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
+  sender: undefined as { mode: 'mailbox' | 'static'; email: string } | undefined,
 }));
 
 vi.mock('@/components/ui/avatar', () => ({ Avatar: () => null }));
@@ -67,6 +69,7 @@ vi.mock('@/stores/auth-store', () => {
     typeof sel === 'function' ? sel(state) : state;
   hook.getState = () => state;
   hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
+  hook.subscribe = () => () => {};
   return { useAuthStore: hook };
 });
 
@@ -129,7 +132,7 @@ vi.mock('@/stores/settings-store', () => {
     typeof sel === 'function' ? sel(state) : state;
   hook.getState = () => state;
   hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useSettingsStore: hook, registerTemplateSyncBridge: () => {} };
+  return { useSettingsStore: hook };
 });
 
 vi.mock('@/stores/contact-store', () => {
@@ -156,6 +159,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -169,7 +173,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
     onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
+    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed', interceptOutcomeTogether: async () => 'allowed' },
     onComposeSend: { takeOver: async () => 'default' },
     onTransformOutgoingEmail: { transform: async (email: unknown) => email },
   },
@@ -282,7 +286,7 @@ describe('applying a template to a reply (#911)', () => {
 
     await applyTemplate();
 
-    expect(textarea.value).toBe('Hello Mr. XDear reader\n\nCheers, Me\n\nreply_line\n> Original message');
+    expect(textarea.value).toBe('Hello Mr. XDear reader\n\nCheers, Me\n\nreply_line\n\n> Original message');
   });
 
   // An HTML template goes into a plain text draft as its text (#1506).
@@ -325,8 +329,10 @@ describe('applying a template to a reply (#911)', () => {
     }
 
     // compose-18: Save as template opened an editor with nine fields.
-    it('asks for a name only, starting from the subject, and saves the message', async () => {
+    // compose-p2-15: the dialog closed with no sign the template was kept.
+    it('asks for a name only, starting from the subject, saves the message and says "Template saved"', async () => {
       useTemplateStore.setState({ templates: [] });
+      toastSuccess.calls = [];
       await openReply();
       const subject = (screen.getByTestId('composer-subject') as HTMLInputElement).value;
       const dialog = await openNameDialog();
@@ -340,33 +346,18 @@ describe('applying a template to a reply (#911)', () => {
       await waitFor(() => expect(useTemplateStore.getState().templates).toHaveLength(1));
       expect(useTemplateStore.getState().templates[0]).toMatchObject({ name: 'Quick answer', subject, isHTML: true });
       expect(screen.queryByTestId('quick-save-template')).not.toBeInTheDocument();
+      expect(toastSuccess.calls).toContainEqual(['template_saved']);
     });
 
-    // compose-p2-15: the dialog closed with no sign the template was kept.
-    it('says "Template saved"', async () => {
-      useTemplateStore.setState({ templates: [] });
-      toastSuccess.calls = [];
-      await openReply();
-      const dialog = await openNameDialog();
-      fireEvent.change(within(dialog).getByLabelText('template_name'), { target: { value: 'Quick answer' } });
-      fireEvent.click(within(dialog).getByText('save'));
-      await waitFor(() => expect(toastSuccess.calls).toContainEqual(['template_saved']));
-    });
-
-    it('carries the name over into the full editor', async () => {
+    it('carries the name over into the full editor and marks a rich text draft as HTML', async () => {
       await openReply();
       const dialog = await openNameDialog();
       fireEvent.change(within(dialog).getByLabelText('template_name'), { target: { value: 'Quick answer' } });
       fireEvent.click(within(dialog).getByText('template_edit_details'));
 
       await waitFor(() => expect(savedForm.initialData).toMatchObject({ name: 'Quick answer' }));
-    });
-
-    it('marks a rich text draft as HTML', async () => {
-      await openReply();
-      const data = await openSaveAsTemplate();
-      expect(data.body).toContain('<');
-      expect(data.isHTML).toBe(true);
+      expect(savedForm.initialData!.body).toContain('<');
+      expect(savedForm.initialData!.isHTML).toBe(true);
     });
 
     it('leaves a plain text draft as plain text', async () => {
@@ -376,5 +367,24 @@ describe('applying a template to a reply (#911)', () => {
       const data = await openSaveAsTemplate();
       expect(data.isHTML).toBe(false);
     });
+  });
+
+  it('selects the shared mailbox identity a team template names', async () => {
+    const originalIdentities = useIdentityStore.getState().identities;
+    TEMPLATE.sender = { mode: 'mailbox', email: 'team@example.org' };
+    useIdentityStore.setState({
+      identities: [
+        { id: 'id-me', email: 'me@example.com', name: 'Me' },
+        { id: 'id-team', email: 'team@example.org', name: 'Team' },
+      ],
+    } as never);
+    try {
+      render(<EmailComposer mode="reply" replyTo={REPLY_TO} />);
+      await applyTemplate();
+      await waitFor(() => expect((screen.getByTestId('composer-from') as HTMLSelectElement).value).toBe('id-team'));
+    } finally {
+      TEMPLATE.sender = undefined;
+      useIdentityStore.setState({ identities: originalIdentities } as never);
+    }
   });
 });

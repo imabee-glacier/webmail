@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -31,7 +31,8 @@ describe('plugin config saved at the same time', () => {
     expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
     const expected = Object.fromEntries(keys.map((key, i) => [key, i]));
     expect(await config.getPluginConfig('cloud-sync')).toEqual(expected);
-    expect(JSON.parse(await readFile(path.join(dir, 'plugin-config', 'cloud-sync.json'), 'utf-8'))).toEqual(expected);
+    // The file also lists which of its keys hold secrets: none here.
+    expect(JSON.parse(await readFile(path.join(dir, 'plugin-config', 'cloud-sync.json'), 'utf-8'))).toEqual({ ...expected, $secret: [] });
   });
 
   it('keeps the other keys when one is deleted while another is set', async () => {
@@ -41,4 +42,15 @@ describe('plugin config saved at the same time', () => {
     await Promise.all([config.deletePluginConfigKey('cloud-sync', 'a'), config.setPluginConfig('cloud-sync', 'c', 3)]);
     expect(await config.getPluginConfig('cloud-sync')).toEqual({ b: 2, c: 3 });
   });
+});
+
+it('logs only the plugin id when its config JSON is invalid', async () => {
+  const { logger } = await import('@/lib/logger');
+  const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+  const config = await import('../plugin-config');
+  await config.setPluginConfig('test', 'key', 'value');
+  await writeFile(path.join(dir, 'plugin-config', 'test.json'), 'private-value');
+  expect(await config.getPluginConfig('test')).toEqual({});
+  expect(warn).toHaveBeenCalledWith('Failed to read plugin config for test');
+  warn.mockRestore();
 });

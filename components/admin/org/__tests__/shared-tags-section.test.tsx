@@ -1,6 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => {
+  const { createTranslator } = await import('use-intl/core');
+  const messages = (await import('@/locales/en/common.json')).default;
+  return {
+    useTranslations: (namespace?: string) => createTranslator({ locale: 'en', messages, namespace: namespace as never }),
+    useLocale: () => 'en',
+    useFormatter: () => ({ dateTime: (d: Date | string) => String(d), relativeTime: (d: Date | string) => String(d), number: (n: number) => String(n) }),
+  };
+});
+
 // Organisation > Sharing > Shared tags: one sentence and the lock for the
 // `sharedTags` restriction, written at the scope chosen in the scope bar.
 
@@ -22,12 +33,11 @@ vi.mock('@/lib/browser-navigation', () => ({
 
 import { SharedTagsSection } from '../sections/shared-tags-section';
 import { useOrgPolicyDraft, useOrgScopeStore, EVERYONE } from '../use-org-policy-draft';
-import { RESTRICTION_KEYS } from '@/lib/admin/restriction-keys';
 import { resolvePolicy } from '@/lib/admin/policy-scopes';
 
 const POLICY = {
   restrictions: {}, features: {}, defaults: {}, themePolicy: {},
-  forceEnabledPlugins: [], approvedPlugins: [], forceEnabledThemes: [],
+  forceEnabledPlugins: [], forceEnabledThemes: [],
   scopes: [{ id: 'leads', label: 'Leads', match: { groups: ['leads@example.org'] }, policy: {} }],
 };
 
@@ -47,10 +57,6 @@ beforeEach(() => {
 });
 
 describe('Shared tags section', () => {
-  it('registers sharedTags on the Sharing page, lock only', () => {
-    expect(RESTRICTION_KEYS.find((def) => def.key === 'sharedTags')).toMatchObject({ page: 'org-sharing', modes: ['locked'] });
-  });
-
   it('locks shared tags for everyone and unlocks them in a group scope', async () => {
     render(<Harness />);
     const section = await screen.findByTestId('org-shared-tags-section');

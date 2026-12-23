@@ -31,7 +31,9 @@ export function metaGet(db: StorageAdapter, key: string): string | null {
   return db.get<{ v: string | null }>('SELECT v FROM meta WHERE k = ?', [key])?.v ?? null;
 }
 
+/** Writes only a change: the same value again would still cost a commit, and opening a store sets several. */
 export function metaSet(db: StorageAdapter, key: string, value: string | null): void {
+  if (metaGet(db, key) === value) return;
   db.run('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v', [key, value]);
 }
 
@@ -44,11 +46,6 @@ export function putObject(db: StorageAdapter, jmap: string, type: string, id: st
 
 export function deleteObject(db: StorageAdapter, jmap: string, type: string, id: string): void {
   db.run('DELETE FROM object WHERE jmap = ? AND type = ? AND id = ?', [jmap, type, id]);
-}
-
-export function getObject<T = Record<string, unknown>>(db: StorageAdapter, jmap: string, type: string, id: string): T | null {
-  const row = db.get<{ json: string }>('SELECT json FROM object WHERE jmap = ? AND type = ? AND id = ?', [jmap, type, id]);
-  return row ? JSON.parse(row.json) as T : null;
 }
 
 export function listObjects<T = Record<string, unknown>>(db: StorageAdapter, jmap: string, type: string): T[] {

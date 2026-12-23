@@ -2,9 +2,10 @@ import type { IJMAPClient, UploadedEmailImport, UploadedEmailImportResult } from
 import type { Mailbox } from "@/lib/jmap/types";
 import { checkpointKey, deleteCheckpoint, readCheckpoint, writeCheckpoint } from "./checkpoints";
 import type { ImportDedupe } from "./dedupe";
-import { isNetworkFailure } from "@/lib/jmap/offline-hooks";
+import { isNetworkFailure } from "@/lib/jmap/core/interceptor";
 import { holdLock } from "./locks";
-import { emlSource, maildirSource, mboxSource, zipSource, type ImportFormat, type ImportItem, type ItemSource, type MaildirFile, type SkipReason, type SourceOptions } from "./sources";
+import { emlSource, importedKeywords, maildirSource, mboxSource, zipSource, type ImportFormat, type ImportItem, type ItemSource, type MaildirFile, type SkipReason, type SourceOptions } from "./sources";
+import { errorMessage } from "@/lib/error-message";
 
 /**
  * One engine for every mail import (EML, ZIP, mbox, PST): it reads messages
@@ -201,7 +202,9 @@ export class FolderResolver {
   ) {}
 
   private async list(): Promise<Mailbox[]> {
-    if (!this.mailboxes) this.mailboxes = await this.client.getMailboxes(this.accountId);
+    // Team notes included, so an export's "Team notes" goes back into the
+    // existing folder instead of a second one.
+    if (!this.mailboxes) this.mailboxes = await this.client.getMailboxes(this.accountId, { includeHidden: true });
     return this.mailboxes;
   }
 
@@ -433,7 +436,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
           if (options.signal.aborted) break;
           continue;
         }
-        results = batch.map(() => ({ error: error instanceof Error ? error.message : String(error) }));
+        results = batch.map(() => ({ error: errorMessage(error) }));
       }
     }
     if (!results) return;
@@ -500,7 +503,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
           pausedUntil = Math.max(pausedUntil, now() + NETWORK_PAUSE_MS);
           continue;
         }
-        fail(u, error instanceof Error ? error.message : String(error));
+        fail(u, errorMessage(error));
         return;
       }
     }
@@ -524,7 +527,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
     for (let attempt = 0; ; attempt++) {
       await waitWhilePaused();
       try {
-        // Into the user's own account: Stalwart (0.16 and 1.0) keeps a blob uploaded to a
+        // Into the user's own account: Stalwart keeps a blob uploaded to a
         // shared account's upload URL where Email/import there can't find it, while one in
         // the user's own account imports into any account the user may add mail to.
         // noHold: offline, uploadBlob would keep the file on this device and answer with a stand-in
@@ -537,7 +540,8 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
           fileIndex,
           label: item.label,
           seenKey,
-          entry: { blobId, mailboxIds: { [mailboxId]: true }, keywords: item.keywords, receivedAt: item.receivedAt },
+          // Every source's messages, the PST's included, carry the import mark.
+          entry: { blobId, mailboxIds: { [mailboxId]: true }, keywords: importedKeywords(item.keywords), receivedAt: item.receivedAt },
         });
         return;
       } catch (error) {
@@ -582,7 +586,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
     // A lane never rejects: a cancel or a stop shows in `signal`, anything else is a failure of this message.
     const task: Promise<void> = upload(item, fileIndex)
       .catch((error) => {
-        if (!isAbort(error) && !signal.aborted) fail({ fileIndex, index: item.index, label: item.label }, error instanceof Error ? error.message : String(error));
+        if (!isAbort(error) && !signal.aborted) fail({ fileIndex, index: item.index, label: item.label }, errorMessage(error));
       })
       .finally(() => { running.delete(task); });
     running.add(task);
@@ -682,7 +686,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
       progress.phase = "cancelled";
     } else {
       progress.phase = "failed";
-      progress.error = error instanceof Error ? error.message : String(error);
+      progress.error = errorMessage(error);
     }
   } finally {
     if (flushTimer) clearTimeout(flushTimer);

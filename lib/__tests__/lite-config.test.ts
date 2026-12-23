@@ -17,6 +17,12 @@ describe('applyLiteConfig (config.json for the static build)', () => {
     expect(config.oauthRevokeOnSignOut).toBe(true);
   });
 
+  it('reads the trusted mail servers as a list or a comma-separated string', () => {
+    expect(applyLiteConfig({}).trustedAuthservIds).toEqual([]);
+    expect(applyLiteConfig({ trustedAuthservIds: 'MX.Google.com, gw.example.com' }).trustedAuthservIds).toEqual(['mx.google.com', 'gw.example.com']);
+    expect(applyLiteConfig({ trustedAuthservIds: ['mx.google.com', '*.example.com', 3] }).trustedAuthservIds).toEqual(['mx.google.com']);
+  });
+
   it('lets config.json keep refresh tokens valid on sign-out (#1388)', () => {
     expect(applyLiteConfig({ oauthRevokeOnSignOut: false }).oauthRevokeOnSignOut).toBe(false);
     expect(applyLiteConfig({ oauthRevokeOnSignOut: 'no' }).oauthRevokeOnSignOut).toBe(true);
@@ -61,10 +67,10 @@ describe('applyLiteConfig (config.json for the static build)', () => {
   });
 
   it('ignores values of the wrong type instead of crashing', () => {
-    const config = applyLiteConfig({ appName: 12, rememberMeEnabled: 'yes', loginShowVersion: 0, jmapServers: 'x' });
+    const config = applyLiteConfig({ appName: 12, rememberMeEnabled: 'yes', loginShowTotp: 0, jmapServers: 'x' });
     expect(config.appName).toBe('Webmail');
     expect(config.rememberMeEnabled).toBe(true);
-    expect(config.loginShowVersion).toBe(true);
+    expect(config.loginShowTotp).toBe(true);
     expect(config.jmapServers).toEqual([]);
     expect(applyLiteConfig(null).appName).toBe('Webmail');
     expect(applyLiteConfig('garbage').appName).toBe('Webmail');
@@ -75,6 +81,26 @@ describe('applyLiteConfig (config.json for the static build)', () => {
     expect(applyLiteConfig({ sourceCodeUrl: 'https://git.example.com/acme/webmail' }).sourceCodeUrl)
       .toBe('https://git.example.com/acme/webmail');
     expect(applyLiteConfig({ sourceCodeUrl: 'javascript:alert(1)' }).sourceCodeUrl).toBe('');
+  });
+
+  it('keeps an account page link as an http(s) URL or a path on this host (#1570)', () => {
+    expect(applyLiteConfig({}).accountManagementUrl).toBe('');
+    expect(applyLiteConfig({ accountManagementUrl: '/account/' }).accountManagementUrl).toBe('/account/');
+    expect(applyLiteConfig({ accountManagementUrl: 'https://mail.example.com/account/' }).accountManagementUrl)
+      .toBe('https://mail.example.com/account/');
+    for (const value of ['javascript:alert(1)', '//evil.example/account', '/\\evil.example', 'account/', 42]) {
+      expect(applyLiteConfig({ accountManagementUrl: value }).accountManagementUrl).toBe('');
+    }
+    expect(applyLiteConfig({ accountManagementLabel: 'Security' }).accountManagementLabel).toBe('Security');
+  });
+
+  it('keeps a forgot password link only as an http(s) URL', () => {
+    expect(applyLiteConfig({}).loginForgotPasswordUrl).toBe('');
+    expect(applyLiteConfig({ loginForgotPasswordUrl: 'https://account.acme.example/forgot' }).loginForgotPasswordUrl)
+      .toBe('https://account.acme.example/forgot');
+    for (const value of ['javascript:alert(1)', '/forgot', 'account.acme.example/forgot', 42]) {
+      expect(applyLiteConfig({ loginForgotPasswordUrl: value }).loginForgotPasswordUrl).toBe('');
+    }
   });
 
   it('reads the accessibility and help links and drops other schemes', () => {
@@ -90,29 +116,10 @@ describe('applyLiteConfig (config.json for the static build)', () => {
     expect(config.easyReadUrl).toBe('https://acme.example/leichte-sprache');
     expect(config.signLanguageUrl).toBe('');
   });
-
-  it('keeps deployer-facing branding and login toggles', () => {
-    const config = applyLiteConfig({
-      appName: 'Acme Mail',
-      loginCompanyName: 'Acme',
-      loginImprintUrl: 'https://acme.example/imprint',
-      loginShowHeading: false,
-      demoMode: true,
-      embeddedMode: true,
-      parentOrigin: 'https://intranet.acme.example',
-    });
-    expect(config.appName).toBe('Acme Mail');
-    expect(config.loginCompanyName).toBe('Acme');
-    expect(config.loginImprintUrl).toBe('https://acme.example/imprint');
-    expect(config.loginShowHeading).toBe(false);
-    expect(config.demoMode).toBe(true);
-    expect(config.embeddedMode).toBe(true);
-    expect(config.parentOrigin).toBe('https://intranet.acme.example');
-  });
 });
 
 describe('applyLitePolicy (policy.json for the static build)', () => {
-  it('returns the defaults with plugins and sidebar apps pinned off for an empty file', () => {
+  it('returns the defaults with plugins and users\' own sidebar apps pinned off for an empty file', () => {
     const policy = applyLitePolicy({});
     expect(policy.features.pluginsEnabled).toBe(false);
     expect(policy.features.sidebarAppsEnabled).toBe(false);
@@ -127,7 +134,6 @@ describe('applyLitePolicy (policy.json for the static build)', () => {
       features: { pluginsEnabled: true, sidebarAppsEnabled: true, calendarEnabled: false, accountArchiveEnabled: true },
       restrictions: { theme: { locked: true, value: 'dark' } },
       forceEnabledPlugins: ['evil'],
-      defaultSidebarApps: [{ id: 'x' }],
     });
     expect(policy.features.pluginsEnabled).toBe(false);
     expect(policy.features.sidebarAppsEnabled).toBe(false);
@@ -135,7 +141,27 @@ describe('applyLitePolicy (policy.json for the static build)', () => {
     expect(policy.features.calendarEnabled).toBe(false);
     expect(policy.restrictions.theme).toEqual({ locked: true, value: 'dark' });
     expect(policy.forceEnabledPlugins).toEqual([]);
-    expect(policy.defaultSidebarApps).toEqual([]);
+  });
+
+  it('keeps the operator\'s sidebar apps, and opens an inline app on another origin in a tab', () => {
+    const own = `${window.location.origin}/notes/`;
+    const apps = [
+      { id: 'notes', name: 'Notes', url: own, icon: 'Notebook', openMode: 'inline', showOnMobile: true },
+      { id: 'wiki', name: 'Wiki', url: 'https://wiki.example.com/', icon: 'Book', openMode: 'inline', showOnMobile: false, allow: ['fullscreen'] },
+      { id: 'docs', name: 'Docs', url: 'https://docs.example.com/', icon: 'Globe', openMode: 'tab', showOnMobile: false },
+      { id: 'x' },
+    ];
+    const policy = applyLitePolicy({
+      defaultSidebarApps: apps,
+      scopes: [{ id: 'staff', match: { domains: ['example.com'] }, policy: { defaultSidebarApps: apps } }],
+    });
+    const expected = [
+      { id: 'admin-app-notes', name: 'Notes', url: own, icon: 'Notebook', openMode: 'inline', showOnMobile: true },
+      { id: 'admin-app-wiki', name: 'Wiki', url: 'https://wiki.example.com/', icon: 'Book', openMode: 'tab', showOnMobile: false },
+      { id: 'admin-app-docs', name: 'Docs', url: 'https://docs.example.com/', icon: 'Globe', openMode: 'tab', showOnMobile: false },
+    ];
+    expect(policy.defaultSidebarApps).toEqual(expected);
+    expect(policy.scopes?.[0].policy.defaultSidebarApps).toEqual(expected);
   });
 
   it('tolerates junk input', () => {

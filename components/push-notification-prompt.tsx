@@ -21,6 +21,9 @@ import {
 } from "@/lib/web-push";
 import { webPushErrorKey } from "@/lib/web-push-errors";
 import { resolveActiveRelayUrl } from "@/lib/push-relays";
+import { productName } from "@/lib/product-name";
+import { useConfig } from "@/hooks/use-config";
+import { useDevicePolicy } from "@/hooks/use-device-policy";
 import {
   isPWAInstallPromptVisible,
   PWA_INSTALL_PROMPT_VISIBILITY_EVENT,
@@ -92,6 +95,7 @@ export function PushNotificationPrompt() {
   const pathname = usePathname();
   const tPush = useTranslations("settings.notifications.push");
   const tInstall = useTranslations("pwa_install");
+  const appName = productName(useConfig().appName);
 
   const client = useAuthStore((state) => state.client);
   const username = useAuthStore((state) => state.username);
@@ -109,8 +113,17 @@ export function PushNotificationPrompt() {
     (state) => state.pushNotifyInboxOnly,
   );
   const policyLoaded = usePolicyStore((state) => state.loaded);
+  const policyPartial = usePolicyStore((state) => state.partial);
+  const policySource = usePolicyStore((state) => state.source);
   const policy = usePolicyStore((state) => state.policy);
+  // The public subset sent before sign-in strips pushRelays/pushRelayUrl,
+  // and a failed fetch without a cached copy falls back to empty defaults:
+  // neither may be read as "the organisation has no relay" (#2128).
+  const policyReady = policyLoaded && !policyPartial && policySource !== "fallback";
   const userPushRelayUrl = useSettingsStore((state) => state.pushRelayUrl);
+  // Organisation > Devices > No notification prompt for the active account:
+  // no card. Push itself is untouched, and Settings can still turn it on.
+  const noNotificationPrompt = useDevicePolicy().noNotificationPrompt;
   // Sits where the install card does: keep off an open composer's Send button.
   const composing = useUIStore((state) => state.composingCount > 0);
 
@@ -168,7 +181,7 @@ export function PushNotificationPrompt() {
   // live registration stale. The prompt in turn waits for this pass, since
   // push reads as "off" while a dropped browser subscription is recreated.
   useEffect(() => {
-    if (!policyLoaded || !isAuthenticated || !client || !accountId || isDemoMode) return;
+    if (!policyReady || !isAuthenticated || !client || !accountId || isDemoMode) return;
     let cancelled = false;
     const resync = async (force = false) => {
       // One login at a time: they share the browser's single
@@ -204,7 +217,7 @@ export function PushNotificationPrompt() {
       document.removeEventListener('visibilitychange', onVisible);
       navigator.serviceWorker?.removeEventListener('message', onSwMessage);
     };
-  }, [accountId, client, connectedAccountsRevision, isAuthenticated, isDemoMode, policyLoaded, pushNotifyInboxOnly, relayBaseUrl, username]);
+  }, [accountId, client, connectedAccountsRevision, isAuthenticated, isDemoMode, policyReady, pushNotifyInboxOnly, relayBaseUrl, username]);
 
   // Muting a folder or account changes the server-side push filter, which the
   // daily renewal above would only send tomorrow. Send it to every login with
@@ -216,7 +229,7 @@ export function PushNotificationPrompt() {
   useEffect(() => {
     if (lastMutesKey.current === mutesKey) return;
     lastMutesKey.current = mutesKey;
-    if (!policyLoaded || !isAuthenticated || !client || isDemoMode) return;
+    if (!policyReady || !isAuthenticated || !client || isDemoMode) return;
     let cancelled = false;
     const timer = setTimeout(async () => {
       for (const target of resyncTargets(client, username ?? undefined)) {
@@ -247,11 +260,12 @@ export function PushNotificationPrompt() {
     setError(null);
 
     if (
-      !policyLoaded
+      !policyReady
       || !isAuthenticated
       || !client
       || !accountId
       || isDemoMode
+      || noNotificationPrompt
       || !emailNotificationsEnabled
       || isExcludedPath(pathname)
       || sessionDismissedAccountIds.has(accountId)
@@ -289,8 +303,9 @@ export function PushNotificationPrompt() {
     emailNotificationsEnabled,
     isAuthenticated,
     isDemoMode,
+    noNotificationPrompt,
     pathname,
-    policyLoaded,
+    policyReady,
     pwaPromptVisible,
     relayBaseUrl,
     sessionDismissedAccountIds,
@@ -340,7 +355,7 @@ export function PushNotificationPrompt() {
           <Bell className="w-5 h-5 mt-0.5 text-primary shrink-0" />
           <div>
             <h3 className="font-semibold text-sm text-foreground">
-              {tPush("title")}
+              {tPush("title", { appName })}
             </h3>
             <p className="text-xs text-muted-foreground mt-1">
               {tPush("description")}

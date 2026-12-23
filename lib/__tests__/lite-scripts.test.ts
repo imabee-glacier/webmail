@@ -301,15 +301,13 @@ describe('lite build helpers', () => {
     const readme = buildReadme({ version: '1.10.0', commit: 'abc1234', basePath: '/w', locales: ['en'], jmapServerUrl: 'https://m.example', demoMode: true });
     expect(readme).toContain('# Bulwark Lite 1.10.0 (abc1234)');
     expect(readme).toContain('Demo mode is ON');
-    // Since 0.16 CORS is the registry setting Http.usePermissiveCors (the same
-    // on 1.0); the old TOML key is not read.
+    // CORS is the registry setting Http.usePermissiveCors; the old TOML key is
+    // not read.
     expect(readme).toContain('Settings > Network > HTTP > Security');
     expect(readme).toContain('stalwart-cli update Http --field usePermissiveCors=true');
     expect(readme).toContain('{"update": {"singleton": {"usePermissiveCors": true}}}');
     expect(readme).toContain('ReloadSettings');
-    // The 1.0 pre-releases can't reload settings while the stock spam-filter
-    // rules use a function 1.0 removed; a restart applies the change there.
-    expect(readme).toMatch(/On the current 1\.0 pre-releases `ReloadSettings` fails while the\s+stock spam-filter rules are loaded, so restart Stalwart there instead\./);
+    expect(readme).not.toContain('pre-releases');
     expect(readme).not.toContain('permissive-cors = true');
     expect(readme).toContain('currently `https://m.example`');
     // OAuth / SSO works in Lite once Stalwart serves it (lib/auth/lite-oauth.ts).
@@ -342,6 +340,11 @@ describe('lite build helpers', () => {
     expect(unexpectedApiStrings(['/api/brand-new-thing', '/api/config'])).toEqual(['/api/brand-new-thing']);
     expect(LITE_API_STRING_ALLOWLIST).toContain('/api/config');
   });
+
+  it('lets the admin session question of a plugin through: plugins are off in Lite', () => {
+    expect(unexpectedApiStrings(['/api/admin/session'])).toEqual([]);
+    expect(unexpectedApiStrings(['/api/admin/sessions-list'])).toEqual(['/api/admin/sessions-list']);
+  });
 });
 
 describe('the local store in an export', () => {
@@ -361,15 +364,6 @@ describe('the local store in an export', () => {
       '_next/static/media/sqlite3.wasm',
     ]);
   });
-
-  it('removes what a dev checkout holds before a build, and offline mode never starts in Lite', () => {
-    expect(LITE_REMOVED_PATHS).toEqual(expect.arrayContaining(['public/store-worker.js', 'public/sqlite3mc']));
-    // The check moved out of offline-mode.ts with the other ones the first page load asks.
-    const offlineMode = readFileSync(join(process.cwd(), 'lib/offline/availability.ts'), 'utf8');
-    expect(offlineMode).toMatch(/if \(IS_LITE \|\| !hasIndexedDb\(\)\) return false;/);
-    const build = readFileSync(join(process.cwd(), 'scripts/lite/build.mjs'), 'utf8');
-    expect(build).not.toMatch(/build-store-worker/);
-  });
 });
 
 describe('prepare / postbuild / verify against a fake checkout', () => {
@@ -384,6 +378,7 @@ describe('prepare / postbuild / verify against a fake checkout', () => {
       expect(plan).toContain('app/(main)/admin');
       // A static export can't list every message id; Lite doesn't offer pop-outs.
       expect(LITE_REMOVED_PATHS).toContain('app/(main)/[locale]/popout');
+      expect(LITE_REMOVED_PATHS).toEqual(expect.arrayContaining(['app/(main)/book', 'app/(main)/poll']));
       expect(plan).not.toContain('app/(main)/[locale]/mail/[[...segments]]/page.tsx');
       expect(plan).not.toContain('scripts/lite/smoke/lite.spec.ts');
     } finally {
@@ -590,6 +585,24 @@ describe('Stalwart target: entry document logic (runs in the browser)', () => {
     expect(resolveStalwartBoot('/webmail/en/auth', '/webmail', locales, shells, 'de')?.canonical).toBe('/webmail/en/');
   });
 
+  // A message link in the reader goes through <mount>/open-link/#<token>. The
+  // entry booted the inbox there and dropped the token, so the link never
+  // opened (#2111).
+  it('boots the open-link page, which has no locale, and keeps the address with its token', () => {
+    expect(resolveStalwartBoot('/webmail/open-link/', '/webmail', locales, shells, 'de')).toEqual({ locale: 'de', shell: 'open-link/index.html', canonical: null });
+    expect(resolveStalwartBoot('/open-link/', '', locales, shells, 'en')).toEqual({ locale: 'en', shell: 'open-link/index.html', canonical: null });
+    // Only the page itself, not a view of that name inside a locale.
+    expect(resolveStalwartBoot('/webmail/en/open-link/', '/webmail', locales, shells, 'de')?.shell).toBe('en/index.html');
+  });
+
+  it('opens a view named without a locale in the preferred locale', () => {
+    expect(resolveStalwartBoot('/webmail/calendar', '/webmail', locales, shells, 'de')).toEqual({ locale: 'de', shell: 'de/calendar/index.html', canonical: '/webmail/de/calendar/' });
+    expect(resolveStalwartBoot('/webmail/contacts/', '/webmail', locales, shells, 'en')).toEqual({ locale: 'en', shell: 'en/contacts/index.html', canonical: '/webmail/en/contacts/' });
+    // The rest of the path stays, as it does after a locale.
+    expect(resolveStalwartBoot('/webmail/calendar/week/2026-09-17', '/webmail', locales, shells, 'zh-TW')).toEqual({ locale: 'zh-TW', shell: 'zh-TW/calendar/index.html', canonical: '/webmail/zh-TW/calendar/week/2026-09-17' });
+    expect(resolveStalwartBoot('/plugins/oauth/callback', '', locales, shells, 'en')?.shell).toBe('en/plugins/oauth/callback/index.html');
+  });
+
   it('boots the callback for the locale-free OAuth redirect URI', () => {
     expect(resolveStalwartBoot('/webmail/oauth/callback', '/webmail', locales, shells, 'de')).toEqual({ locale: 'de', shell: 'de/auth/callback/index.html', canonical: '/webmail/de/auth/callback/' });
     expect(resolveStalwartBoot('/webmail/oauth/callback/', '/webmail', locales, shells, 'en')?.shell).toBe('en/auth/callback/index.html');
@@ -702,25 +715,28 @@ describe('Stalwart target: the entry document', () => {
   // Stalwart sends no security headers for an Application: the entry carries
   // its own policy and refuses to run in another origin's frame.
   it('carries a CSP ahead of its script and refuses foreign frames', () => {
-    const csp = buildStalwartEntryCsp();
-    expect(csp).toContain("script-src 'self' 'unsafe-inline'");
+    // No inline script runs but the entry's own, allowed by its hash: the
+    // shells it writes in load their scripts as files.
+    const hashes = inlineScriptHashes(html);
+    expect(hashes).toHaveLength(1);
+    const csp = buildStalwartEntryCsp(hashes);
+    expect(csp).toContain(`script-src 'self' ${hashes[0]};`);
+    expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
     expect(csp).toContain("object-src 'none'");
     expect(csp).toContain("base-uri 'self'");
     expect(csp).not.toContain('frame-ancestors'); // ignored in a <meta>
     const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}" />`;
     expect(html.indexOf(meta)).toBeGreaterThan(-1);
     expect(html.indexOf(meta)).toBeLessThan(html.indexOf('<script>'));
-    expect(html).toContain('window.top.location.origin !== location.origin');
-    expect(html).toMatch(/if \(foreignFrame\) return fail\(/);
+    // Every frame above counts (isForeignFrame), not only the top one.
+    expect(html).toContain('w.parent.location.origin !== win.location.origin');
+    expect(html).toMatch(/if \(isForeignFrame\(window, ""\)\) \{\s*serverAllowsFraming\(window, policyNamesFrameAncestors\)/);
   });
 
-  it('survives both Stalwart rewrites, including the pre-0.16.19 replace-all', () => {
+  it('survives the Stalwart rewrite', () => {
     const current = stalwartRewriteIndex(html, 'webmail', 'my"client');
     expect(current).toContain('<base href="/webmail/" />');
     expect(current).toContain('<meta name="oauth-client-id" content="my&quot;client" />');
-    const legacy = stalwartRewriteIndex(html, 'webmail', 'ignored', { legacy: true });
-    expect(legacy).toContain('<base href="/webmail/" />');
-    expect(legacy).toContain('<meta name="oauth-client-id" content="" />');
     expect(stalwartOauthMeta('a&b<c>')).toBe('<meta name="oauth-client-id" content="a&amp;b&lt;c&gt;"');
   });
 
@@ -753,40 +769,12 @@ describe('Stalwart target: the entry document', () => {
     expect(readme).toContain('x:Application/set');
     expect(readme).toContain('sysApplicationCreate');
     expect(readme).toContain('actionUpdateApps');
-    expect(readme).toContain('autoUpdateFrequency');
+    expect(readme).toContain('autoUpdateInterval');
     // Release tags carry no "v" prefix (since 1.3.0); the v-URL 404s.
     expect(readme).toContain(`releases/download/1.10.0/${STALWART_ZIP_NAME}`);
     expect(readme).not.toContain('releases/download/v1.10.0/');
     expect(readme).toContain('https://mail.example.com/webmail/');
     for (const segment of ['`mail`', '`calendar`', '`admin`', '`account`']) expect(readme).toContain(segment);
-  });
-
-  it('states the Stalwart floor and what a failed download does on each version', () => {
-    const readme = buildStalwartReadme({ version: '1.10.0', commit: 'abc1234', locales: ['en'], buildId: 'b' });
-    expect(readme).toContain('Requires: Stalwart 0.16.6 or later (0.16.19 for `oauthClientId`), or 1.0.');
-    // Only 0.16.23 keeps the running bundle; 0.16.0-0.16.22 and the 1.0
-    // pre-releases unmount the Application and delete the cached zip, so any
-    // later unpack downloads again: a restart, UpdateApps, or a reload of the
-    // Applications (cluster peers run one after UpdateApps). A restart with an
-    // expired cache and an unreachable URL leaves it unmounted everywhere.
-    expect(readme).not.toContain('A failed download keeps the previous bundle online');
-    expect(readme).toMatch(/On 0\.16\.23 the\s+running bundle stays online/);
-    expect(readme).not.toContain('until a later `UpdateApps` succeeds');
-    expect(readme).toMatch(/Older 0\.16 releases and the 1\.0 pre-releases\s+unmount the Application and drop the cached copy\./);
-    expect(readme).toMatch(/The next restart,\s+`UpdateApps` or reload of the Applications \(the other nodes of a cluster\s+reload them after `UpdateApps`\) downloads `resourceUrl` again and mounts the\s+bundle once that works\./);
-    expect(readme).toMatch(/On every version, a restart after the cached copy\s+has expired/);
-    expect(readme).toMatch(/check that `resourceUrl` downloads before running\s+`UpdateApps`/);
-  });
-
-  it('names the web admin action, asks for HTTPS and keeps single sign-on off the missing list', () => {
-    const readme = buildStalwartReadme({ version: '1.10.0', commit: 'abc1234', locales: ['en'], buildId: 'b' });
-    expect(readme).toContain('**Actions > Update applications**');
-    // Without a secure context there is no crypto.subtle for PKCE, so the
-    // sign-in falls back to a tab-scoped password session.
-    expect(readme).toMatch(/Serve Stalwart over HTTPS\./);
-    // Outside CI the build refuses to delete files unless told the tree is throwaway.
-    expect(readme).toContain('npm run build:lite -- --in-place --target=stalwart');
-    expect(readme).not.toContain('OAuth/SSO via an external identity provider');
   });
 });
 

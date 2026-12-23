@@ -3,27 +3,29 @@
 import { useState, useRef, useEffect } from 'react';
 import { useTranslations } from 'next-intl';
 import { useEmailStore } from '@/stores/email-store';
+import { useEscapeKey, useOutsidePress } from '@/hooks/use-dismiss';
 import { useAuthStore } from '@/stores/auth-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { usePolicyStore } from '@/stores/policy-store';
 import { toast } from '@/stores/toast-store';
-import { SettingsSection, SettingItem, Select } from './settings-section';
+import { SettingsSection, SettingItem, Select, ToggleSwitch } from './settings-section';
 import {
-  Plus, Pencil, Trash2, Check, X, FolderPlus, Folder,
+  Plus, Trash2, Check, X, FolderPlus, Folder,
   Inbox, Send, FileText, Trash, ShieldAlert, Archive,
   Star, Heart, Bookmark, Tag, Flag, Briefcase, Users,
   Bell, Zap, Globe, Lock, Eye, MessageSquare, Mail,
-  AlertTriangle, NotebookPen, CalendarClock, BellOff, CheckSquare, Square,
-  MoreVertical, Palette, ListOrdered,
-  type AppIcon,
+  NotebookPen, CalendarClock, CheckSquare, Square,
+  MoreVertical, ListOrdered, EyeOff,
+  type AppIcon, AlarmSnooze, FilePen, LabelImportant, CursorText, Icons,
 } from '@/components/icons';
 import { IconButton } from '@/components/ui/icon-button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { useConfirmDialog } from '@/hooks/use-confirm-dialog';
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator, ContextMenuSubMenu } from '@/components/ui/context-menu';
 import { useContextMenu } from '@/hooks/use-context-menu';
-import { cn, buildMailboxTree, flattenMailboxTree, type MailboxNode } from '@/lib/utils';
-import { jmapErrorType } from '@/lib/jmap/jmap-error';
+import { cn } from '@/lib/cn';
+import { buildMailboxTree, flattenMailboxTree, type MailboxNode } from '@/lib/mailbox-tree';
+import { jmapErrorType } from '@/lib/jmap/core/errors';
 import {
   flattenVisibleTree, removeSubtree, getProjection, getDropPlan,
   type FlatFolder,
@@ -41,6 +43,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { isFolderCountMode } from '@/lib/folder-counts';
 import { localizeMailboxName } from '@/lib/mailbox-label';
+import { canHideFolder } from '@/lib/folder-subscriptions';
 
 // Must match the per-level indentation used in the row styles below: dragging
 // a folder this many pixels right/left targets one nesting level deeper/higher.
@@ -53,16 +56,16 @@ const TOP_LEVEL = '__top__';
 
 const ROLE_ICONS: Record<string, AppIcon> = {
   inbox: Inbox,
-  drafts: FileText,
+  drafts: FilePen,
   sent: Send,
   trash: Trash,
   junk: ShieldAlert,
   archive: Archive,
   shared: Users,
-  important: AlertTriangle,
+  important: LabelImportant,
   memos: NotebookPen,
   scheduled: CalendarClock,
-  snoozed: BellOff,
+  snoozed: AlarmSnooze,
 };
 
 const ICON_CHOICES: { name: string; icon: AppIcon }[] = [
@@ -86,27 +89,19 @@ const ICON_CHOICES: { name: string; icon: AppIcon }[] = [
   { name: 'FileText', icon: FileText },
 ];
 
-function IconPicker({ currentIcon, onSelect, onClose }: {
+/**
+ * The small menu of folder icons a folder row opens. Not the searchable
+ * IconPicker of the sidebar apps: folders keep their own short set of names.
+ */
+function FolderIconMenu({ currentIcon, onSelect, onClose }: {
   currentIcon: string;
   onSelect: (iconName: string) => void;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const handleClick = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    document.addEventListener('mousedown', handleClick);
-    document.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleClick);
-      document.removeEventListener('keydown', handleKey);
-    };
-  }, [onClose]);
+  useOutsidePress(true, [ref], onClose);
+  useEscapeKey(true, onClose);
 
   return (
     <div
@@ -171,15 +166,15 @@ export function FolderSettings() {
   const folderName = (mb: { role?: string | null; name: string }): string =>
     localizeMailboxName(mb.role, mb.name, (k) => tSidebar(`mailboxes.${k}`));
   const { client } = useAuthStore();
-  const { mailboxes, fetchMailboxes, createMailbox, renameMailbox, deleteMailbox, setMailboxRole, reorderMailboxes, moveMailbox, moveMailboxes } = useEmailStore();
+  const { mailboxes, fetchMailboxes, createMailbox, renameMailbox, deleteMailbox, setMailboxRole, setMailboxSubscribed, reorderMailboxes, moveMailbox, moveMailboxes } = useEmailStore();
 
   const sensors = useSensors(
     // Small activation distance so clicking the row's buttons still works.
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
-  const { folderIcons, setFolderIcon, folderCountModes, updateSetting } = useSettingsStore();
-  const { isFeatureEnabled } = usePolicyStore();
+  const { folderIcons, setFolderIcon, folderCountModes, hideUnsubscribedFolders, updateSetting } = useSettingsStore();
+  const { isFeatureEnabled, isSettingHidden, isSettingLocked } = usePolicyStore();
   const folderIconsAllowed = isFeatureEnabled('folderIconsEnabled');
 
   useEffect(() => {
@@ -219,6 +214,14 @@ export function FolderSettings() {
   const folderTree = buildMailboxTree(ownMailboxes);
 
   const visibleItems = flattenVisibleTree(folderTree, expandedFolders);
+  // Which action buttons any row has: a row without one keeps its slot
+  // empty, so the counter and the buttons line up from row to row.
+  const actionColumns = {
+    shown: hideUnsubscribedFolders && visibleItems.some((i) => canHideFolder(i.node)),
+    subfolder: visibleItems.some((i) => i.node.myRights?.mayCreateChild),
+    rename: visibleItems.some((i) => i.node.myRights?.mayRename),
+    remove: visibleItems.some((i) => i.node.myRights?.mayDelete && !i.node.role),
+  };
   // While dragging, the folder's subtree travels with it: hide it from the
   // list so it can't become its own drop target.
   const dragItems = activeDragId ? removeSubtree(visibleItems, activeDragId) : visibleItems;
@@ -676,7 +679,7 @@ export function FolderSettings() {
                 }
               </IconButton>
             ) : (
-              <span className="w-4.5 flex-shrink-0" />
+              <span className="w-5 flex-shrink-0" />
             )}
             <div className="relative flex-shrink-0">
               {folderIconsAllowed ? (
@@ -704,7 +707,7 @@ export function FolderSettings() {
                 </span>
               )}
               {folderIconsAllowed && iconPickerId === mb.id && (
-                <IconPicker
+                <FolderIconMenu
                   currentIcon={getIconName(mb)}
                   onSelect={(iconName) => {
                     setFolderIcon(mb.id, iconName);
@@ -714,7 +717,13 @@ export function FolderSettings() {
                 />
               )}
             </div>
-            <span className="text-sm text-foreground truncate" title={folderName(mb)} dir="auto">{folderName(mb)}</span>
+            <span
+              className={cn("text-sm truncate", canToggleShown(mb) && mb.isSubscribed === false ? "text-muted-foreground" : "text-foreground")}
+              title={folderName(mb)}
+              dir="auto"
+            >
+              {folderName(mb)}
+            </span>
             {mb.unreadEmails > 0 && (
               <span className="text-xs tabular-nums px-1.5 py-0.5 rounded-full bg-primary text-primary-foreground font-medium flex-shrink-0">
                 {mb.unreadEmails}
@@ -738,6 +747,18 @@ export function FolderSettings() {
               className="px-1.5 py-0.5 text-xs max-w-[9rem] pointer-coarse:max-w-[12rem]"
               options={countModeOptions}
             />
+            {canToggleShown(mb) && (
+              <IconButton
+                label={mb.isSubscribed === false
+                  ? t('show_folder_named', { name: folderName(mb) })
+                  : t('hide_folder_named', { name: folderName(mb) })}
+                onClick={() => toggleShown(mb)}
+                className="text-muted-foreground"
+              >
+                {mb.isSubscribed === false ? <EyeOff /> : <Eye />}
+              </IconButton>
+            )}
+            {!canToggleShown(mb) && actionColumns.shown && <span aria-hidden className="w-8 flex-shrink-0" />}
             {mb.myRights?.mayCreateChild && (
               <IconButton
                 label={t('create_subfolder')}
@@ -747,15 +768,17 @@ export function FolderSettings() {
                 <FolderPlus />
               </IconButton>
             )}
+            {!mb.myRights?.mayCreateChild && actionColumns.subfolder && <span aria-hidden className="w-8 flex-shrink-0" />}
             {mb.myRights?.mayRename && (
               <IconButton
                 label={t('rename')}
                 onClick={() => startEdit(mb)}
                 className="text-muted-foreground"
               >
-                <Pencil />
+                <CursorText />
               </IconButton>
             )}
+            {!mb.myRights?.mayRename && actionColumns.rename && <span aria-hidden className="w-8 flex-shrink-0" />}
             {mb.myRights?.mayDelete && !mb.role && (
               <IconButton
                 label={t('delete')}
@@ -765,6 +788,7 @@ export function FolderSettings() {
                 <Trash2 />
               </IconButton>
             )}
+            {!(mb.myRights?.mayDelete && !mb.role) && actionColumns.remove && <span aria-hidden className="w-8 flex-shrink-0" />}
           </div>
         </div>
         </SortableFolderRow>
@@ -786,6 +810,16 @@ export function FolderSettings() {
     updateSetting('folderCountModes', isFolderCountMode(value) ? { ...rest, [id]: value } : rest);
   };
 
+  // Show or hide a folder in the sidebar: its subscription on the server, so
+  // other apps that list only subscribed folders follow (#1398).
+  const canToggleShown = (mb: MailboxNode) => hideUnsubscribedFolders && canHideFolder(mb);
+  const toggleShown = (mb: MailboxNode) => {
+    if (!client) return;
+    setMailboxSubscribed(client, mb.id, mb.isSubscribed === false).catch(() => {
+      toast.error(t('error_subscription'));
+    });
+  };
+
   const renderRowMenu = () => {
     const mb = contextMenu.data;
     if (!mb) return null;
@@ -798,10 +832,10 @@ export function FolderSettings() {
           <ContextMenuItem icon={FolderPlus} label={t('create_subfolder')} onClick={run(() => startCreateSubfolder(mb.id))} />
         )}
         {mb.myRights?.mayRename && (
-          <ContextMenuItem icon={Pencil} label={t('rename')} onClick={run(() => startEdit(mb))} />
+          <ContextMenuItem icon={CursorText} label={t('rename')} onClick={run(() => startEdit(mb))} />
         )}
         {folderIconsAllowed && (
-          <ContextMenuItem icon={Palette} label={t('change_icon')} onClick={run(() => setIconPickerId(mb.id))} />
+          <ContextMenuItem icon={Icons} label={t('change_icon')} onClick={run(() => setIconPickerId(mb.id))} />
         )}
         <ContextMenuSubMenu icon={ListOrdered} label={t('counter')}>
           {countModeOptions.map((option) => (
@@ -813,6 +847,13 @@ export function FolderSettings() {
             />
           ))}
         </ContextMenuSubMenu>
+        {canToggleShown(mb) && (
+          <ContextMenuItem
+            icon={mb.isSubscribed === false ? Eye : EyeOff}
+            label={mb.isSubscribed === false ? t('show_folder') : t('hide_folder')}
+            onClick={run(() => toggleShown(mb))}
+          />
+        )}
         {canDelete && (
           <>
             <ContextMenuSeparator />
@@ -829,6 +870,18 @@ export function FolderSettings() {
       <ConfirmDialog {...confirmProps} />
       {/* Folder List - primary section */}
       <SettingsSection id="folders" title={t('folder_list')} description={t('folder_list_description')}>
+        {!isSettingHidden('hideUnsubscribedFolders') && (
+          <SettingItem
+            label={t('hide_unsubscribed.label')}
+            description={t('hide_unsubscribed.description')}
+            locked={isSettingLocked('hideUnsubscribedFolders')}
+          >
+            <ToggleSwitch
+              checked={hideUnsubscribedFolders}
+              onChange={(v) => updateSetting('hideUnsubscribedFolders', v)}
+            />
+          </SettingItem>
+        )}
         {selectedCount > 0 && (
           <div className="sticky top-0 z-20 flex flex-wrap items-center gap-2 p-2.5 rounded-md border border-border bg-background">
             <span className="text-sm text-foreground me-auto">

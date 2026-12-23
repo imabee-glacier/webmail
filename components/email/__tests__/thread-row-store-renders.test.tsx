@@ -11,7 +11,7 @@ const useEmailDrag = vi.fn(() => ({ dragHandlers: {}, isDragging: false }));
 vi.mock('@/hooks/use-email-drag', () => ({ useEmailDrag }));
 vi.mock('@/stores/auth-store', () => {
   const state = { identities: [], username: null };
-  return { useAuthStore: (selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state) };
+  return { useAuthStore: Object.assign((selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state), { getState: () => state, subscribe: () => () => {} }) };
 });
 
 const { ThreadListItem } = await import('../thread-list-item');
@@ -43,5 +43,15 @@ describe('message row store subscription', () => {
     act(() => { useEmailStore.setState({ mailboxes: [folder('inbox', 'inbox', 3), folder('sent', null)] }); });
     expect(useEmailDrag.mock.calls.length).toBeGreaterThan(mounted);
     expect(screen.getByText('Me')).toBeInTheDocument();
+  });
+
+  it('draws a one-message row once, not as a conversation row around it', () => {
+    useEmailStore.setState({ selectedMailbox: 'sent', isUnifiedView: false, unifiedRole: null, mailboxes: [folder('inbox', 'inbox'), folder('sent', 'sent')] });
+    const [thread] = groupEmailsByThread([email]);
+    useEmailDrag.mockClear();
+    render(<ThreadListItem thread={thread} isExpanded={false} onToggleExpand={() => {}} onEmailSelect={() => {}} />);
+    // One component drags it: the conversation row's hooks don't run for one message.
+    expect(useEmailDrag).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Bob')).toBeInTheDocument();
   });
 });

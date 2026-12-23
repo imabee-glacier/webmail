@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { getLocaleDirection } from "@/i18n/direction";
-import { Geist, Geist_Mono, Hanken_Grotesk } from "next/font/google";
+import { Hanken_Grotesk } from "next/font/google";
 import { headers } from "next/headers";
 import { getLocale, getTranslations } from "next-intl/server";
 import { ServiceWorkerRegistration } from "@/components/service-worker-registration";
@@ -10,23 +10,28 @@ import { ThemeColorSync } from "@/components/theme-color-sync";
 import { IosViewportHeal } from "@/components/ios-viewport-heal";
 import { configManager } from "@/lib/admin/config-manager";
 import {
+  brandPaletteCss,
   matchDomainBranding,
   parseDomainBranding,
   pickRequestHost,
   type BrandingOverrideKey,
 } from "@/lib/admin/domain-branding";
 import { withBasePath } from "@/lib/browser-navigation";
+import { loginBackdropAttributes, loginBackdropCss, resolveLoginBackdrop, type LoginBackdrop } from "@/lib/login-backdrop";
+import { parseThemeFonts, themeFontsCss } from "@/lib/theme-fonts";
 import { locales, defaultLocale } from "@/i18n/routing";
 import { IS_LITE, LITE_MOUNT_GLOBAL } from "@/lib/lite";
 import { accessibilityBootScript } from "@/lib/accessibility-settings";
 import { bootSkeletonScript } from "@/lib/boot-skeleton/boot-script";
 import { WindowControlsHost } from "@/components/layout/window-controls-host";
 import "../globals.css";
-import "../print.css";
+// Small, and has to hold from the first frame in the desktop app (lib/desktop/boot.ts).
 import "../desktop.css";
 import { desktopBootScript } from "@/lib/desktop/boot";
 import { appLockBootScript } from "@/lib/app-lock/state";
+import { signedOutStartScript } from "@/lib/signed-out-start";
 import "../app-lock.css";
+import "../login.css";
 
 // This layout renders <html> and sits ABOVE the [locale] segment, so
 // next-intl's getLocale() returns the default locale here - emitting
@@ -39,16 +44,6 @@ async function resolveRequestLocale(): Promise<string> {
   const seg = pathname.split("/").find((s) => (locales as readonly string[]).includes(s));
   return seg ?? (await getLocale());
 }
-
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
 
 // The "Flat fields" theme's family. Not preloaded and no metric-adjusted
 // fallback: the file is only fetched once that theme renders text in it, and
@@ -71,6 +66,31 @@ async function brandedValue(key: BrandingOverrideKey, fallback: string): Promise
   )[key];
   if (typeof override === "string" && override.length > 0) return override;
   return configManager.get<string>(key, fallback);
+}
+
+/** The requesting host's colour palette (DOMAIN_BRANDING `palette`) as CSS. */
+async function brandPaletteStyle(): Promise<string> {
+  const host = pickRequestHost(await headers());
+  const entry = matchDomainBranding(
+    host,
+    parseDomainBranding(configManager.get<unknown>("domainBranding", [])),
+  );
+  return brandPaletteCss(entry.palette);
+}
+
+/** The login page's layout and background for the requesting host. */
+async function loginBackdrop(): Promise<LoginBackdrop> {
+  const host = pickRequestHost(await headers());
+  const entry = matchDomainBranding(
+    host,
+    parseDomainBranding(configManager.get<unknown>("domainBranding", [])),
+  );
+  return resolveLoginBackdrop((key) => {
+    const override = entry[key as BrandingOverrideKey];
+    if (typeof override === "string" && override.length > 0) return override;
+    const value = configManager.get<unknown>(key, "");
+    return typeof value === "string" ? value : "";
+  });
 }
 
 /**
@@ -165,15 +185,13 @@ async function liteMetadata(): Promise<Metadata> {
     applicationName: appName,
     robots: { index: false, follow: false },
     manifest: withBasePath("/manifest.webmanifest"),
-    appleWebApp: {
-      capable: true,
-      statusBarStyle: "black-translucent",
-      title: appName,
-    },
     formatDetection: {
       telephone: false,
     },
-    icons: { icon: withBasePath("/branding/Bulwark_Favicon.svg") },
+    icons: {
+      icon: withBasePath("/branding/Bulwark_Favicon.svg"),
+      apple: withBasePath("/apple-touch-icon.png"),
+    },
   };
 }
 
@@ -235,15 +253,18 @@ export async function generateMetadata(): Promise<Metadata> {
       description,
       images: [withBasePath("/api/og-image")],
     },
-    appleWebApp: {
-      capable: true,
-      statusBarStyle: "black-translucent",
-      title: appName,
-    },
     formatDetection: {
       telephone: false,
     },
-    icons: { icon: withBasePath(faviconUrl) },
+    icons: {
+      icon: withBasePath(faviconUrl),
+      // iOS ignores the manifest icons for "Add to Home Screen" and reads
+      // apple-touch-icon instead. Without this link it fetches the static
+      // /apple-touch-icon.png, the Bulwark default, whatever the branding.
+      // /api/pwa-icon/180 serves the branded icon for this host, or the
+      // default when none is configured.
+      apple: withBasePath("/api/pwa-icon/180"),
+    },
   };
 }
 
@@ -280,6 +301,10 @@ export default async function RootLayout({
   let locale: string;
   let nonce: string | undefined;
   let themeColorConfigured: boolean;
+  let paletteCss = "";
+  let backdropCss = "";
+  let backdropAttrs: Record<string, string> = {};
+  let fontsCss = "";
   if (IS_LITE) {
     // Static export: no request, no nonce, no admin config.
     parentOrigin = process.env.NEXT_PUBLIC_PARENT_ORIGIN || "";
@@ -294,18 +319,32 @@ export default async function RootLayout({
     locale = await resolveRequestLocale();
     nonce = (await headers()).get("x-nonce") ?? "";
     themeColorConfigured = await hasExplicitThemeColor();
+    paletteCss = await brandPaletteStyle();
+    const backdrop = await loginBackdrop();
+    backdropCss = loginBackdropCss(backdrop, withBasePath);
+    backdropAttrs = loginBackdropAttributes(backdrop);
+    // Fonts the admin listed for themes (#1277), for every page and the login.
+    fontsCss = themeFontsCss(parseThemeFonts(configManager.get<unknown>("themeFonts", [])), withBasePath);
   }
   const appName = await brandedAppName();
 
   return (
-    <html lang={locale} dir={getLocaleDirection(locale)} suppressHydrationWarning>
+    <html lang={locale} dir={getLocaleDirection(locale)} {...backdropAttrs} suppressHydrationWarning>
       <head>
         <meta name="mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-title" content={appName} />
-        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
         {parentOrigin && (
           <meta name="parent-origin" content={parentOrigin} />
+        )}
+        {paletteCss && (
+          <style id="brand-palette" nonce={nonce} dangerouslySetInnerHTML={{ __html: paletteCss }} />
+        )}
+        {backdropCss && (
+          <style id="login-backdrop" nonce={nonce} dangerouslySetInnerHTML={{ __html: backdropCss }} />
+        )}
+        {fontsCss && (
+          <style id="theme-fonts" nonce={nonce} dangerouslySetInnerHTML={{ __html: fontsCss }} />
         )}
         <script
           nonce={nonce}
@@ -315,6 +354,7 @@ export default async function RootLayout({
               (function() {${IS_LITE ? liteLocaleBootstrap() : ""}
                 ${desktopBootScript()}
                 ${IS_LITE ? "" : appLockBootScript()}
+                ${IS_LITE ? "" : signedOutStartScript(process.env.NEXT_PUBLIC_BASE_PATH ?? "")}
                 try {
                   const stored = localStorage.getItem('theme-storage');
                   const theme = stored ? JSON.parse(stored).state.theme : 'system';
@@ -334,7 +374,7 @@ export default async function RootLayout({
         />
       </head>
       <body
-        className={`${geistSans.variable} ${geistMono.variable} ${hankenGrotesk.variable} antialiased`}
+        className={`${hankenGrotesk.variable} antialiased`}
       >
         <ServiceWorkerRegistration />
         <WindowControlsHost />

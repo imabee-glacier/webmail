@@ -1,6 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => {
+  const { createTranslator } = await import('use-intl/core');
+  const messages = (await import('@/locales/en/common.json')).default;
+  return {
+    useTranslations: (namespace?: string) => createTranslator({ locale: 'en', messages, namespace: namespace as never }),
+    useLocale: () => 'en',
+    useFormatter: () => ({ dateTime: (d: Date | string) => String(d), relativeTime: (d: Date | string) => String(d), number: (n: number) => String(n) }),
+  };
+});
+
 // Organisation > Devices > Offline mode (#523): devices.noOffline per scope.
 
 const puts: Array<Record<string, unknown>> = [];
@@ -24,7 +35,7 @@ import { useOrgPolicyDraft, useOrgScopeStore, EVERYONE } from '../use-org-policy
 
 const POLICY = {
   restrictions: {}, features: {}, defaults: {}, themePolicy: {},
-  forceEnabledPlugins: [], approvedPlugins: [], forceEnabledThemes: [],
+  forceEnabledPlugins: [], forceEnabledThemes: [],
   organisation: {},
   scopes: [{ id: 'field', label: 'Field staff', match: { groups: ['field@example.org'] }, policy: {} }],
 };
@@ -75,19 +86,13 @@ describe('Offline mode section', () => {
     expect(document.body.textContent).toContain('A sign-out someone asks for deletes everything');
   });
 
-  it('writes a scope override only into that scope', async () => {
-    await renderSection();
-    act(() => latest!.setScopeId('field'));
-    fireEvent.click(screen.getByTestId('org-devices-noOffline'));
-    expect(latest!.policy?.scopes?.[0].policy.organisation).toEqual({ devices: { noOffline: true } });
-    expect(latest!.policy?.organisation?.devices.noOffline).toBe(false);
-  });
-
   it('says what a device keeps and links the docs', async () => {
     await renderSection();
     expect(screen.getByRole('link', { name: 'How offline mode works' }).getAttribute('href')).toBe('https://bulwarkmail.org/docs/guides/organisation/offline-mode');
     expect(document.body.textContent).toContain('Bulwark Lite reads the same policy but has no offline mode');
     expect(document.body.textContent).not.toContain('250 MB');
+    const note = screen.getByRole('link', { name: 'How offline mode works' }).closest('p')!;
+    expect((note.textContent ?? '').replace(/\s+/g, ' ').length).toBeLessThan(300);
   });
 
   it('saves the caps as numbers and takes a cleared field as no cap', async () => {

@@ -1,5 +1,6 @@
+import { useToastStore } from '@/stores/toast-store';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import { KEYWORD_PREFIX } from '@/lib/thread-utils';
 
@@ -10,6 +11,7 @@ import { KEYWORD_PREFIX } from '@/lib/thread-utils';
 const { MvListToolbar } = await import('../mv-list-toolbar');
 const { useEmailStore } = await import('@/stores/email-store');
 const { useAuthStore } = await import('@/stores/auth-store');
+const { useAccountStore } = await import('@/stores/account-store');
 const { useSettingsStore } = await import('@/stores/settings-store');
 
 const rights = {
@@ -58,6 +60,9 @@ describe('MvListToolbar filing actions', () => {
     toolbar();
 
     fireEvent.click(screen.getByLabelText('move_to'));
+    // One login: no account named above its folders.
+    expect(document.querySelector('[data-move-folder-list]')).not.toBeNull();
+    expect(document.querySelector('[data-move-heading]')).toBeNull();
     fireEvent.click(screen.getByText('Receipts'));
 
     await waitFor(() => expect(batchMoveToMailbox).toHaveBeenCalledWith({}, 'receipts', undefined, []));
@@ -114,6 +119,76 @@ describe('MvListToolbar filing actions', () => {
     expect(onCreateFolder).toHaveBeenCalledTimes(1);
   });
 
+  // Another login browsed in the sidebar: its folders, whose ids repeat the
+  // active login's ("receipts" is that login's "Payroll").
+  describe('with two logins', () => {
+    const original = { auth: useAuthStore.getState() };
+    beforeEach(() => {
+      const a = { getAccountId: () => 'A' };
+      const b = { getAccountId: () => 'B' };
+      useAuthStore.setState({
+        activeAccountId: 'login-a', client: a as never,
+        getClientForAccount: ((id: string) => (id === 'login-a' ? a : id === 'login-b' ? b : undefined)) as never,
+      } as never);
+    });
+    afterEach(() => {
+      useAuthStore.setState(original.auth);
+      useAccountStore.setState({ accounts: originalAccounts } as never);
+      useEmailStore.setState({ viewingAccountId: null, accountMailboxes: {}, isUnifiedView: false } as never);
+    });
+    const originalAccounts = useAccountStore.getState().accounts;
+    const account = (id: string, email: string) => ({ id, email, label: email, username: email, serverUrl: 'https://mail.example', isConnected: true });
+
+    it('offers the folders of the login browsed, not the active login\'s with the same ids', () => {
+      useEmailStore.setState({
+        viewingAccountId: 'login-b',
+        accountMailboxes: { 'login-b': [mailbox('inbox', 'Inbox', 'inbox'), mailbox('receipts', 'Payroll')] },
+      } as never);
+      toolbar();
+      fireEvent.click(screen.getByLabelText('move_to'));
+      expect(screen.getByText('Payroll')).toBeInTheDocument();
+      expect(screen.queryByText('Receipts')).toBeNull();
+    });
+
+    it('says whose folders they are, by that login\'s address, above them', () => {
+      useAccountStore.setState({ accounts: [account('login-a', 'ann@example.org'), account('login-b', 'bob@example.net')] } as never);
+      useEmailStore.setState({
+        viewingAccountId: 'login-b',
+        accountMailboxes: { 'login-b': [mailbox('inbox', 'Inbox', 'inbox'), mailbox('receipts', 'Payroll')] },
+      } as never);
+      toolbar();
+      fireEvent.click(screen.getByLabelText('move_to'));
+      const heading = document.querySelector('[data-move-heading]');
+      expect(heading).toHaveTextContent('bob@example.net');
+      // Above the folders.
+      expect(heading!.compareDocumentPosition(screen.getByText('Payroll')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it('names no account above the active login\'s own folders', () => {
+      useAccountStore.setState({ accounts: [account('login-a', 'ann@example.org'), account('login-b', 'bob@example.net')] } as never);
+      toolbar();
+      fireEvent.click(screen.getByLabelText('move_to'));
+      expect(screen.getByText('Receipts')).toBeInTheDocument();
+      expect(document.querySelector('[data-move-heading]')).toBeNull();
+      expect(screen.queryByText('ann@example.org')).toBeNull();
+    });
+
+    it('offers no folders for a selection of two logins, and says why', () => {
+      const ofA = { ...message('a'), sourceClientAccountId: 'login-a', sourceAccountId: 'A' } as Email;
+      const ofB = { ...message('b'), sourceClientAccountId: 'login-b', sourceAccountId: 'B' } as Email;
+      useEmailStore.setState({
+        isUnifiedView: true, emails: [ofA, ofB], accountMailboxes: { 'login-b': [mailbox('receipts', 'Payroll')] },
+        selectedEmailKeys: new Set(['login-a/A:a', 'login-b/B:b']),
+      } as never);
+      toolbar();
+      expect(screen.queryByLabelText('move_to')).toBeNull();
+      const unavailable = document.querySelector('[data-mv-move-unavailable]');
+      expect(unavailable).not.toBeNull();
+      expect(unavailable).toBeDisabled();
+      expect(unavailable?.getAttribute('title')).toBe('rules.cross_account');
+    });
+  });
+
   it('shows neither control until something is selected', () => {
     useEmailStore.setState({ selectedEmailKeys: new Set() } as never);
     toolbar();
@@ -156,6 +231,18 @@ describe('MvListToolbar overflow menu', () => {
     expect(screen.getByRole('menuitem', { name: 'mark_all_folders_read' }).className).toContain('pointer-coarse:min-h-11');
   });
 
+  it('offers Group by date, ticked while the setting is on', () => {
+    useSettingsStore.setState({ groupListByDate: false } as never);
+    render(<MvListToolbar loadedCount={1} onRefresh={() => {}} />);
+    open();
+
+    const item = screen.getByTestId('mail-group-by-date');
+    expect(item.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(item);
+    expect(useSettingsStore.getState().groupListByDate).toBe(true);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
   it('withholds emptying the folder outside spam and the bin', () => {
     render(<MvListToolbar loadedCount={1} onRefresh={() => {}} onEmptyFolder={() => {}} />);
     open();
@@ -178,7 +265,7 @@ describe('MvListToolbar overflow menu', () => {
 });
 
 const { toast } = await import('@/stores/toast-store');
-const { ArchiveMailboxNotFoundError } = await import('@/stores/email-store');
+const { ArchiveMailboxNotFoundError } = await import('@/stores/email/archive');
 
 describe('MvListToolbar failure feedback', () => {
   beforeEach(() => {
@@ -230,9 +317,10 @@ describe('MvListToolbar failure feedback', () => {
 describe('MvListToolbar delete prompt', () => {
   const batchDelete = vi.fn().mockResolvedValue(undefined);
 
+  // The messages are in the folder on screen: a delete decides by where each one is.
   const select = (folder: Mailbox) => {
     useEmailStore.setState({
-      emails: [message('a'), message('b')],
+      emails: [message('a'), message('b')].map((e) => ({ ...e, mailboxIds: { [folder.id]: true } })),
       mailboxes: [folder],
       selectedMailbox: folder.id,
       selectedEmailKeys: new Set(['a', 'b']),
@@ -258,15 +346,24 @@ describe('MvListToolbar delete prompt', () => {
     deleteSelection();
 
     await waitFor(() => expect(batchDelete).toHaveBeenCalledTimes(1));
-    expect(screen.queryByText('delete_confirm_title')).toBeNull();
+    expect(screen.queryByText('remove_questions.delete_confirm_title')).toBeNull();
   });
 
-  it('asks first with the prompt on', async () => {
-    useSettingsStore.setState({ confirmBulkDelete: true, permanentlyDeleteJunk: false } as never);
+  it('asks first with the prompt on (conversations mode counts conversations, #2174)', async () => {
+    useSettingsStore.setState({ confirmBulkDelete: true, permanentlyDeleteJunk: false, disableThreading: false } as never);
     select(mailbox('inbox', 'Inbox', 'inbox'));
     deleteSelection();
 
-    expect(await screen.findByText('delete_confirm_title')).toBeInTheDocument();
+    expect(await screen.findByText('remove_questions.delete_conversations_title')).toBeInTheDocument();
+    expect(batchDelete).not.toHaveBeenCalled();
+  });
+
+  it('asks about emails when threading is disabled', async () => {
+    useSettingsStore.setState({ confirmBulkDelete: true, permanentlyDeleteJunk: false, disableThreading: true } as never);
+    select(mailbox('inbox', 'Inbox', 'inbox'));
+    deleteSelection();
+
+    expect(await screen.findByText('remove_questions.delete_confirm_title')).toBeInTheDocument();
     expect(batchDelete).not.toHaveBeenCalled();
   });
 
@@ -274,13 +371,105 @@ describe('MvListToolbar delete prompt', () => {
     ['in the bin', mailbox('trash', 'Trash', 'trash'), false],
     ['in spam when spam is deleted for good', mailbox('junk', 'Junk', 'junk'), true],
   ])('still asks before deleting for good %s', async (_where, folder, permanentlyDeleteJunk) => {
-    useSettingsStore.setState({ confirmBulkDelete: false, permanentlyDeleteJunk } as never);
+    useSettingsStore.setState({ confirmBulkDelete: false, permanentlyDeleteJunk, disableThreading: false } as never);
     select(folder);
     deleteSelection();
 
-    // A selection: "Delete these emails permanently?", not the one-message title.
-    expect(await screen.findByText('delete_forever_batch_title')).toBeInTheDocument();
+    // A multi-conversation selection in conversation mode asks about conversations (#2174).
+    expect(await screen.findByText('remove_questions.delete_conversations_forever_title')).toBeInTheDocument();
     expect(batchDelete).not.toHaveBeenCalled();
+  });
+});
+
+// The toast after a delete says what the list's bar says: the conversations
+// it counted, moved to Trash, or deleted for good (mail-18, mail-p3-5).
+describe('MvListToolbar delete toast', () => {
+  const batchDelete = vi.fn().mockResolvedValue(true);
+
+  beforeEach(() => {
+    batchDelete.mockClear();
+    useAuthStore.setState({ client: {} as never } as never);
+    useToastStore.setState({ toasts: [] });
+  });
+
+  it.each([
+    ['moved to Trash', mailbox('inbox', 'Inbox', 'inbox'), 'mail_p2_list.conversations_to_trash'],
+    ['deleted for good in the bin', mailbox('trash', 'Trash', 'trash'), 'mail_p2_list.conversations_deleted'],
+  ])('counts the conversation of two ticked messages, %s', async (_what, folder, title) => {
+    useSettingsStore.setState({ confirmBulkDelete: false, permanentlyDeleteJunk: false, confirmDelete: false, disableThreading: false } as never);
+    // a and b are one conversation, in the folder on screen.
+    useEmailStore.setState({
+      emails: [{ ...message('a'), threadId: 't1', mailboxIds: { [folder.id]: true } }, { ...message('b'), threadId: 't1', mailboxIds: { [folder.id]: true } }],
+      mailboxes: [folder],
+      selectedMailbox: folder.id,
+      selectedEmailKeys: new Set(['a', 'b']),
+      isUnifiedView: false,
+      unifiedRole: null,
+      batchDelete,
+    } as never);
+    render(<MvListToolbar loadedCount={2} onRefresh={() => {}} />);
+    fireEvent.click(screen.getByLabelText('delete'));
+    if (folder.role === 'trash') fireEvent.click(await screen.findByRole('button', { name: 'reader_actions.delete_forever' }));
+    await waitFor(() => expect(batchDelete).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(useToastStore.getState().toasts.map((t) => t.title)).toContain(title));
+  });
+});
+
+// Archive and Move say what the list's bar says too: the conversations it
+// counted, and the folder they went to (mail-18).
+describe('MvListToolbar archive and move toasts', () => {
+  const batchArchive = vi.fn().mockResolvedValue(true);
+  const batchMoveToMailbox = vi.fn().mockResolvedValue(true);
+
+  beforeEach(() => {
+    batchArchive.mockClear();
+    batchMoveToMailbox.mockClear();
+    useAuthStore.setState({ client: {} as never } as never);
+    useToastStore.setState({ toasts: [] });
+    useSettingsStore.setState({ confirmArchive: false, disableThreading: false } as never);
+    // a and b are one conversation.
+    useEmailStore.setState({
+      emails: [{ ...message('a'), threadId: 't1' }, { ...message('b'), threadId: 't1' }],
+      mailboxes: [mailbox('inbox', 'Inbox', 'inbox'), mailbox('archive', 'Archive', 'archive'), mailbox('receipts', 'Receipts')],
+      selectedMailbox: 'inbox',
+      selectedEmailKeys: new Set(['a', 'b']),
+      isUnifiedView: false,
+      unifiedRole: null,
+      batchArchive,
+      batchMoveToMailbox,
+    } as never);
+  });
+  const titles = () => useToastStore.getState().toasts.map((t) => t.title);
+
+  it('counts the conversation of two ticked messages when it archives them', async () => {
+    render(<MvListToolbar loadedCount={2} onRefresh={() => {}} />);
+    fireEvent.click(screen.getByLabelText('archive'));
+    await waitFor(() => expect(batchArchive).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(titles()).toContain('mail_p2_list.conversations_archived'));
+  });
+
+  it('counts the conversation of two ticked messages, and names the folder, when it moves them', async () => {
+    render(<MvListToolbar loadedCount={2} onRefresh={() => {}} />);
+    fireEvent.click(screen.getByLabelText('move_to'));
+    fireEvent.click(screen.getByText('Receipts'));
+    await waitFor(() => expect(batchMoveToMailbox).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(titles()).toContain('mail_p2_list.conversations_moved_to'));
+  });
+
+  it.each([
+    ['conversations', false, 'mail_list_extra.selected_conversations'],
+    ['messages with conversations off', true, 'selected_messages'],
+  ])("names the selection in %s, as the list's bar does", (_what, disableThreading, label) => {
+    useSettingsStore.setState({ disableThreading } as never);
+    render(<MvListToolbar loadedCount={2} onRefresh={() => {}} />);
+    expect(screen.getByText(label)).toBeInTheDocument();
+  });
+
+  it('counts messages with conversations off', async () => {
+    useSettingsStore.setState({ disableThreading: true } as never);
+    render(<MvListToolbar loadedCount={2} onRefresh={() => {}} />);
+    fireEvent.click(screen.getByLabelText('archive'));
+    await waitFor(() => expect(titles()).toContain('notifications.emails_archived'));
   });
 });
 

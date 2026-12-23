@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { logger } from '@/lib/logger';
 import { isStoreUnavailableError } from '@/lib/shared-store/types';
 import { getInstanceId, telemetryDocs } from './state';
+import { errorMessage } from '@/lib/error-message';
 
 // We never store usernames or server URLs in the clear. Each login is
 // recorded as HMAC-SHA256(username + '@' + serverUrl, instance_id), so the
@@ -33,6 +34,10 @@ function parse(data: Buffer | null): LoginsFile {
   }
 }
 
+/**
+ * Lowercased as a whole, unlike the URLs that are fetched: this is only the
+ * key logins are counted under, and one server typed in two cases is one.
+ */
 function normalizeServer(serverUrl: string): string {
   return serverUrl.trim().replace(/\/+$/, '').toLowerCase();
 }
@@ -74,7 +79,7 @@ export async function recordLogin(username: string, serverUrl: string): Promise<
     });
   } catch (err) {
     logger.debug?.('telemetry: recordLogin failed', {
-      error: err instanceof Error ? err.message : String(err),
+      error: errorMessage(err),
     });
   }
 }

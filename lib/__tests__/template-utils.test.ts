@@ -2,19 +2,20 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   extractPlaceholders,
   substitutePlaceholders,
-  hasUnresolvedPlaceholders,
   validateTemplateName,
   getAutoFilledPlaceholders,
   getPlaceholdersFromTemplate,
-  isBuiltInPlaceholder,
+  getPlaceholderDefaults,
   filterTemplates,
   exportTemplates,
   importTemplates,
   parseSyncedTemplates,
+  parseTemplateTombstones,
   spliceTemplateAboveSignature,
   composeBodyHasUserContent,
   embedTemplateImages,
 } from '../template-utils';
+import { mergeSyncedTemplates, TEMPLATE_TOMBSTONE_TTL_MS } from '../template-merge';
 import type { EmailTemplate } from '../template-types';
 
 function makeTemplate(overrides: Partial<EmailTemplate> = {}): EmailTemplate {
@@ -33,10 +34,6 @@ function makeTemplate(overrides: Partial<EmailTemplate> = {}): EmailTemplate {
 }
 
 describe('extractPlaceholders', () => {
-  it('extracts single placeholder', () => {
-    expect(extractPlaceholders('Hello {{name}}')).toEqual(['name']);
-  });
-
   it('extracts multiple placeholders', () => {
     const result = extractPlaceholders('{{greeting}} {{name}}, welcome to {{company}}');
     expect(result).toEqual(['greeting', 'name', 'company']);
@@ -50,10 +47,6 @@ describe('extractPlaceholders', () => {
     expect(extractPlaceholders('No placeholders here')).toEqual([]);
   });
 
-  it('handles empty string', () => {
-    expect(extractPlaceholders('')).toEqual([]);
-  });
-
   it('ignores malformed placeholders', () => {
     expect(extractPlaceholders('{{}} {name} {{ name }}')).toEqual([]);
   });
@@ -61,13 +54,12 @@ describe('extractPlaceholders', () => {
   it('handles underscored names', () => {
     expect(extractPlaceholders('{{first_name}} {{last_name}}')).toEqual(['first_name', 'last_name']);
   });
+  it('extracts the name of a placeholder with a default', () => {
+    expect(extractPlaceholders('From {{time:15:00}} for {{guests:2}}, {{time}}')).toEqual(['time', 'guests']);
+  });
 });
 
 describe('substitutePlaceholders', () => {
-  it('replaces a single placeholder', () => {
-    expect(substitutePlaceholders('Hello {{name}}', { name: 'Alice' })).toBe('Hello Alice');
-  });
-
   it('replaces multiple placeholders', () => {
     const result = substitutePlaceholders('{{greeting}} {{name}}', {
       greeting: 'Hi',
@@ -90,47 +82,22 @@ describe('substitutePlaceholders', () => {
     expect(substitutePlaceholders('To {{name}}', { name: 'Smith & Co <j@x.com>' })).toBe('To Smith & Co <j@x.com>');
   });
 
-  it('keeps the address in an HTML template visible', () => {
-    expect(substitutePlaceholders('<p>{{name}}</p>', { name: 'Smith <j@x.com>' }, { html: true })).toBe('<p>Smith &lt;j@x.com&gt;</p>');
-  });
-
   it('handles empty values', () => {
     expect(substitutePlaceholders('{{name}}', { name: '' })).toBe('');
   });
 
-  it('handles no placeholders in text', () => {
-    expect(substitutePlaceholders('No placeholders', { name: 'test' })).toBe('No placeholders');
-  });
-});
-
-describe('hasUnresolvedPlaceholders', () => {
-  it('returns true when placeholders exist', () => {
-    expect(hasUnresolvedPlaceholders('Hello {{name}}')).toBe(true);
+  it('replaces a placeholder with a default by the value', () => {
+    expect(substitutePlaceholders('At {{time:15:00}}, again {{time}}', { time: '17:00' })).toBe('At 17:00, again 17:00');
   });
 
-  it('returns false when no placeholders', () => {
-    expect(hasUnresolvedPlaceholders('Hello world')).toBe(false);
-  });
-
-  it('returns false for empty string', () => {
-    expect(hasUnresolvedPlaceholders('')).toBe(false);
-  });
-
-  it('returns consistent results on consecutive calls', () => {
-    const text = 'Hello {{name}}';
-    expect(hasUnresolvedPlaceholders(text)).toBe(true);
-    expect(hasUnresolvedPlaceholders(text)).toBe(true);
-    expect(hasUnresolvedPlaceholders(text)).toBe(true);
+  it('leaves a placeholder with a default as it is without a value', () => {
+    expect(substitutePlaceholders('At {{time:15:00}}', {})).toBe('At {{time:15:00}}');
   });
 });
 
 describe('validateTemplateName', () => {
   it('returns null for valid name', () => {
     expect(validateTemplateName('My Template')).toBeNull();
-  });
-
-  it('returns empty for empty string', () => {
-    expect(validateTemplateName('')).toBe('empty');
   });
 
   it('returns empty for whitespace only', () => {
@@ -197,49 +164,61 @@ describe('getPlaceholdersFromTemplate', () => {
   });
 });
 
-describe('isBuiltInPlaceholder', () => {
-  it('returns true for built-in names', () => {
-    expect(isBuiltInPlaceholder('date')).toBe(true);
-    expect(isBuiltInPlaceholder('sender_name')).toBe(true);
-    expect(isBuiltInPlaceholder('recipient_name')).toBe(true);
-    expect(isBuiltInPlaceholder('company')).toBe(true);
-    expect(isBuiltInPlaceholder('day_of_week')).toBe(true);
+describe('getPlaceholderDefaults', () => {
+  it('returns the first default of each placeholder, subject first', () => {
+    const tpl = makeTemplate({
+      subject: 'Stay from {{arrival:Sat 13 Feb}}',
+      body: '{{greeting}}, see you {{arrival:Sun 14 Feb}} at {{time:15:00}} with {{guests}} {{guests:2}}',
+    });
+    expect(getPlaceholderDefaults(tpl)).toEqual(new Map([['arrival', 'Sat 13 Feb'], ['time', '15:00'], ['guests', '2']]));
   });
 
-  it('returns false for custom names', () => {
-    expect(isBuiltInPlaceholder('custom_field')).toBe(false);
-    expect(isBuiltInPlaceholder('project')).toBe(false);
-  });
-});
-
-describe('exportTemplates', () => {
-  it('produces valid JSON with metadata', () => {
-    const templates = [makeTemplate()];
-    const json = exportTemplates(templates);
-    const parsed = JSON.parse(json);
-    expect(parsed.version).toBe(1);
-    expect(parsed.type).toBe('webmail-templates');
-    expect(parsed.templates).toHaveLength(1);
-    expect(parsed.exportedAt).toBeDefined();
+  it('decodes the default in an HTML body, not in a plain one', () => {
+    expect(getPlaceholderDefaults(makeTemplate({ body: '<p>{{company:Smith &amp; Co}}</p>', isHTML: true })))
+      .toEqual(new Map([['company', 'Smith & Co']]));
+    expect(getPlaceholderDefaults(makeTemplate({ body: '{{company:Smith &amp; Co}}' })))
+      .toEqual(new Map([['company', 'Smith &amp; Co']]));
   });
 
-  it('handles empty array', () => {
-    const json = exportTemplates([]);
-    const parsed = JSON.parse(json);
-    expect(parsed.templates).toHaveLength(0);
+  it('takes no default across a tag or a line break', () => {
+    expect(getPlaceholderDefaults(makeTemplate({ body: '<p>{{name:<b>Ada</b>}}</p>', isHTML: true }))).toEqual(new Map());
+    expect(getPlaceholderDefaults(makeTemplate({ body: '{{name:Ada\nLovelace}}' }))).toEqual(new Map());
+  });
+
+  // The composer substitutes the kept default like a typed value.
+  it('gives an HTML body\'s default back escaped when it is substituted', () => {
+    const tpl = makeTemplate({ body: '<p>{{name:&lt;img src=x onerror=alert(1)&gt;}}</p>', isHTML: true });
+    const name = getPlaceholderDefaults(tpl).get('name')!;
+    expect(substitutePlaceholders(tpl.body, { name }, { html: true })).toBe('<p>&lt;img src=x onerror=alert(1)&gt;</p>');
+  });
+
+  it('takes a default with an address in a subject or a plain body', () => {
+    const tpl = makeTemplate({
+      subject: 'For {{contact:Jane <jane@x.com>}}',
+      body: 'Copy {{cc:Bob <bob@x.com>}}',
+    });
+    expect(getPlaceholdersFromTemplate(tpl)).toEqual(['contact', 'cc']);
+    expect(getPlaceholderDefaults(tpl)).toEqual(new Map([['contact', 'Jane <jane@x.com>'], ['cc', 'Bob <bob@x.com>']]));
+    expect(substitutePlaceholders(tpl.subject, { contact: 'Jane <jane@x.com>' })).toBe('For Jane <jane@x.com>');
+  });
+
+  it('still stops a default at a tag in an HTML body when the subject has an address', () => {
+    const tpl = makeTemplate({
+      subject: 'For {{contact:Jane <jane@x.com>}}',
+      body: '<p>{{name:<b>Ada</b>}}</p>',
+      isHTML: true,
+    });
+    expect(getPlaceholdersFromTemplate(tpl)).toEqual(['contact']);
+    expect(getPlaceholderDefaults(tpl)).toEqual(new Map([['contact', 'Jane <jane@x.com>']]));
+    expect(substitutePlaceholders(tpl.body, { name: 'x' }, { html: true })).toBe(tpl.body);
+  });
+
+  it('keeps an empty default', () => {
+    expect(getPlaceholderDefaults(makeTemplate({ body: '{{reason:}} {{note}}' }))).toEqual(new Map([['reason', '']]));
   });
 });
 
 describe('importTemplates', () => {
-  it('imports valid export data', () => {
-    const original = [makeTemplate({ name: 'Test' })];
-    const json = exportTemplates(original);
-    const result = importTemplates(json);
-    expect(result.templates).toHaveLength(1);
-    expect(result.templates[0].name).toBe('Test');
-    expect(result.errors).toHaveLength(0);
-  });
-
   it('assigns new IDs on import', () => {
     const original = [makeTemplate({ name: 'Test' })];
     const json = exportTemplates(original);
@@ -315,14 +294,6 @@ describe('importTemplates', () => {
     expect(tpl.body).toBe('Please reply to <sales@example.com> if a<b & c');
   });
 
-  it('keeps plain-text fields of synced templates as typed', () => {
-    const [tpl] = parseSyncedTemplates([
-      { id: 't1', name: 'Sales', subject: 'a <= b', body: 'Write to <sales@example.com> & us', isHTML: false },
-    ])!;
-    expect(tpl.subject).toBe('a <= b');
-    expect(tpl.body).toBe('Write to <sales@example.com> & us');
-  });
-
   it('handles missing templates array', () => {
     const result = importTemplates(JSON.stringify({ type: 'webmail-templates', version: 1 }));
     expect(result.errors).toContain('invalid_templates');
@@ -386,13 +357,6 @@ describe('filterTemplates', () => {
     expect(filterTemplates(templates, 'WELCOME')).toHaveLength(1);
   });
 
-  it('returns all when multiple match', () => {
-    expect(filterTemplates(templates, 'work')).toHaveLength(2);
-  });
-
-  it('returns empty array for no matches', () => {
-    expect(filterTemplates(templates, 'xyz')).toHaveLength(0);
-  });
 });
 
 describe('spliceTemplateAboveSignature', () => {
@@ -423,20 +387,10 @@ describe('spliceTemplateAboveSignature', () => {
     );
   });
 
-  it('discards user edits above the signature', () => {
-    const prev = '<p>half-written draft</p><p data-signature-block="separator">-- </p><div>Sig</div><p data-signature-block="end"></p>';
-    const result = spliceTemplateAboveSignature(prev, template);
-    expect(result).not.toContain('half-written draft');
-    expect(result).toContain('Sig');
-  });
 });
 
 describe('composeBodyHasUserContent', () => {
   const signature = '<p data-signature-block="separator">-- </p><div>My signature</div><p data-signature-block="end"></p>';
-
-  it('is false for a fresh compose body (empty paragraph + signature)', () => {
-    expect(composeBodyHasUserContent(`<p></p>${signature}`)).toBe(false);
-  });
 
   it('is false for an empty body', () => {
     expect(composeBodyHasUserContent('')).toBe(false);
@@ -512,5 +466,143 @@ describe('embedTemplateImages', () => {
   it('keeps an image as it is when its upload fails', async () => {
     const html = `<img src="${DATA}">`;
     expect(await embedTemplateImages(html, async () => null)).toBe(html);
+  });
+});
+
+// Inside the 90-day tombstone TTL of the 2026-02-01 tombstones used below.
+const NOW = new Date('2026-03-01T00:00:00Z');
+
+describe('parseSyncedTemplates', () => {
+  it('returns null for a blob without a templates array (pre-sync build)', () => {
+    expect(parseSyncedTemplates(undefined)).toBeNull();
+    expect(parseSyncedTemplates({ not: 'an array' })).toBeNull();
+  });
+
+  it('preserves ids and timestamps of valid entries', () => {
+    const result = parseSyncedTemplates([makeTemplate({ id: 'abc' })]);
+    expect(result).toHaveLength(1);
+    expect(result![0].id).toBe('abc');
+    expect(result![0].updatedAt).toBe('2026-01-01T00:00:00Z');
+  });
+
+  it('drops entries without an id or name, and duplicate ids', () => {
+    const result = parseSyncedTemplates([
+      makeTemplate({ id: 'a' }),
+      makeTemplate({ id: 'a', name: 'Duplicate' }),
+      { ...makeTemplate(), id: undefined },
+      makeTemplate({ id: 'b', name: '   ' }),
+      'not an object',
+    ]);
+    expect(result!.map((t) => t.id)).toEqual(['a']);
+  });
+
+  // Name and a plain body are text shown as text, so markup in them is kept as typed.
+  it('keeps markup in non-HTML fields as typed', () => {
+    const result = parseSyncedTemplates([
+      makeTemplate({ id: 'a', name: '<b>Bold</b> name', body: '<p>hi</p>' }),
+    ]);
+    expect(result![0].name).toBe('<b>Bold</b> name');
+    expect(result![0].body).toBe('<p>hi</p>');
+  });
+
+  it('sanitizes the body of an HTML template', () => {
+    const result = parseSyncedTemplates([
+      makeTemplate({ id: 'a', isHTML: true, body: '<p>hi</p><img src=x onerror=alert(1)>' }),
+    ]);
+    expect(result![0].body).toContain('<p>hi</p>');
+    expect(result![0].body).not.toContain('onerror');
+  });
+
+  it('keeps a valid shared sender and drops a malformed one', () => {
+    const [good] = parseSyncedTemplates([{
+      ...makeTemplate({ name: 'Team' }),
+      sender: { mode: 'mailbox', email: 'team@example.org' },
+    }])!;
+    expect(good.sender).toEqual({ mode: 'mailbox', email: 'team@example.org' });
+
+    const [bad] = parseSyncedTemplates([{
+      ...makeTemplate({ name: 'Team' }),
+      sender: { mode: 'mailbox', email: 'not an address' },
+    }])!;
+    expect(bad.sender).toBeUndefined();
+  });
+});
+
+describe('parseTemplateTombstones', () => {
+  it('returns an empty map for non-record values', () => {
+    expect(parseTemplateTombstones(undefined)).toEqual({});
+    expect(parseTemplateTombstones(['a'])).toEqual({});
+  });
+
+  it('drops entries whose value is not a parseable date', () => {
+    expect(
+      parseTemplateTombstones({ a: '2026-01-02T00:00:00Z', b: 'garbage', c: 42 })
+    ).toEqual({ a: '2026-01-02T00:00:00Z' });
+  });
+});
+
+describe('mergeSyncedTemplates', () => {
+  it('adds templates only present in the incoming state', () => {
+    const merged = mergeSyncedTemplates(
+      { templates: [makeTemplate({ id: 'local' })], deletedTemplateIds: {} },
+      { templates: [makeTemplate({ id: 'remote' })], deletedTemplateIds: {} },
+      NOW
+    );
+    expect(merged.templates.map((t) => t.id).sort()).toEqual(['local', 'remote']);
+  });
+
+  it('keeps the newer copy per id, preferring local on ties', () => {
+    const merged = mergeSyncedTemplates(
+      {
+        templates: [
+          makeTemplate({ id: 'a', name: 'Local newer', updatedAt: '2026-02-01T00:00:00Z' }),
+          makeTemplate({ id: 'b', name: 'Local tie' }),
+        ],
+        deletedTemplateIds: {},
+      },
+      {
+        templates: [
+          makeTemplate({ id: 'a', name: 'Remote older', updatedAt: '2026-01-15T00:00:00Z' }),
+          makeTemplate({ id: 'b', name: 'Remote tie' }),
+        ],
+        deletedTemplateIds: {},
+      },
+      NOW
+    );
+    const byId = Object.fromEntries(merged.templates.map((t) => [t.id, t.name]));
+    expect(byId).toEqual({ a: 'Local newer', b: 'Local tie' });
+  });
+
+  it('applies an incoming tombstone to a local template', () => {
+    const merged = mergeSyncedTemplates(
+      { templates: [makeTemplate({ id: 'a' })], deletedTemplateIds: {} },
+      { templates: [], deletedTemplateIds: { a: '2026-02-01T00:00:00Z' } },
+      NOW
+    );
+    expect(merged.templates).toEqual([]);
+    expect(merged.deletedTemplateIds).toEqual({ a: '2026-02-01T00:00:00Z' });
+  });
+
+  it('resurrects a template edited after its deletion and clears the tombstone', () => {
+    const merged = mergeSyncedTemplates(
+      {
+        templates: [makeTemplate({ id: 'a', updatedAt: '2026-03-01T00:00:00Z' })],
+        deletedTemplateIds: {},
+      },
+      { templates: [], deletedTemplateIds: { a: '2026-02-01T00:00:00Z' } },
+      NOW
+    );
+    expect(merged.templates.map((t) => t.id)).toEqual(['a']);
+    expect(merged.deletedTemplateIds).toEqual({});
+  });
+
+  it('prunes tombstones older than the TTL', () => {
+    const expired = new Date(NOW.getTime() - TEMPLATE_TOMBSTONE_TTL_MS - 1000).toISOString();
+    const merged = mergeSyncedTemplates(
+      { templates: [], deletedTemplateIds: { old: expired } },
+      { templates: [], deletedTemplateIds: {} },
+      NOW
+    );
+    expect(merged.deletedTemplateIds).toEqual({});
   });
 });

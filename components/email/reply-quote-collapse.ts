@@ -4,29 +4,47 @@ import { Extension } from '@tiptap/core';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { Plugin, PluginKey, Selection, TextSelection, type EditorState } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { dotsSvg } from '@/components/icons/markup';
 
 export const REPLY_QUOTE_START_ATTRIBUTE = 'data-reply-quote-start';
+/**
+ * Marks the header block a forward starts with (the "Forwarded message"
+ * separator and its From/Date/Subject/To lines). It changes nothing in the
+ * composer; it travels with the sent message so a server filter or another
+ * client can tell where the forwarded part begins, as a reply's quote start
+ * can be told by REPLY_QUOTE_START_ATTRIBUTE.
+ */
+export const FORWARD_HEADER_ATTRIBUTE = 'data-forward-header';
 const START_ATTRIBUTE = REPLY_QUOTE_START_ATTRIBUTE;
 const HEADER_BLOCKS = 'p, h1, h2, h3, h4, h5, h6, table, ul, ol, pre, blockquote';
 
 /** Mark only attribution generated for a reply. Unknown plugin markup stays visible. */
 export function markReplyQuoteHeader(html: string): string {
+  return markHeaderBlock(html, START_ATTRIBUTE);
+}
+
+/** Mark the header generated for a forward. Unknown plugin markup is left as it is. */
+export function markForwardHeader(html: string): string {
+  return markHeaderBlock(html, FORWARD_HEADER_ATTRIBUTE);
+}
+
+function markHeaderBlock(html: string, attribute: string): string {
   if (typeof document === 'undefined') return html;
   // A template is inert: attribution containing an image must not load it here.
   const template = document.createElement('template');
   template.innerHTML = html;
   const first = template.content.firstElementChild;
-  if (!first) return `<p ${START_ATTRIBUTE}="true">${html}</p>`;
+  if (!first) return `<p ${attribute}="true">${html}</p>`;
   // The default attribution is a div of inline content, parsed as a paragraph
   // by the editor. Make that paragraph explicit so its marker round-trips.
   if (first.tagName === 'DIV' && !first.querySelector(HEADER_BLOCKS)) {
     const paragraph = document.createElement('p');
-    for (const attribute of first.attributes) paragraph.setAttribute(attribute.name, attribute.value);
+    for (const attr of first.attributes) paragraph.setAttribute(attr.name, attr.value);
     paragraph.innerHTML = first.innerHTML;
     first.replaceWith(paragraph);
-    paragraph.setAttribute(START_ATTRIBUTE, 'true');
+    paragraph.setAttribute(attribute, 'true');
   } else if (first.matches(HEADER_BLOCKS)) {
-    first.setAttribute(START_ATTRIBUTE, 'true');
+    first.setAttribute(attribute, 'true');
   } else {
     return html;
   }
@@ -37,7 +55,8 @@ export function markReplyQuoteHeader(html: string): string {
 }
 
 interface QuoteRange { from: number; to: number }
-interface QuoteState { expanded: Set<number> }
+/** Quotes the user opened or closed against the starting state, by start position. */
+interface QuoteState { toggled: Set<number>; startExpanded: boolean }
 const quoteKey = new PluginKey<QuoteState>('replyQuoteCollapse');
 
 function quoteRanges(doc: PMNode): QuoteRange[] {
@@ -61,9 +80,14 @@ function quoteRanges(doc: PMNode): QuoteRange[] {
 
 const isSignature = (node: PMNode) => node.type.name === 'signatureBlock' || Boolean(node.attrs['data-signature-block']);
 
+function isOpen(state: EditorState, from: number): boolean {
+  const quote = quoteKey.getState(state);
+  if (!quote) return false;
+  return quote.startExpanded !== quote.toggled.has(from);
+}
+
 function collapsedRanges(state: EditorState): QuoteRange[] {
-  const expanded = quoteKey.getState(state)?.expanded ?? new Set<number>();
-  return quoteRanges(state.doc).filter((range) => !expanded.has(range.from));
+  return quoteRanges(state.doc).filter((range) => !isOpen(state, range.from));
 }
 
 /**
@@ -138,11 +162,12 @@ function clickInGapAboveQuote(state: EditorState, pos: number, end: number): boo
 }
 
 /** Visibility is a view decoration, never a document edit or an undo step. */
-export const ReplyQuoteCollapse = Extension.create<{ show: string; hide: string }>({
+export const ReplyQuoteCollapse = Extension.create<{ show: string; hide: string; expanded: boolean }>({
   name: 'replyQuoteCollapse',
 
   addOptions() {
-    return { show: 'Show quoted text', hide: 'Hide quoted text' };
+    // expanded: every quote starts open (the "Quoted text in replies" setting, #1800).
+    return { show: 'Show quoted text', hide: 'Hide quoted text', expanded: false };
   },
 
   addGlobalAttributes() {
@@ -154,34 +179,44 @@ export const ReplyQuoteCollapse = Extension.create<{ show: string; hide: string 
           parseHTML: (el) => el.getAttribute(START_ATTRIBUTE) === 'true',
           renderHTML: (attrs) => attrs.replyQuoteStart ? { [START_ATTRIBUTE]: 'true' } : {},
         },
+        // Not used for folding: kept so the marker survives the editor and goes out with the message.
+        forwardHeader: {
+          default: false,
+          parseHTML: (el) => el.getAttribute(FORWARD_HEADER_ATTRIBUTE) === 'true',
+          renderHTML: (attrs) => attrs.forwardHeader ? { [FORWARD_HEADER_ATTRIBUTE]: 'true' } : {},
+        },
       },
     }];
   },
 
   addProseMirrorPlugins() {
     const labels = this.options;
+    const startExpanded = Boolean(this.options.expanded);
     return [new Plugin<QuoteState>({
       key: quoteKey,
       state: {
-        init: () => ({ expanded: new Set<number>() }),
+        init: () => ({ toggled: new Set<number>(), startExpanded }),
         apply: (tr, previous) => {
-          const expanded = new Set<number>();
-          for (const pos of previous.expanded) {
+          const toggled = new Set<number>();
+          for (const pos of previous.toggled) {
             const mapped = tr.mapping.mapResult(pos);
-            if (!mapped.deleted) expanded.add(mapped.pos);
+            if (!mapped.deleted) toggled.add(mapped.pos);
           }
+          const setOpen = (from: number, open: boolean) => {
+            if (open === startExpanded) toggled.delete(from);
+            else toggled.add(from);
+          };
           const toggle = tr.getMeta(quoteKey) as { from: number; expanded: boolean } | undefined;
           if (toggle) {
-            if (toggle.expanded) expanded.add(toggle.from);
-            else expanded.delete(toggle.from);
+            setOpen(toggle.from, toggle.expanded);
           } else if (tr.selectionSet) {
             // Arrow keys, Find and editor commands must not leave the caret
             // inside invisible text. Revealing it changes no message content.
             for (const range of quoteRanges(tr.doc)) {
-              if (tr.selection.from < range.to && tr.selection.to > range.from) expanded.add(range.from);
+              if (tr.selection.from < range.to && tr.selection.to > range.from) setOpen(range.from, true);
             }
           }
-          return { expanded };
+          return { toggled, startExpanded };
         },
       },
       props: {
@@ -215,15 +250,14 @@ export const ReplyQuoteCollapse = Extension.create<{ show: string; hide: string 
           return true;
         },
         decorations(state) {
-          const expanded = quoteKey.getState(state)?.expanded ?? new Set<number>();
           const decorations: Decoration[] = [];
           for (const range of quoteRanges(state.doc)) {
-            const open = expanded.has(range.from);
+            const open = isOpen(state, range.from);
             decorations.push(Decoration.widget(range.from, (view) => {
               const button = document.createElement('button');
               button.type = 'button';
-              button.textContent = '•••';
-              button.className = 'my-1 inline-block cursor-pointer rounded-full bg-foreground/10 px-3 py-[3px] text-[0.6875rem] leading-none tracking-[2px] text-muted-foreground hover:bg-foreground/20 hover:text-foreground';
+              button.innerHTML = dotsSvg(16);
+              button.className = 'my-1 inline-flex items-center cursor-pointer rounded-full bg-foreground/10 px-2.5 py-px text-muted-foreground hover:bg-foreground/20 hover:text-foreground';
               button.title = open ? labels.hide : labels.show;
               button.setAttribute('aria-label', button.title);
               button.setAttribute('aria-expanded', String(open));

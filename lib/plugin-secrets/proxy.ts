@@ -13,6 +13,7 @@ import { observeUpstream } from '@/lib/metrics/upstream';
 import { authHeaderFor, credentialOrigin, privateProxyOrigins, type CredentialInject, type CredentialSpec } from './credentials';
 import { getUserCredential, setUserCredentialSecret, userKey, type VaultUser } from './vault';
 import { declaredUserCredential } from './known-plugins';
+import { declarationOf, settingForServer } from './sealed';
 import { isStoredDataUnavailable } from '@/lib/stored-data-errors';
 import { credentialAllowedInMode } from '@/lib/outgoing-hosts';
 
@@ -40,7 +41,15 @@ const DROP_REQUEST_HEADERS = new Set([
   'host', 'cookie', 'authorization', 'proxy-authorization', 'origin', 'referer', 'connection',
   'keep-alive', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'forwarded', 'via',
   'content-length', 'accept-encoding', 'expect', 'priority',
+  // Which of the browser's logins the webmail answers as: ours, not the service's.
+  'x-jmap-cookie-slot',
+  // The user's browser and system are none of the service's business; the
+  // proxy names itself (USER_AGENT), which is also the name services such as
+  // Nextcloud give an app password made through it.
+  'user-agent',
 ]);
+/** What the proxy calls itself towards the services plugins reach. */
+export const USER_AGENT = 'Bulwark Webmail';
 const DROP_REQUEST_PREFIXES = ['x-forwarded-', 'x-real-', 'sec-', 'proxy-', 'x-bulwark-', 'cf-'];
 
 /** Response headers passed back to the plugin. */
@@ -90,13 +99,17 @@ export async function resolveCredential(user: VaultUser, pluginId: string, crede
   }
   if (!plugin || !plugin.enabled || !spec || spec.scope !== 'admin') return null;
   const config = await getPluginConfig(pluginId);
-  const secret = config[spec.secretKey];
-  const origin = spec.origin ?? credentialOrigin(spec.originKey ? config[spec.originKey] : undefined);
+  // A value stored as a secret is used only where this version declares
+  // its field `secret`; anywhere else the setting counts as unset.
+  const setting = (key: string | undefined) =>
+    (key ? settingForServer(config[key], declarationOf(plugin.configSchema, key)) : undefined);
+  const secret = setting(spec.secretKey);
+  const origin = spec.origin ?? credentialOrigin(setting(spec.originKey));
   // A credential that adds nothing (a keyless service such as a local Ollama)
   // needs only its server.
   const needsSecret = spec.inject.type !== 'none';
   if (!origin || (needsSecret && (typeof secret !== 'string' || !secret))) return null;
-  const username = spec.usernameKey ? config[spec.usernameKey] : undefined;
+  const username = setting(spec.usernameKey);
   return {
     origin, inject: spec.inject, secret: typeof secret === 'string' && secret ? secret : undefined,
     username: typeof username === 'string' ? username : undefined,
@@ -149,10 +162,10 @@ export async function adminEnteredOrigins(pluginId: string): Promise<string[]> {
 export function adminEnteredOrigin(
   spec: CredentialSpec | undefined,
   config: Record<string, unknown>,
-  schema: Record<string, { default?: unknown }> | undefined,
+  schema: Record<string, { default?: unknown; type?: string }> | undefined,
 ): string | null {
   if (!spec || spec.scope !== 'admin' || !credentialAllowedInMode(spec) || !spec.originKey) return null;
-  const value = config[spec.originKey];
+  const value = settingForServer(config[spec.originKey], declarationOf(schema, spec.originKey));
   const origin = credentialOrigin(value);
   if (!origin) return null;
   const fallback = credentialOrigin(schema?.[spec.originKey]?.default);
@@ -245,6 +258,7 @@ function forwardHeaders(input: Headers, credential: ResolvedCredential): Record<
     try { dest = new URL(out.destination); } catch { throw new ProxyError('Invalid Destination header', 400, 'bad_destination'); }
     if (dest.origin !== credential.origin) throw new ProxyError('Destination must be on the same server', 400, 'bad_destination');
   }
+  out['user-agent'] = USER_AGENT;
   const auth = authHeaderFor(credential.inject, credential.secret, credential.username);
   if (auth) out[auth[0]] = auth[1];
   return out;
@@ -400,8 +414,8 @@ export async function proxyRequest(input: ProxyInput): Promise<Response> {
         const record = json as Record<string, unknown>;
         const secret = record[input.capture.secret];
         const username = input.capture.username ? record[input.capture.username] : undefined;
-        if (typeof secret === 'string' && secret) {
-          await setUserCredentialSecret(input.user, input.pluginId, input.credentialId, secret, typeof username === 'string' ? username : undefined);
+        if (typeof secret === 'string' && secret
+          && await setUserCredentialSecret(input.user, input.pluginId, input.credentialId, secret, typeof username === 'string' ? username : undefined)) {
           audit(upstream.status, text.length, 'captured');
           return new Response(JSON.stringify({ ...redact(record, input.capture), captured: true }), { status: upstream.status, headers: out });
         }

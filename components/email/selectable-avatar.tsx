@@ -3,7 +3,7 @@
 import type { ComponentProps, MouseEvent } from "react";
 import { Check } from "@/components/icons";
 import { Avatar } from "@/components/ui/avatar";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 type SelectableAvatarProps = ComponentProps<typeof Avatar> & {
   /** Whether the underlying message/thread is currently selected. */
@@ -20,8 +20,9 @@ type SelectableAvatarProps = ComponentProps<typeof Avatar> & {
 /**
  * Avatar that doubles as a selection control, Thunderbird-style: clicking the
  * avatar toggles the message/thread into the current selection instead of
- * opening it. A check overlay appears on hover (hinting it is clickable) and
- * stays visible while the row is selected.
+ * opening it. Hovering or focusing it from the keyboard swaps the avatar for
+ * an empty circle the size of the list's select-all box, on the row's own
+ * background, and the filled check stands for a selected row only.
  */
 export function SelectableAvatar({
   checked,
@@ -42,21 +43,35 @@ export function SelectableAvatar({
       }}
       className={cn(
         "group/select relative shrink-0 rounded-full outline-none",
-        "",
         className,
       )}
     >
-      <Avatar {...avatarProps} />
       <span
-        aria-hidden
+        data-testid="avatar-face"
         className={cn(
-          "absolute inset-0 flex items-center justify-center rounded-full",
-          "bg-primary text-primary-foreground transition-opacity duration-150",
-          checked ? "opacity-100" : "opacity-0 group-hover/select:opacity-100",
+          "block transition-opacity duration-150",
+          !checked && "group-hover/select:opacity-0 group-focus-visible/select:opacity-0",
         )}
       >
-        <Check className="h-4 w-4" />
+        <Avatar {...avatarProps} />
       </span>
+      {checked ? (
+        <span
+          aria-hidden
+          data-testid="avatar-check"
+          className="absolute inset-0 flex items-center justify-center rounded-full bg-primary text-primary-foreground"
+        >
+          <Check className="h-4 w-4" />
+        </span>
+      ) : (
+        <span
+          aria-hidden
+          data-testid="avatar-check-hover"
+          className="absolute inset-0 flex items-center justify-center rounded-full bg-foreground/10 opacity-0 transition-opacity duration-150 group-hover/select:opacity-100 group-focus-visible/select:opacity-100"
+        >
+          <span className="h-[18px] w-[18px] rounded-full border-2 border-muted-foreground" />
+        </span>
+      )}
     </button>
   );
 }

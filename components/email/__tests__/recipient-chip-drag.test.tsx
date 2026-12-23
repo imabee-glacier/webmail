@@ -133,6 +133,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -154,19 +155,16 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/reply-identity', () => ({
-  resolveReplyFrom: () => null,
-  findComposeIdentityId: () => null,
-  findReplyIdentityId: () => null,
-  findDraftIdentityId: () => null,
+  pickAutoFrom: () => ({ kind: 'default' }),
 }));
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -284,7 +282,7 @@ describe('RecipientChipInput drag and drop', () => {
     const toContainer = allContainers.find(el => el.querySelector('[draggable]')) as HTMLElement;
     const ccContainer = allContainers.find(el => el !== toContainer) as HTMLElement;
 
-    if (!ccContainer) return;
+    expect(ccContainer).toBeTruthy();
 
     const dt = new MockDataTransfer();
     dt.setData('application/x-recipient-chip', JSON.stringify({ recipient: { email: 'alice@example.com' }, fromField: 'to' }));
@@ -304,7 +302,8 @@ describe('RecipientChipInput drag and drop', () => {
     const toContainer = allContainers.find(el => el.querySelector('[draggable]')) as HTMLElement;
     const ccContainer = allContainers.find(el => el !== toContainer) as HTMLElement;
 
-    if (!toContainer || !ccContainer) return;
+    expect(toContainer).toBeTruthy();
+    expect(ccContainer).toBeTruthy();
 
     const dt = new MockDataTransfer();
     dt.setData('application/x-recipient-chip', JSON.stringify({ recipient: { email: 'alice@example.com' }, fromField: 'to' }));

@@ -2,10 +2,18 @@
 
 import { useMemo, useCallback, useId, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
-import { parseISO, isBefore, isTomorrow } from "date-fns";
-import { displayNow, isDisplayToday } from "@/lib/timezone";
-import { Check, Flag, CalendarDays, ListTodo, Plus, X } from "@/components/icons";
-import { cn } from "@/lib/utils";
+import { parseISO, isBefore, isSameDay } from "date-fns";
+import {
+  displayNow,
+  isDisplayToday,
+  isDisplayTomorrow,
+  getEffectiveTimeZone,
+  resolveTimeZone,
+  toDisplayDate,
+} from "@/lib/timezone";
+import { taskDueDisplayDate } from "@/lib/calendar-tasks";
+import { Check, Flag, Plus, X, ListCheck, CalendarDue } from "@/components/icons";
+import { cn } from "@/lib/cn";
 import type { CalendarTask, Calendar } from "@/lib/jmap/types";
 import type { TaskViewFilter } from "@/stores/task-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -14,8 +22,10 @@ import { useDisplayDateFormatter } from "@/hooks/use-display-date-formatter";
 import { useCvdColor } from "@/hooks/use-cvd-color";
 import { useCollectionNames } from "@/hooks/use-collection-names";
 import { parseTaskDue } from "@/lib/task-due-parser";
+import { asListedTask } from "@/lib/calendar-tasks";
 import { useContextMenu } from "@/hooks/use-context-menu";
 import { TaskContextMenu, type TaskDueChoice } from "./task-context-menu";
+import { nestTasks } from "@/lib/task-subtasks";
 
 interface TaskListViewProps {
   tasks: CalendarTask[];
@@ -32,7 +42,12 @@ interface TaskListViewProps {
   /** The lists a task can be moved to. */
   moveLists?: Calendar[];
   onMoveTask?: (task: CalendarTask, calendarId: string) => void;
+  /** Right-click "Add subtask…" (#1048). */
+  onAddSubtask?: (parent: CalendarTask) => void;
 }
+
+// A subtask's row starts further in, one step per level, up to four.
+const DEPTH_INDENT = ["ps-4", "ps-10", "ps-16", "ps-[5.5rem]", "ps-28"];
 
 /**
  * Where a new task goes (pim-8): the first task-only list, else the default
@@ -48,12 +63,13 @@ export function defaultTaskList(calendars: Calendar[], activeAccountId?: string 
 }
 
 /**
- * The task lists the tasks view offers (pim-1): every task-only calendar and
- * every calendar that holds a task, in the calendars' order.
+ * The task lists the tasks view offers (pim-1): every task-only calendar,
+ * every calendar that holds a task and every calendar made to take tasks
+ * (still empty, #1595), in the calendars' order.
  */
 export function taskListsOf(calendars: Calendar[], tasks: CalendarTask[]): Calendar[] {
   const holding = new Set(tasks.flatMap((task) => Object.keys(task.calendarIds ?? {})));
-  return calendars.filter((c) => c.isTasksOnly || holding.has(c.id));
+  return calendars.filter((c) => c.isTasksOnly || c.takesTasks || holding.has(c.id));
 }
 
 /**
@@ -106,7 +122,7 @@ function QuickAddTask({ onQuickCreate }: { onQuickCreate: (title: string, due: s
             data-testid="quick-task-due"
             className="flex flex-shrink-0 items-center gap-1 rounded-full bg-primary/10 ps-2 pe-0.5 py-0.5 text-xs text-primary"
           >
-            <CalendarDays className="h-3 w-3" aria-hidden="true" />
+            <CalendarDue className="h-3 w-3" aria-hidden="true" />
             {tUx("quick_task_due", { date: formatDate(parseISO(parsed.due), { weekday: "short", month: "short", day: "numeric" }) })}
             <button
               type="button"
@@ -134,14 +150,20 @@ function getTaskPriorityIcon(priority: number) {
 type FormatDate = ReturnType<typeof useDisplayDateFormatter>["dateTime"];
 
 /** Done and cancelled tasks are never overdue (pim-p2-12); a task due today isn't yet. */
-export function isTaskOverdue(task: Pick<CalendarTask, "due" | "progress">): boolean {
+export function isTaskOverdue(
+  task: Pick<CalendarTask, "due" | "progress" | "timeZone" | "showWithoutTime">,
+  displayZone = getEffectiveTimeZone(),
+): boolean {
   if (!task.due || task.progress === "completed" || task.progress === "cancelled") return false;
-  const dueDate = parseISO(task.due);
-  return isBefore(dueDate, displayNow()) && !isDisplayToday(dueDate);
+  const zone = resolveTimeZone(displayZone);
+  const dueDate = taskDueDisplayDate(task, zone);
+  const now = toDisplayDate(new Date(), zone);
+  return dueDate !== null && isBefore(dueDate, now) && !isSameDay(dueDate, now);
 }
 
-export function getDueDateLabel(due: string, showWithoutTime: boolean, t: ReturnType<typeof useTranslations>, timeFormat: string, formatDate: FormatDate, done = false): { label: string; className: string } {
-  const dueDate = parseISO(due);
+export function getDueDateLabel(due: string, showWithoutTime: boolean, t: ReturnType<typeof useTranslations>, timeFormat: string, formatDate: FormatDate, done = false, timeZone?: CalendarTask["timeZone"]): { label: string; className: string } {
+  const dueDate = taskDueDisplayDate({ due, showWithoutTime, timeZone: timeZone ?? null });
+  if (!dueDate) return { label: "", className: "text-muted-foreground" };
   const overdue = !done && isBefore(dueDate, displayNow()) && !isDisplayToday(dueDate);
 
   // A finished task's date is a fact, not a warning: plain date, grey.
@@ -158,7 +180,7 @@ export function getDueDateLabel(due: string, showWithoutTime: boolean, t: Return
       className: "text-primary",
     };
   }
-  if (isTomorrow(dueDate)) {
+  if (isDisplayTomorrow(dueDate)) {
     return {
       label: t("tasks.due_tomorrow"),
       className: "text-muted-foreground",
@@ -192,22 +214,28 @@ export function filterTasksForList(
   tasks: CalendarTask[],
   hiddenTaskListIds: string[],
   filter: TaskViewFilter,
+  displayZone = getEffectiveTimeZone(),
 ): CalendarTask[] {
   const hidden = new Set(hiddenTaskListIds);
-  let result = tasks.filter(task => {
+  // A series is listed as its first open occurrence.
+  let result = tasks.map(asListedTask).filter(task => {
     const calIds = Object.keys(task.calendarIds ?? {});
     return calIds.length === 0 || calIds.some(id => !hidden.has(id));
   });
 
   switch (filter) {
     case "pending":
-      result = result.filter(task => task.progress === "needs-action" || task.progress === "in-process");
+      result = result.filter(task => {
+        // A personal task without an explicit progress value still needs action.
+        const progress = task.progress ?? "needs-action";
+        return progress === "needs-action" || progress === "in-process";
+      });
       break;
     case "completed":
       result = result.filter(task => task.progress === "completed");
       break;
     case "overdue":
-      result = result.filter(isTaskOverdue);
+      result = result.filter(task => isTaskOverdue(task, displayZone));
       break;
   }
 
@@ -221,8 +249,10 @@ export function filterTasksForList(
     if (a.due && !b.due) return -1;
     if (!a.due && b.due) return 1;
     if (a.due && b.due) {
-      const dateCompare = new Date(a.due).getTime() - new Date(b.due).getTime();
-      if (dateCompare !== 0) return dateCompare;
+      const dateCompare =
+        (taskDueDisplayDate(a, displayZone)?.getTime() ?? Infinity) -
+        (taskDueDisplayDate(b, displayZone)?.getTime() ?? Infinity);
+      if (!Number.isNaN(dateCompare) && dateCompare !== 0) return dateCompare;
     }
 
     // Higher priority first (lower number = higher priority, but 0 = no priority goes last)
@@ -246,18 +276,22 @@ export function TaskListView({
   onSetDue,
   moveLists,
   onMoveTask,
+  onAddSubtask,
 }: TaskListViewProps) {
   const shownName = useCollectionNames();
   const t = useTranslations("calendar");
   const paint = useCvdColor();
   const timeFormat = useSettingsStore((s) => s.timeFormat);
+  const taskTimeZone = useSettingsStore((s) => s.timeZone);
   const hiddenTaskListIds = useCalendarStore((s) => s.hiddenTaskListIds);
   const { dateTime: formatDate } = useDisplayDateFormatter();
 
   const filteredTasks = useMemo(
-    () => filterTasksForList(tasks, hiddenTaskListIds, filter),
-    [tasks, hiddenTaskListIds, filter],
+    () => filterTasksForList(tasks, hiddenTaskListIds, filter, taskTimeZone),
+    [tasks, hiddenTaskListIds, filter, taskTimeZone],
   );
+  // Subtasks right under their parent (#1048).
+  const rows = useMemo(() => nestTasks(filteredTasks), [filteredTasks]);
 
   const handleToggle = useCallback((e: React.MouseEvent, task: CalendarTask) => {
     e.stopPropagation();
@@ -265,7 +299,8 @@ export function TaskListView({
   }, [onToggleComplete]);
 
   const { contextMenu, openContextMenu, closeContextMenu, menuRef } = useContextMenu<CalendarTask>();
-  const menuTask = contextMenu.data ? tasks.find((x) => x.id === contextMenu.data!.id) ?? contextMenu.data : null;
+  const listedMenuTask = contextMenu.data;
+  const rawMenuTask = listedMenuTask ? (tasks.find((x) => x.id === listedMenuTask.id) ?? listedMenuTask) : null;
 
   // Del on a task (its row has the focus) deletes it, as in Mail and Contacts.
   const handleRowKeyDown = (e: React.KeyboardEvent, task: CalendarTask) => {
@@ -280,7 +315,7 @@ export function TaskListView({
       <div className="flex flex-col flex-1">
         {onQuickCreate && <QuickAddTask onQuickCreate={onQuickCreate} />}
         <div className="flex flex-col items-center justify-center flex-1 text-muted-foreground py-12">
-          <ListTodo className="h-12 w-12 mb-3 opacity-30" />
+          <ListCheck className="h-12 w-12 mb-3 opacity-30" />
           <p className="text-sm">{t("tasks.no_tasks")}</p>
         </div>
       </div>
@@ -291,22 +326,24 @@ export function TaskListView({
     <div className="flex-1 overflow-y-auto max-md:pb-20">
       {onQuickCreate && <QuickAddTask onQuickCreate={onQuickCreate} />}
       <div className="divide-y divide-border">
-        {filteredTasks.map(task => {
+        {rows.map(({ task, depth, parent }) => {
           const cal = calendars.find(c => task.calendarIds[c.id]);
           const isCompleted = task.progress === "completed";
           const priorityIcon = getTaskPriorityIcon(task.priority);
-          const dueDateInfo = task.due ? getDueDateLabel(task.due, task.showWithoutTime, t, timeFormat, formatDate, task.progress === "completed" || task.progress === "cancelled") : null;
+          const dueDateInfo = task.due ? getDueDateLabel(task.due, task.showWithoutTime, t, timeFormat, formatDate, task.progress === "completed" || task.progress === "cancelled", task.timeZone) : null;
 
           return (
             <div
               key={task.id}
               data-menu-row=""
               data-task-id={task.id}
+              data-task-depth={depth}
               onClick={() => onSelectTask(task)}
               onContextMenu={(e) => openContextMenu(e, task)}
               onKeyDown={(e) => handleRowKeyDown(e, task)}
               className={cn(
-                "flex items-start gap-3 px-4 py-3 cursor-pointer hover:bg-muted/50 transition-colors",
+                "flex items-start gap-3 pe-4 py-3 cursor-pointer hover:bg-muted/50 transition-colors",
+                DEPTH_INDENT[Math.min(depth, DEPTH_INDENT.length - 1)],
                 selectedTaskId === task.id && "bg-muted",
               )}
             >
@@ -330,6 +367,7 @@ export function TaskListView({
                 onClick={(e) => { e.stopPropagation(); onSelectTask(task); }}
                 className="flex-1 min-w-0 text-start rounded-sm focus-visible:outline-hidden"
               >
+                {parent && <span className="sr-only">{t("tasks.subtask_of", { title: parent.title || t("tasks.no_title") })}</span>}
                 <span className="flex items-center gap-1.5">
                   <span className={cn(
                     "text-sm font-medium truncate",
@@ -343,7 +381,7 @@ export function TaskListView({
                 <span className="flex items-center gap-2 mt-0.5">
                   {dueDateInfo && (
                     <span className={cn("text-xs flex items-center gap-1", dueDateInfo.className)}>
-                      <CalendarDays className="h-3 w-3" />
+                      <CalendarDue className="h-3 w-3" />
                       {dueDateInfo.label}
                     </span>
                   )}
@@ -359,19 +397,20 @@ export function TaskListView({
           );
         })}
       </div>
-      {menuTask && (
+      {listedMenuTask && rawMenuTask && (
         <TaskContextMenu
-          task={menuTask}
+          task={listedMenuTask}
           position={contextMenu.position}
           isOpen={contextMenu.isOpen}
           onClose={closeContextMenu}
           menuRef={menuRef}
-          onOpen={() => onSelectTask(menuTask)}
-          onToggleComplete={() => onToggleComplete(menuTask)}
-          onSetDue={onSetDue ? (choice) => onSetDue(menuTask, choice) : undefined}
+          onOpen={() => onSelectTask(listedMenuTask)}
+          onToggleComplete={() => onToggleComplete(listedMenuTask)}
+          onSetDue={onSetDue ? (choice) => onSetDue(listedMenuTask, choice) : undefined}
           lists={moveLists}
-          onMoveTo={onMoveTask ? (calendarId) => onMoveTask(menuTask, calendarId) : undefined}
-          onDelete={onDeleteTask ? () => onDeleteTask(menuTask) : undefined}
+          onMoveTo={onMoveTask ? (calendarId) => onMoveTask(rawMenuTask, calendarId) : undefined}
+          onAddSubtask={onAddSubtask && (!moveLists || moveLists.some((list) => rawMenuTask.calendarIds?.[list.id])) ? () => onAddSubtask(rawMenuTask) : undefined}
+          onDelete={onDeleteTask ? () => onDeleteTask(listedMenuTask) : undefined}
         />
       )}
     </div>

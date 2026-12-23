@@ -12,15 +12,18 @@
 
 import { useEffect, useId, useRef } from "react";
 import { useTranslations } from "next-intl";
-import { AlertTriangle, Loader2, Lock, SpellCheck } from "@/components/icons";
+import { AlertTriangle, ArrowRight, Loader2, Lock, SpellCheck } from "@/components/icons";
+import { useOutsidePress } from "@/hooks/use-dismiss";
 import { ToggleSwitch } from "@/components/settings/settings-section";
 import { announce } from "@/lib/announce";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { useSettingsStore } from "@/stores/settings-store";
 import { formatShortcutCombo } from "@/lib/shortcut-keys";
 import type { Proofreading } from "./use-proofreading";
 import { IssueActions, KIND_DOT, issueListLabel } from "./issue-actions";
 import { issueNavigationKey } from "./text-check-extension";
+import { useComposerBarLabels } from "../composer-bar-labels";
+import { useAdminProofreadingNotice } from "./proofreading-notice";
 
 interface Props {
   proofreading: Proofreading;
@@ -37,6 +40,7 @@ export function ProofreadingStatus({ proofreading, plainTextMode }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
   const panelId = useId();
   const open = panel !== null;
+  const bar = useComposerBarLabels();
 
   // The count, read out when it settles; not "no issues" on opening a message.
   const lastCount = useRef<number | null>(null);
@@ -61,16 +65,7 @@ export function ProofreadingStatus({ proofreading, plainTextMode }: Props) {
   }, [panel]);
 
   // A click outside closes the panel.
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (panelRef.current?.contains(target) || buttonRef.current?.contains(target)) return;
-      setPanel(null);
-    };
-    document.addEventListener("mousedown", onDown, true);
-    return () => document.removeEventListener("mousedown", onDown, true);
-  }, [open, setPanel]);
+  useOutsidePress(open, [panelRef, buttonRef], () => setPanel(null), { capture: true });
 
   if (!status.available) return null;
 
@@ -125,9 +120,9 @@ export function ProofreadingStatus({ proofreading, plainTextMode }: Props) {
       >
         {icon}
         {/* In a narrow composer the words run over Discard; the count still shows. */}
-        <span className="hidden whitespace-nowrap @[40rem]/composer-bar:inline">{label}</span>
+        <span className={cn(bar.label, "whitespace-nowrap")}>{label}</span>
         {status.on && !status.paused && !status.trouble && status.count > 0 && (
-          <span className="tabular-nums @[40rem]/composer-bar:hidden">{status.count}</span>
+          <span className={cn(bar.count, "tabular-nums")}>{status.count}</span>
         )}
       </button>
       {open && (
@@ -156,7 +151,8 @@ function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: 
   const { status, composerOn, setComposerOn } = proofreading;
   const updateSetting = useSettingsStore((s) => s.updateSetting);
   const noticeSeen = useSettingsStore((s) => s.proofreadingNoticeSeen);
-  const checkers = (status.on ? status.activePlugins : status.availablePlugins);
+  const adminNotice = useAdminProofreadingNotice();
+  const checkers =(status.on ? status.activePlugins : status.availablePlugins);
   const names = new Intl.ListFormat(undefined, { type: "conjunction" }).format(checkers.map((c) => c.label));
 
   const turnOn = () => {
@@ -186,7 +182,9 @@ function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: 
 
       {!status.userOn && !status.forced && (
         <div className="flex flex-col gap-2">
-          <p className="text-sm text-muted-foreground">{t("panel.notice", { checkers: names })}</p>
+          {adminNotice
+            ? <p dir="auto" className="whitespace-pre-line break-words text-sm text-muted-foreground">{adminNotice}</p>
+            : <p className="text-sm text-muted-foreground">{t("panel.notice", { checkers: names })}</p>}
           <button
             type="button"
             data-testid="proofreading-turn-on"
@@ -232,7 +230,7 @@ function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: 
                     <span className="min-w-0 flex-1">
                       <bdi className="font-medium">{issue.annotation.text}</bdi>
                       {issue.annotation.replacements[0] && (
-                        <> <span aria-hidden="true" className="inline-block rtl:-scale-x-100">→</span> <bdi>{issue.annotation.replacements[0]}</bdi></>
+                        <> <ArrowRight className="inline w-3 h-3 align-[-0.125em]" aria-hidden="true" /> <bdi>{issue.annotation.replacements[0]}</bdi></>
                       )}
                       <span className="block truncate text-xs text-muted-foreground">
                         {t(`kind.${issue.kind}`)} · <span dir="auto">{issue.annotation.shortMessage ?? issue.annotation.message}</span>

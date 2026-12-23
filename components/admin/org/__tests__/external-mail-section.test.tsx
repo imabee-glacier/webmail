@@ -1,6 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => {
+  const { createTranslator } = await import('use-intl/core');
+  const messages = (await import('@/locales/en/common.json')).default;
+  return {
+    useTranslations: (namespace?: string) => createTranslator({ locale: 'en', messages, namespace: namespace as never }),
+    useLocale: () => 'en',
+    useFormatter: () => ({ dateTime: (d: Date | string) => String(d), relativeTime: (d: Date | string) => String(d), number: (n: number) => String(n) }),
+  };
+});
+
 // Organisation > Security > External mail: the switches and the domain list
 // go into the draft at the chosen scope, and the External Mail Warning
 // plugin's safe domains can be copied in as an unsaved change.
@@ -30,7 +41,7 @@ import { useOrgPolicyDraft, useOrgScopeStore, EVERYONE } from '../use-org-policy
 
 const POLICY = {
   restrictions: {}, features: {}, defaults: {}, themePolicy: {},
-  forceEnabledPlugins: [], approvedPlugins: [], forceEnabledThemes: [],
+  forceEnabledPlugins: [], forceEnabledThemes: [],
   organisation: { externalMail: { domains: ['partner.com'] } },
   scopes: [{ id: 'two', label: 'Org two', match: { domains: ['org-two.test'] }, policy: {} }],
 };
@@ -93,6 +104,24 @@ describe('External mail section', () => {
     expect(latest!.orgValue('externalMail', 'domains').value).toEqual(['xn--bcher-kva.de']);
     expect(screen.getByTestId('org-external-domains-rejected').textContent).toContain('not_a_domain, x');
     await waitFor(() => expect(field.value).toBe('bücher.de'), { timeout: 5000 });
+  });
+
+  it('keeps a list typed as soon as the field shows', async () => {
+    // The policy comes in outside act(), so the section's effects run a
+    // moment after the field shows. What is typed in that moment stays.
+    const shown = new Promise<HTMLTextAreaElement>((resolve) => {
+      const observer = new MutationObserver(() => {
+        const field = document.querySelector<HTMLTextAreaElement>('[data-testid="org-external-domains"]');
+        if (field) { observer.disconnect(); resolve(field); }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+    render(<Harness />);
+    const field = await shown;
+    fireEvent.change(field, { target: { value: 'sister.example' } });
+    fireEvent.blur(field);
+    expect(latest!.orgValue('externalMail', 'domains').value).toEqual(['sister.example']);
+    expect(field.value).toBe('sister.example');
   });
 
   it('offers no import and no note without the plugin', async () => {

@@ -1,15 +1,17 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { Plus, Trash2, ArrowUp, ArrowDown } from '@/components/icons';
-import { iconForName } from '@/components/icons';
+import { useTranslations } from 'next-intl';
+import { useEffect, useState } from 'react';
+import { Plus, ArrowUp, ArrowDown, X } from '@/components/icons';
+import { usePolicyDraft } from './use-policy-draft';
+import { iconForName } from '@/components/icons/named';
 import type { SettingsPolicy, FeatureGates, PushRelayOption, AdminSidebarApp } from '@/lib/admin/types';
-import { DEFAULT_FEATURE_GATES, DEFAULT_POLICY } from '@/lib/admin/types';
-import { apiFetch } from '@/lib/browser-navigation';
-import { adminPageDef } from '@/lib/admin/admin-nav';
+import { DEFAULT_FEATURE_GATES } from '@/lib/admin/types';
+
 import { useAdminUnsavedChanges } from '@/stores/admin-unsaved-store';
 import { DEFAULT_SIDEBAR_APP_ID_PREFIX, MAX_DEFAULT_SIDEBAR_APPS } from '@/lib/sidebar-apps';
-import { generateUUID, cn } from '@/lib/utils';
+import { generateUUID } from '@/lib/uuid';
+import { cn } from '@/lib/cn';
 import {
   DEFAULT_RELAY_BASE_URL,
   isValidRelayUrl,
@@ -26,41 +28,58 @@ import { Badge } from '@/components/admin/badge';
 import { useAdminFeedback } from '@/components/admin/feedback';
 import { inputClass } from '@/components/admin/config-items';
 import { InheritLine, LockedSettingsSection, PolicyDefaultsSection, ScopePicker, useScopeId } from '@/components/admin/policy/user-settings-policy';
-import { EVERYONE_SCOPE, featureAt, withFeatureAt } from '@/lib/admin/policy-settings';
+import { PolicySimulator } from '@/components/admin/policy/policy-simulator';
+import { PolicyHistory } from '@/components/admin/policy/policy-history';
+import { EVERYONE_SCOPE, featureAt, sidebarAppsAt, withFeatureAt, withSidebarAppsAt } from '@/lib/admin/policy-settings';
 import { GLOBAL_ONLY_FEATURES } from '@/lib/admin/policy-scopes';
+import { useAdminNavText } from '@/components/admin/admin-nav-text';
 
 // `allMailViewEnabled` is deprecated (folded into `crossAllViewEnabled`, normalized
 // forward on policy load), so it is hidden from the admin UI.
 const EXCLUDED_FEATURE_GATES: (keyof FeatureGates)[] = ['pluginsEnabled', 'pluginsUploadEnabled', 'themesEnabled', 'userThemesEnabled', 'allMailViewEnabled'];
 
-const FEATURE_GATE_LABELS: Partial<Record<keyof FeatureGates, { label: string; description: string; term?: GlossaryId }>> = {
-  sidebarAppsEnabled: { label: 'Sidebar apps', description: 'Let users add their own web apps and links to the sidebar.' },
-  settingsExportEnabled: { label: 'Settings backup', description: 'Let users download a copy of their settings and restore it from a file.' },
-  customKeywordsEnabled: { label: 'Own tags', description: 'Let users create their own tags for messages.' },
-  templatesEnabled: { label: 'Email templates', description: 'Let users save messages as templates and use the template library.' },
-  calendarEnabled: { label: 'Calendar', description: 'Show the calendar.' },
-  calendarTasksEnabled: { label: 'Tasks', description: 'Show the task list in the calendar.' },
-  contactsEnabled: { label: 'Contacts', description: 'Show contacts and address books.' },
-  smimeEnabled: { label: 'S/MIME', description: 'Let users add certificates to sign and encrypt mail.', term: 'smime' },
-  externalContentEnabled: { label: 'Choice of remote content', description: 'Let users choose whether pictures and other content from the web load in messages.' },
-  debugModeEnabled: { label: 'Debug mode', description: 'Let users turn on extra logging when they report a problem.' },
-  folderIconsEnabled: { label: 'Folder icons', description: 'Let users pick an icon for each folder.' },
-  hoverActionsConfigEnabled: { label: 'Hover buttons', description: 'Let users choose which buttons show when they point at a message in the list.' },
-  tabTitleSubjectEnabled: { label: 'Subject in the tab title', description: 'Show the open message\'s subject in the browser tab title. Browsers also keep the title in history and screen shares show it; turn this off when mailboxes hold confidential correspondence, and the tab shows the folder instead.' },
-  filesEnabled: { label: 'Files', description: 'Show file storage (WebDAV).', term: 'webdav' },
-  crossUnreadViewEnabled: { label: 'Unified mailbox: Unread', description: 'Offer an "Unread" entry in the sidebar that lists unread mail from the account and its shared folders, or from every account when Cross-account is on. Users turn it on in Settings > Appearance.' },
-  crossStarredViewEnabled: { label: 'Unified mailbox: Starred', description: 'Offer a "Starred" entry in the sidebar that lists starred mail from the account and its shared folders, or from every account when Cross-account is on. Users turn it on in Settings > Appearance.' },
-  crossAllViewEnabled: { label: 'Unified mailbox: All mail', description: 'Offer an "All mail" entry in the sidebar that lists all mail from the account and its shared folders, or from every account when Cross-account is on. Users turn it on in Settings > Appearance.' },
-  unifiedCrossAccountEnabled: { label: 'Unified mailbox: Cross-account', description: 'Let the unified mailbox entries above list mail from every account a user is signed in to. Off keeps them to the account in view and its shared folders.' },
-  accountArchiveEnabled: { label: 'Account list backup', description: 'Let users save their list of accounts (address, server, label, colour) on this server, encrypted in the browser with a password of their choice, and restore it on another device. Mailbox passwords are stored only when the Passwords option below is on. Archives live in SETTINGS_DATA_DIR/account-archives; requires SESSION_SECRET.' },
-  accountArchivePasswordsEnabled: { label: 'Account list backup: passwords', description: 'With Account list backup on, offer to include the mailbox passwords of accounts signed in with a password, so a restore signs in to them by itself. They are encrypted in the browser with the backup password together with the list; the server never sees them in clear, but anyone who learns the backup password gets every mailbox in it. Accounts signed in with OAuth or a TOTP code are saved without.' },
-  customFromEnabled: { label: 'Any sender address', description: 'Let users type any sender address in the composer instead of picking one of their identities, and let replies to a catch-all address on their domain send from that address. Turn this off when users may only send as their configured identities.' },
-  archiveActionEnabled: { label: 'Archive', description: 'Offer "Archive" on messages: the toolbar button, the context menu and selection bar, the hover and swipe actions, the E shortcut and archiving after an export. Turn this off when mail is archived elsewhere, for example by a mail gateway; existing Archive folders stay as ordinary folders and Bulwark no longer creates one.' },
-  tagsAboveSharedEnabled: { label: 'Tags above shared mailboxes', description: 'List the tags in the sidebar above the shared mailboxes instead of below them. Turn this on when users have many shared mailboxes and work with tags: expanded, the shared mailboxes push the tags out of sight.' },
-  structuredMailEnabled: { label: 'Booking and parcel cards', description: 'Show a card above booking, shipping and order mails that carry schema.org markup (flights, trains, buses, hotels, rental cars, events, restaurants, parcels, orders), with copy buttons, links and "Add to calendar". Cards appear only for mail whose sender passed SPF or DKIM for the From domain, and nothing is added to a calendar without a click. Everything is read in the browser; no request goes to airlines or carriers. Turn this off if mail content should not be turned into calendar entries, or if you don\'t trust the Authentication-Results your mail server writes.' },
+/**
+ * The messages (admin.policy.*) that name and describe each feature, the
+ * names they take, and the glossary term of the ones that have one.
+ */
+const FEATURE_GATE_TEXT: Partial<Record<keyof FeatureGates, { label: string; description: string; values?: Record<string, string>; term?: GlossaryId }>> = {
+  sidebarAppsEnabled: { label: 'feature_sidebar_apps', description: 'feature_sidebar_apps_description' },
+  settingsExportEnabled: { label: 'feature_settings_export', description: 'feature_settings_export_description' },
+  customKeywordsEnabled: { label: 'feature_custom_keywords', description: 'feature_custom_keywords_description' },
+  templatesEnabled: { label: 'feature_templates', description: 'feature_templates_description' },
+  calendarEnabled: { label: 'feature_calendar', description: 'feature_calendar_description' },
+  calendarTasksEnabled: { label: 'feature_tasks', description: 'feature_tasks_description' },
+  contactsEnabled: { label: 'feature_contacts', description: 'feature_contacts_description' },
+  smimeEnabled: { label: 'feature_smime', description: 'feature_smime_description', term: 'smime' },
+  externalContentEnabled: { label: 'feature_external_content', description: 'feature_external_content_description' },
+  remoteContentProxyEnabled: {
+    label: 'feature_remote_content_proxy',
+    description: 'feature_remote_content_proxy_description',
+    values: { secret: 'SESSION_SECRET' },
+  },
+  debugModeEnabled: { label: 'feature_debug_mode', description: 'feature_debug_mode_description' },
+  folderIconsEnabled: { label: 'feature_folder_icons', description: 'feature_folder_icons_description' },
+  hoverActionsConfigEnabled: { label: 'feature_hover_actions', description: 'feature_hover_actions_description' },
+  tabTitleSubjectEnabled: { label: 'feature_tab_title_subject', description: 'feature_tab_title_subject_description' },
+  filesEnabled: { label: 'feature_files', description: 'feature_files_description', term: 'webdav' },
+  crossUnreadViewEnabled: { label: 'feature_cross_unread', description: 'feature_cross_unread_description' },
+  crossStarredViewEnabled: { label: 'feature_cross_starred', description: 'feature_cross_starred_description' },
+  crossAllViewEnabled: { label: 'feature_cross_all', description: 'feature_cross_all_description' },
+  unifiedCrossAccountEnabled: { label: 'feature_cross_account', description: 'feature_cross_account_description' },
+  accountArchiveEnabled: {
+    label: 'feature_account_archive',
+    description: 'feature_account_archive_description',
+    values: { path: 'SETTINGS_DATA_DIR/account-archives', secret: 'SESSION_SECRET' },
+  },
+  accountArchivePasswordsEnabled: { label: 'feature_account_archive_passwords', description: 'feature_account_archive_passwords_description' },
+  customFromEnabled: { label: 'feature_custom_from', description: 'feature_custom_from_description' },
+  archiveActionEnabled: {
+    label: 'feature_archive_action',
+    description: 'feature_archive_action_description',
+  },
+  tagsAboveSharedEnabled: { label: 'feature_tags_above_shared', description: 'feature_tags_above_shared_description' },
+  structuredMailEnabled: { label: 'feature_structured_mail', description: 'feature_structured_mail_description' },
 };
-
-const PAGE = adminPageDef('policy');
 
 const fieldLabelClass = 'mb-1 block text-[0.6875rem] font-medium text-muted-foreground';
 const cardClass = 'rounded-md border border-border bg-muted/30 p-3';
@@ -76,32 +95,31 @@ function isValidDefaultAppUrl(raw: string): boolean {
 }
 
 export function PolicyPage() {
-  const [policy, setPolicy] = useState<SettingsPolicy>({ ...DEFAULT_POLICY });
-  const [savedPolicy, setSavedPolicy] = useState<SettingsPolicy>({ ...DEFAULT_POLICY });
+  const nav = useAdminNavText();
+  const t = useTranslations('admin.policy');
+  const tSettings = useTranslations('settings');
+  const tApps = useTranslations('sidebar_apps');
+  const tAdminCommon = useTranslations('admin.common');
+  const tOrg = useTranslations('admin.org');
+  const subAddressing = {
+    label: tSettings('identities.sub_addressing.label'),
+    description: tSettings('email_behavior.allow_sub_addressing'),
+    term: 'sub_addressing' as const,
+  };
+  // The simulator names the features as this page does.
+  const featureNames: Record<string, string> = {
+    ...Object.fromEntries(Object.entries(FEATURE_GATE_TEXT).map(([key, gate]) => [key, t(gate!.label)])),
+    subAddressingEnabled: subAddressing.label,
+  };
+  const { policy, setPolicy, savedPolicy, loadPolicy, savePolicy } = usePolicyDraft();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const setMessage = useAdminFeedback();
   const [dirty, setDirty] = useState(false);
-  // The version of the policy this page loaded: a save based on an older
-  // one is refused instead of undoing someone else's change.
-  const policyETag = useRef<string | null>(null);
 
-  useEffect(() => { fetchPolicy(); }, []);
-
-  async function fetchPolicy() {
-    setLoading(true);
-    try {
-      const res = await apiFetch('/api/admin/policy');
-      if (res.ok) {
-        const data = await res.json();
-        policyETag.current = res.headers.get('ETag');
-        setPolicy(data);
-        setSavedPolicy(data);
-      }
-    } finally {
-      setLoading(false);
-    }
-  }
+  useEffect(() => {
+    void loadPolicy().finally(() => setLoading(false));
+  }, [loadPolicy]);
 
   const [scopeId, setScopeId] = useScopeId(policy);
   const scoped = scopeId !== EVERYONE_SCOPE;
@@ -153,58 +171,57 @@ export function PolicyPage() {
     setMessage(null);
   }
 
-  function updateDefaultApp(index: number, patch: Partial<AdminSidebarApp>) {
-    setPolicy(prev => ({
-      ...prev,
-      defaultSidebarApps: (prev.defaultSidebarApps ?? []).map((app, i) => (i === index ? { ...app, ...patch } : app)),
-    }));
+  function toggleDirectorySameDomain() {
+    setPolicy(prev => ({ ...prev, directorySameDomainOnly: !prev.directorySameDomainOnly }));
     setDirty(true);
     setMessage(null);
+  }
+
+  function setDirectoryHiddenLocalparts(value: string) {
+    // Kept as typed; saving trims, lowercases and drops the empty entries.
+    setPolicy(prev => ({ ...prev, directoryHiddenLocalparts: value.split(',') }));
+    setDirty(true);
+    setMessage(null);
+  }
+
+  /** The default apps of Everyone or the picked scope; a scope's own list replaces Everyone's (#1806). */
+  function changeDefaultApps(change: (apps: AdminSidebarApp[]) => AdminSidebarApp[] | undefined) {
+    setPolicy(prev => withSidebarAppsAt(prev, scopeId, change(sidebarAppsAt(prev, scopeId).value)));
+    setDirty(true);
+    setMessage(null);
+  }
+
+  function updateDefaultApp(index: number, patch: Partial<AdminSidebarApp>) {
+    changeDefaultApps(apps => apps.map((app, i) => (i === index ? { ...app, ...patch } : app)));
   }
 
   function addDefaultApp() {
-    setPolicy(prev => {
-      const apps = prev.defaultSidebarApps ?? [];
-      if (apps.length >= MAX_DEFAULT_SIDEBAR_APPS) return prev;
-      return {
-        ...prev,
-        defaultSidebarApps: [
-          ...apps,
-          {
-            id: `${DEFAULT_SIDEBAR_APP_ID_PREFIX}${generateUUID()}`,
-            name: '',
-            url: '',
-            icon: 'Globe',
-            openMode: 'tab' as const,
-            showOnMobile: false,
-          },
-        ],
-      };
-    });
-    setDirty(true);
-    setMessage(null);
+    changeDefaultApps(apps => apps.length >= MAX_DEFAULT_SIDEBAR_APPS ? apps : [
+      ...apps,
+      {
+        id: `${DEFAULT_SIDEBAR_APP_ID_PREFIX}${generateUUID()}`,
+        name: '',
+        url: '',
+        icon: 'Globe',
+        openMode: 'tab' as const,
+        showOnMobile: false,
+      },
+    ]);
   }
 
   function removeDefaultApp(index: number) {
-    setPolicy(prev => ({
-      ...prev,
-      defaultSidebarApps: (prev.defaultSidebarApps ?? []).filter((_, i) => i !== index),
-    }));
-    setDirty(true);
-    setMessage(null);
+    changeDefaultApps(apps => apps.filter((_, i) => i !== index));
   }
 
   /** Rail order follows this list, so admins need to be able to reorder it. */
   function moveDefaultApp(index: number, delta: number) {
-    setPolicy(prev => {
-      const apps = [...(prev.defaultSidebarApps ?? [])];
+    changeDefaultApps(apps => {
       const target = index + delta;
-      if (target < 0 || target >= apps.length) return prev;
-      [apps[index], apps[target]] = [apps[target], apps[index]];
-      return { ...prev, defaultSidebarApps: apps };
+      if (target < 0 || target >= apps.length) return apps;
+      const next = [...apps];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
     });
-    setDirty(true);
-    setMessage(null);
   }
 
   /** Locks and defaults, for Everyone or a scope (components/admin/policy). */
@@ -224,62 +241,47 @@ export function PolicyPage() {
     setSaving(true);
     setMessage(null);
 
-    try {
-      const res = await apiFetch('/api/admin/policy', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...(policyETag.current ? { 'If-Match': policyETag.current } : {}) },
-        body: JSON.stringify(policy),
-      });
-
-      if (res.ok) {
-        policyETag.current = res.headers.get('ETag');
-        // The server sanitises; continue from what it stored.
-        const stored = ((await res.json().catch(() => null)) as { policy?: SettingsPolicy } | null)?.policy;
-        if (stored) {
-          setPolicy(stored);
-          setSavedPolicy(stored);
-        } else {
-          setSavedPolicy(policy);
-        }
-        setMessage({ type: 'success', text: 'Saved. Users get the change within 15 minutes.' });
-        setDirty(false);
-      } else {
-        const data = await res.json().catch(() => ({}));
-        setMessage({ type: 'error', text: data.error || 'Could not save the policy' });
-      }
-    } catch {
-      setMessage({ type: 'error', text: 'Could not save the policy' });
-    } finally {
-      setSaving(false);
+    const error = await savePolicy(tOrg('save_failed'));
+    if (error) {
+      setMessage({ type: 'error', text: error });
+    } else {
+      setMessage({ type: 'success', text: t('saved') });
+      setDirty(false);
     }
+    setSaving(false);
   }
 
   useAdminUnsavedChanges('policy', dirty);
 
   const defaultRelayUrl = resolveDefaultRelayUrl(policy);
-  const defaultSidebarApps = policy.defaultSidebarApps ?? [];
+  const sidebarApps = sidebarAppsAt(policy, scopeId);
+  const defaultSidebarApps = sidebarApps.value;
+  const appsEditable = !scoped || sidebarApps.own;
 
   return (
     <div>
-      <AdminPageHeader title={PAGE.label} description={PAGE.description} />
+      <AdminPageHeader title={nav.page('policy')} description={nav.description('policy')} />
 
 
       {loading ? (
-        <AdminBodySkeleton status="Loading" />
+        <AdminBodySkeleton status={tOrg('loading')} />
       ) : (
         <div className="space-y-10">
           <SectionNav />
 
           <SettingsSection
             id="features"
-            title="Features"
-            description="Turn whole features on or off for users. Plugins and themes have their own pages."
+            title={nav.section('policy', 'features')}
+            description={t('features_description')}
           >
             <ScopePicker policy={policy} scopeId={scopeId} onPick={setScopeId} />
             {(Object.keys(DEFAULT_FEATURE_GATES) as (keyof FeatureGates)[])
               .filter(key => !EXCLUDED_FEATURE_GATES.includes(key))
               .map(key => {
-                const meta = FEATURE_GATE_LABELS[key];
+                const gate = FEATURE_GATE_TEXT[key];
+                const meta = key === 'subAddressingEnabled'
+                  ? subAddressing
+                  : gate && { label: t(gate.label), description: t(gate.description, gate.values), term: gate.term };
                 if (!meta) return null;
                 const { label, description, term } = meta;
                 // The server checks these itself and can't tell users apart there.
@@ -293,12 +295,12 @@ export function PolicyPage() {
                       onChange={(v) => setFeature(key, v)}
                     />
                     {scoped && globalOnly ? (
-                      <p className="mt-1 text-xs text-muted-foreground">Applies to everyone</p>
+                      <p className="mt-1 text-xs text-muted-foreground">{t('applies_to_everyone')}</p>
                     ) : (
                       <InheritLine
                         scoped={scoped}
                         own={at.own}
-                        everyone={at.everyone ? 'On' : 'Off'}
+                        everyone={tAdminCommon(at.everyone ? 'on' : 'off')}
                         onReset={() => setFeature(key, undefined)}
                       />
                     )}
@@ -309,19 +311,19 @@ export function PolicyPage() {
 
           <SettingsSection
             id="push-relays"
-            title="Push relays"
-            description="Relays users can pick from in notification settings. The built-in Bulwark relay is always offered; add your own here. Users choose from this list - they cannot enter a URL. Applies to everyone."
+            title={nav.section('policy', 'push-relays')}
+            description={t('relays_description')}
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <span className="text-sm font-medium text-foreground">Relays</span>
+                <span className="text-sm font-medium text-foreground">{t('relays_title')}</span>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Mark one as the default. Relays without a valid URL are not offered to users.
+                  {t('relays_note')}
                 </p>
               </div>
               <Button type="button" variant="outline" size="sm" className="h-8 shrink-0 gap-1.5 text-xs" onClick={addPushRelay}>
                 <Plus className="h-3.5 w-3.5" />
-                Add relay
+                {t('relays_add')}
               </Button>
             </div>
 
@@ -329,8 +331,8 @@ export function PolicyPage() {
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm text-foreground">Bulwark relay</span>
-                    <Badge>built-in</Badge>
+                    <span className="text-sm text-foreground">{t('relays_built_in_name')}</span>
+                    <Badge>{t('relays_built_in')}</Badge>
                   </div>
                   <p className="mt-0.5 truncate text-xs text-muted-foreground">{DEFAULT_RELAY_BASE_URL}</p>
                 </div>
@@ -342,7 +344,7 @@ export function PolicyPage() {
                     onChange={() => setPushRelayUrl('')}
                     className="border-input"
                   />
-                  Default
+                  {t('relays_default')}
                 </label>
               </div>
             </div>
@@ -351,23 +353,23 @@ export function PolicyPage() {
               <div key={index} className={cn(cardClass, 'space-y-2')}>
                 <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-12">
                   <div className="sm:col-span-4">
-                    <label className={fieldLabelClass}>Name</label>
+                    <label className={fieldLabelClass}>{t('relays_name')}</label>
                     <input
-                      aria-label="Name"
+                      aria-label={t('relays_name')}
                       type="text"
                       autoComplete="off"
                       spellCheck={false}
                       value={relay.label}
                       onChange={(e) => updatePushRelay(index, { label: e.target.value })}
-                      placeholder="Company relay"
+                      placeholder={t('relays_name_placeholder')}
                       className={cn(inputClass, 'w-full')}
                     />
                   </div>
                   <div className="sm:col-span-8">
-                    <label className={fieldLabelClass}>Relay URL</label>
+                    <label className={fieldLabelClass}>{t('relays_url')}</label>
                     <div className="flex items-center gap-2">
                       <input
-                        aria-label="Relay URL"
+                        aria-label={t('relays_url')}
                         type="url"
                         inputMode="url"
                         autoComplete="off"
@@ -381,10 +383,10 @@ export function PolicyPage() {
                         type="button"
                         onClick={() => removePushRelay(index)}
                         className="shrink-0 rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-destructive"
-                        title="Remove relay"
-                        aria-label="Remove relay"
+                        title={t('relays_remove')}
+                        aria-label={t('relays_remove')}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <X className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>
@@ -398,27 +400,74 @@ export function PolicyPage() {
                     onChange={() => setPushRelayUrl(normalizeRelayUrl(relay.url))}
                     className="border-input disabled:opacity-40"
                   />
-                  Default
+                  {t('relays_default')}
                 </label>
               </div>
             ))}
 
-            <SettingItem label="Pin users to the default relay" description="Lock the relay choice: users cannot pick another relay in their notification settings.">
+            <SettingItem label={t('relays_pin')} description={t('relays_pin_description')}>
               <ToggleSwitch checked={!!policy.pushRelayUrlLocked} onChange={togglePushRelayLocked} />
             </SettingItem>
           </SettingsSection>
 
           <SettingsSection
-            id="sidebar-apps"
-            title="Default sidebar apps"
-            description="Apps every user gets in the navigation rail without configuring anything. They appear above the user's own apps and cannot be edited or removed by users. Independent of the Sidebar apps feature above, which only covers apps users add themselves. Applies to everyone."
+            id="recipient-directory"
+            title={nav.section('policy', 'recipient-directory')}
+            description={t('directory_description')}
           >
+            <SettingItem label={t('directory_own_domains')} description={t('directory_own_domains_description')}>
+              <ToggleSwitch checked={!!policy.directorySameDomainOnly} onChange={toggleDirectorySameDomain} />
+            </SettingItem>
+            <SettingItem label={t('directory_hidden')} description={t('directory_hidden_description', { example: 'noreply' })}>
+              <input
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={(policy.directoryHiddenLocalparts ?? []).join(',')}
+                onChange={(e) => setDirectoryHiddenLocalparts(e.target.value)}
+                placeholder="noreply, spam"
+                aria-label={t('directory_hidden')}
+                className={cn(inputClass, 'w-full min-w-0 sm:w-64')}
+              />
+            </SettingItem>
+          </SettingsSection>
+
+          <SettingsSection
+            id="sidebar-apps"
+            title={nav.section('policy', 'sidebar-apps')}
+            description={t('apps_description')}
+          >
+            <ScopePicker policy={policy} scopeId={scopeId} onPick={setScopeId} />
+            {scoped && (
+              <div className="flex flex-wrap items-center gap-2" data-testid="sidebar-apps-scope">
+                {sidebarApps.own ? (
+                  <>
+                    <Badge tone="accent">{t('badge_set')}</Badge>
+                    <span className="text-xs text-muted-foreground">
+                      {t('apps_replace', { count: sidebarApps.everyone.length })}
+                    </span>
+                    <Button type="button" variant="ghost" size="sm" className="h-8 text-xs" onClick={() => changeDefaultApps(() => undefined)}>
+                      {t('apps_use_everyone')}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-xs text-muted-foreground">
+                      {t('apps_from_everyone', { count: sidebarApps.everyone.length })}
+                    </span>
+                    <Button type="button" variant="outline" size="sm" className="h-8 text-xs" onClick={() => changeDefaultApps(apps => [...apps])}>
+                      {t('apps_set')}
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
+            {appsEditable && (<>
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <span className="text-sm font-medium text-foreground">Apps</span>
+                <span className="text-sm font-medium text-foreground">{t('apps_title')}</span>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Entries without a name or a valid http(s) URL are dropped when saving. Inline apps
-                  are framed inside the webmail, so the target must allow being embedded.
+                  {t('apps_note')}
                 </p>
               </div>
               <Button
@@ -430,13 +479,13 @@ export function PolicyPage() {
                 disabled={defaultSidebarApps.length >= MAX_DEFAULT_SIDEBAR_APPS}
               >
                 <Plus className="h-3.5 w-3.5" />
-                Add app
+                {tApps('add_new')}
               </Button>
             </div>
 
             {defaultSidebarApps.length === 0 && (
               <p className="py-2 text-xs text-muted-foreground">
-                No default apps. Users only see the apps they add themselves.
+                {t('apps_empty')}
               </p>
             )}
 
@@ -447,23 +496,23 @@ export function PolicyPage() {
                 <div key={app.id} className={cn(cardClass, 'space-y-2')}>
                   <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-12">
                     <div className="sm:col-span-4">
-                      <label className={fieldLabelClass}>Name</label>
+                      <label className={fieldLabelClass}>{tApps('name_label')}</label>
                       <input
-                        aria-label="Name"
+                        aria-label={tApps('name_label')}
                         type="text"
                         autoComplete="off"
                         spellCheck={false}
                         maxLength={50}
                         value={app.name}
                         onChange={(e) => updateDefaultApp(index, { name: e.target.value })}
-                        placeholder="Intranet"
+                        placeholder={t('apps_name_placeholder')}
                         className={cn(inputClass, 'w-full')}
                       />
                     </div>
                     <div className="sm:col-span-5">
-                      <label className={fieldLabelClass}>URL</label>
+                      <label className={fieldLabelClass}>{tApps('url_label')}</label>
                       <input
-                        aria-label="URL"
+                        aria-label={tApps('url_label')}
                         type="url"
                         inputMode="url"
                         autoComplete="off"
@@ -475,18 +524,21 @@ export function PolicyPage() {
                         className={cn(inputClass, 'w-full', urlInvalid && 'border-destructive')}
                       />
                       {urlInvalid && (
-                        <p className="mt-1 text-[0.6875rem] text-destructive">Enter a valid http or https URL</p>
+                        <p className="mt-1 text-[0.6875rem] text-destructive">{tApps('url_invalid')}</p>
                       )}
                     </div>
                     <div className="sm:col-span-3">
                       <label className={fieldLabelClass}>
-                        Icon (
-                        <a href="https://tabler.io/icons" target="_blank" rel="noopener noreferrer" className="underline hover:text-foreground">Tabler</a>
-                        )
+                        {t.rich('apps_icon', {
+                          name: 'Tabler',
+                          link: (chunks) => (
+                            <a href="https://tabler.io/icons" target="_blank" rel="noopener noreferrer" className="underline hover:text-foreground">{chunks}</a>
+                          ),
+                        })}
                       </label>
                       <div className="flex items-center gap-2">
                         <input
-                          aria-label="Icon"
+                          aria-label={tApps('icon_label')}
                           type="text"
                           autoComplete="off"
                           spellCheck={false}
@@ -498,7 +550,7 @@ export function PolicyPage() {
                         />
                         <span
                           className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground"
-                          title={AppIcon ? app.icon : 'Unknown icon - falls back to Globe'}
+                          title={AppIcon ? app.icon : t('apps_icon_unknown', { icon: 'Globe' })}
                         >
                           {AppIcon ? <AppIcon className="h-4 w-4" /> : <span className="text-[0.625rem]">?</span>}
                         </span>
@@ -516,7 +568,7 @@ export function PolicyPage() {
                           onChange={() => updateDefaultApp(index, { openMode: 'tab' })}
                           className="border-input"
                         />
-                        New tab
+                        {tApps('open_new_tab')}
                       </label>
                       <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
                         <input
@@ -526,7 +578,7 @@ export function PolicyPage() {
                           onChange={() => updateDefaultApp(index, { openMode: 'inline' })}
                           className="border-input"
                         />
-                        Inline
+                        {tApps('open_inline')}
                       </label>
                     </div>
                     <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
@@ -536,7 +588,7 @@ export function PolicyPage() {
                         onChange={() => updateDefaultApp(index, { showOnMobile: !app.showOnMobile })}
                         className="rounded border-input"
                       />
-                      Show on mobile
+                      {tApps('show_on_mobile')}
                     </label>
                     <div className="ms-auto flex items-center gap-1">
                       <button
@@ -544,8 +596,8 @@ export function PolicyPage() {
                         onClick={() => moveDefaultApp(index, -1)}
                         disabled={index === 0}
                         className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-30"
-                        title="Move up"
-                        aria-label="Move up"
+                        title={t('apps_move_up')}
+                        aria-label={t('apps_move_up')}
                       >
                         <ArrowUp className="h-3.5 w-3.5" />
                       </button>
@@ -554,8 +606,8 @@ export function PolicyPage() {
                         onClick={() => moveDefaultApp(index, 1)}
                         disabled={index === defaultSidebarApps.length - 1}
                         className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-30"
-                        title="Move down"
-                        aria-label="Move down"
+                        title={t('apps_move_down')}
+                        aria-label={t('apps_move_down')}
                       >
                         <ArrowDown className="h-3.5 w-3.5" />
                       </button>
@@ -563,21 +615,31 @@ export function PolicyPage() {
                         type="button"
                         onClick={() => removeDefaultApp(index)}
                         className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-destructive"
-                        title="Remove app"
-                        aria-label="Remove app"
+                        title={t('apps_remove')}
+                        aria-label={t('apps_remove')}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <X className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>
                 </div>
               );
             })}
+            </>)}
           </SettingsSection>
 
           <LockedSettingsSection policy={policy} onChange={changePolicy} />
 
           <PolicyDefaultsSection policy={policy} onChange={changePolicy} />
+
+          <SettingsSection
+            id="simulation"
+            title={nav.section('policy', 'simulation')}
+            description={t('simulation_description')}
+          >
+            <PolicyHistory current={savedPolicy} dirty={dirty} onRestore={snapshot => changePolicy(() => snapshot)} />
+            <PolicySimulator current={savedPolicy} proposed={policy} featureLabels={featureNames} />
+          </SettingsSection>
         </div>
       )}
 
@@ -586,8 +648,8 @@ export function PolicyPage() {
         saving={saving}
         onSave={handleSave}
         onDiscard={discard}
-        saveLabel="Save policy"
-        note="Users get the change within 15 minutes"
+        saveLabel={t('save')}
+        note={tOrg('save_note')}
       />
     </div>
   );

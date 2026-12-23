@@ -25,9 +25,22 @@ export interface AdminStateData {
   sessionGeneration?: number;
   /** Tokens signed out by a logout, by id, with the exp they would have run until. */
   revokedSessions?: Record<string, number>;
+  adminSessions?: Record<string, AdminSessionRecord>;
+}
+
+export interface AdminSessionRecord {
+  delegationVersion?: string;
+  name?: string;
+  via: AdminSignInRoute | 'password' | 'unknown';
+  client: string;
+  started: number;
+  active: number;
+  expires: number;
 }
 
 export interface AdminSessionPayload {
+  caseIdentity?: { issuer: string; account: string };
+  delegation?: import('./delegation').Delegation;
   role: 'admin';
   iat: number;
   exp: number;
@@ -35,6 +48,33 @@ export interface AdminSessionPayload {
   sid: string;
   /** AdminStateData.sessionGeneration it was issued in. */
   gen: number;
+  /**
+   * Cookie slot of the Stalwart admin login that opened it without the admin
+   * password. Signing that login out of the webmail ends it. Absent for a
+   * session opened with the admin password.
+   */
+  slot?: number;
+  /**
+   * The mail account that opened it, as its mail server named it. Absent for
+   * a session opened with the admin password.
+   */
+  name?: string;
+  /** What let that account in. Absent for the admin password. */
+  via?: AdminSignInRoute;
+}
+
+/**
+ * What lets a mail account into the dashboard without the admin password:
+ * being a superuser of its mail server, being listed in `adminAccounts`, or
+ * being in one of the identity provider's `adminGroups`.
+ */
+export type AdminSignInRoute = 'superuser' | 'account_list' | 'group';
+
+/** Who an audit entry is by: the session's account, or the shared admin password. */
+export interface AuditActor {
+  delegated?: boolean;
+  name?: string;
+  via: 'password' | AdminSignInRoute;
 }
 
 export interface SettingRestriction {
@@ -78,12 +118,18 @@ export interface FeatureGates {
   accountArchivePasswordsEnabled: boolean;
   /** Composer "Custom" From: free-text sender address instead of an identity. */
   customFromEnabled: boolean;
+  subAddressingEnabled: boolean;
   /** The Archive action on messages (button, menus, hover, swipe, shortcut). */
   archiveActionEnabled: boolean;
   /** The sidebar lists the Tags above the shared mailboxes instead of below them. */
   tagsAboveSharedEnabled: boolean;
   /** Booking, parcel and order cards read from schema.org markup in mail. */
   structuredMailEnabled: boolean;
+  /**
+   * Remote pictures in mail load through this server (/api/remote-content),
+   * so senders don't see the reader's address (#1021). Global only.
+   */
+  remoteContentProxyEnabled: boolean;
 }
 
 export const DEFAULT_FEATURE_GATES: FeatureGates = {
@@ -112,13 +158,15 @@ export const DEFAULT_FEATURE_GATES: FeatureGates = {
   crossUnreadViewEnabled: false,
   crossStarredViewEnabled: false,
   crossAllViewEnabled: false,
-  unifiedCrossAccountEnabled: false,
+  unifiedCrossAccountEnabled: true,
   accountArchiveEnabled: false,
   accountArchivePasswordsEnabled: false,
   customFromEnabled: true,
+  subAddressingEnabled: true,
   archiveActionEnabled: true,
   tagsAboveSharedEnabled: false,
   structuredMailEnabled: true,
+  remoteContentProxyEnabled: false,
 };
 
 export type ColorMode = 'light' | 'dark' | 'system';
@@ -134,6 +182,19 @@ export interface ThemePolicy {
   defaultColorMode: ColorMode | null;
   /** Every user gets defaultColorMode (system when unset) and cannot switch it */
   lockColorMode: boolean;
+}
+
+/** An admin theme as clients download it: what /api/plugins lists for each theme. */
+export interface SignInTheme {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  variants: string[];
+  forceEnabled: boolean;
+  hasSkin: boolean;
+  contentHash?: string;
 }
 
 export const DEFAULT_THEME_POLICY: ThemePolicy = {
@@ -164,10 +225,31 @@ export interface AdminSidebarApp {
   url: string;
   /** Lucide icon name (e.g. 'Globe'). */
   icon: string;
+  /**
+   * An image drawn in place of `icon` (an app's own logo): https, on the app's
+   * own origin. Only for apps of the policy; `icon` shows when it fails to load.
+   */
+  iconUrl?: string;
   /** Open in a new browser tab, or embedded in an iframe. */
   openMode: 'tab' | 'inline';
   showOnMobile: boolean;
+  /**
+   * The app reports its unread count to its rail icon (`bulwark:app-badge`
+   * from its own frame), so an inline app that says nothing within SILENT_MS of
+   * its frame's load is marked "?" (stores/sidebar-app-frames-store.ts). Every
+   * inline app's report is drawn; this only says to expect one.
+   */
+  badge?: boolean;
+  /**
+   * Browser features an inline app of the policy may use in its frame
+   * (lib/sidebar-apps.ts, SIDEBAR_APP_FEATURES). Never honoured for a user's
+   * own app.
+   */
+  allow?: SidebarAppFeature[];
 }
+
+/** What an operator may grant an inline sidebar app's frame. */
+export type SidebarAppFeature = 'clipboard-write' | 'microphone' | 'camera' | 'display-capture' | 'fullscreen';
 
 export interface SettingsPolicy {
   restrictions: Record<string, SettingRestriction>;
@@ -176,14 +258,13 @@ export interface SettingsPolicy {
   themePolicy: ThemePolicy;
   /** Plugin IDs that are force-enabled (users cannot disable) */
   forceEnabledPlugins: string[];
-  /** Plugin IDs that have been approved by admin (users can enable) */
-  /**
-   * @deprecated Never had a writer, and approving an id approved any code
-   * under it. Approvals are per package now (lib/admin/plugin-approvals.ts).
-   */
-  approvedPlugins: string[];
   /** Theme IDs that are force-enabled (users cannot deactivate) */
   forceEnabledThemes: string[];
+  /**
+   * Only in the answer to visitors who are not signed in: the admin theme
+   * the sign-in page shows (lib/admin/sign-in-theme.ts), null for none.
+   */
+  signInTheme?: SignInTheme | null;
   /**
    * Extra Web Push relays offered alongside the built-in default. Users pick
    * from this list; only admins can introduce a relay URL.
@@ -208,6 +289,20 @@ export interface SettingsPolicy {
    * a client works with has none.
    */
   scopes?: PolicyScope[];
+  /**
+   * Show only accounts in the domains of the signed-in account's addresses,
+   * aliases included, wherever Bulwark lists the server's accounts: contacts
+   * directory, recipient suggestions, sharing, delegation, free/busy and the
+   * plugins' lookups (lib/directory-scope.ts). It narrows what Bulwark shows,
+   * not what the server answers. Stalwart reports an account's name as its
+   * address, so accounts named without a domain are left out.
+   */
+  directorySameDomainOnly?: boolean;
+  /**
+   * Account names (the part before the @) left out of those lists for
+   * everyone, such as noreply. Lowercase; sanitized on policy load and save.
+   */
+  directoryHiddenLocalparts?: string[];
 }
 
 /** Set to `public` on a policy answered with the pre-login subset. */
@@ -225,28 +320,40 @@ export const DEFAULT_POLICY: SettingsPolicy = {
   defaults: {},
   themePolicy: { ...DEFAULT_THEME_POLICY },
   forceEnabledPlugins: [],
-  approvedPlugins: [],
   forceEnabledThemes: [],
   pushRelays: [],
   pushRelayUrl: '',
   pushRelayUrlLocked: false,
   defaultSidebarApps: [],
+  directorySameDomainOnly: false,
+  directoryHiddenLocalparts: [],
 };
+
+export const AUDIT_OUTCOMES = ['success', 'failure', 'denied', 'unknown'] as const;
+export type AuditOutcome = typeof AUDIT_OUTCOMES[number];
 
 export interface AuditEntry {
   ts: string;
   action: string;
+  outcome: AuditOutcome;
+  /** Shared with the server log and the request trace. Absent on older entries. */
+  correlationId?: string;
   detail: Record<string, unknown>;
   ip: string;
+  /** The admin session the action ran in; absent when it ran in none. */
+  actor?: AuditActor;
 }
 
 /** Config keys that map to environment variables */
-export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: string; fileKey?: string; type: 'string' | 'boolean' | 'url' | 'enum' | 'json'; defaultValue: unknown; enumValues?: string[] }> = {
+export const CONFIG_ENV_MAP: Record<string, { envVar?: string; fileEnvVar?: string; fileKey?: string; type: 'string' | 'boolean' | 'url' | 'enum' | 'json'; defaultValue: unknown; enumValues?: string[] }> = {
   appName: { envVar: 'APP_NAME', type: 'string', defaultValue: 'Webmail' },
   appShortName: { envVar: 'APP_SHORT_NAME', type: 'string', defaultValue: '' },
   appDescription: { envVar: 'APP_DESCRIPTION', type: 'string', defaultValue: '' },
   searchEngineIndexing: { envVar: 'SEARCH_ENGINE_INDEXING', type: 'boolean', defaultValue: false },
   jmapServerUrl: { envVar: 'JMAP_SERVER_URL', type: 'url', defaultValue: '' },
+  // Where Bulwark's own server reaches jmapServerUrl, e.g. a container name;
+  // browsers keep using jmapServerUrl (#1294, lib/stalwart/internal-url.ts).
+  jmapInternalServerUrl: { envVar: 'JMAP_INTERNAL_SERVER_URL', type: 'url', defaultValue: '' },
   stalwartFeaturesEnabled: { envVar: 'STALWART_FEATURES', type: 'boolean', defaultValue: true },
   // Server-side switch for /api/account/stalwart/jmap. Independent of the UI
   // flag above so operators can keep the client features but block the
@@ -256,6 +363,11 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   devMode: { envVar: 'DEV_MOCK_JMAP', type: 'boolean', defaultValue: false },
   faviconUrl: { envVar: 'FAVICON_URL', type: 'url', defaultValue: '/branding/Bulwark_Favicon.svg' },
   pwaIconUrl: { envVar: 'PWA_ICON_URL', type: 'url', defaultValue: '' },
+  // The small mark in the Android status bar for push notifications. Android
+  // draws only its transparency, so it has to be a cut-out on transparency;
+  // an opaque app icon turns into a solid blob there (#915). Empty uses the
+  // bundled Bulwark mark (/api/notification-badge).
+  notificationBadgeUrl: { envVar: 'NOTIFICATION_BADGE_URL', type: 'url', defaultValue: '' },
   pwaScreenshotMobileUrl: { envVar: 'PWA_SCREENSHOT_MOBILE_URL', type: 'url', defaultValue: '' },
   pwaScreenshotDesktopUrl: { envVar: 'PWA_SCREENSHOT_DESKTOP_URL', type: 'url', defaultValue: '' },
   pwaThemeColor: { envVar: 'PWA_THEME_COLOR', type: 'string', defaultValue: '#ffffff' },
@@ -271,6 +383,10 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   // Placeholder of the email field on the login page, e.g. the company's own
   // address format. Empty uses the translation (login.username_placeholder).
   loginUsernamePlaceholder: { envVar: 'LOGIN_USERNAME_PLACEHOLDER', type: 'string', defaultValue: '' },
+  // Where users reset a forgotten password, e.g. the provider's account
+  // portal. The login page links there under the password field. Empty
+  // shows no link. Only http(s) URLs are used.
+  loginForgotPasswordUrl: { envVar: 'LOGIN_FORGOT_PASSWORD_URL', type: 'url', defaultValue: '' },
   // Where users get the source of the build they are running (AGPL-3.0 §13).
   // Operators of a modified build point it at their fork; the About card then
   // links there instead of the upstream repository (#1161). Empty = upstream.
@@ -284,6 +400,11 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   helpUrl: { envVar: 'HELP_URL', type: 'url', defaultValue: '' },
   easyReadUrl: { envVar: 'EASY_READ_URL', type: 'url', defaultValue: '' },
   signLanguageUrl: { envVar: 'SIGN_LANGUAGE_URL', type: 'url', defaultValue: '' },
+  // A link under Authentication in Settings > Account to the mail server's
+  // own account page, for 2FA and app passwords (#1570). An http(s) URL or a
+  // path on the page's host (/account/). Empty hides it.
+  accountManagementUrl: { envVar: 'ACCOUNT_MANAGEMENT_URL', type: 'string', defaultValue: '' },
+  accountManagementLabel: { envVar: 'ACCOUNT_MANAGEMENT_LABEL', type: 'string', defaultValue: '' },
   // Login header customization. The logo box is otherwise a fixed 64×64
   // (w-16/h-16), which fits a wide wordmark to ~13px tall; set a max height
   // and/or width (any CSS length, e.g. "230px" or "3rem") to size it. The
@@ -291,6 +412,20 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   // reads as the brand (e.g. a wordmark) and they'd be redundant.
   loginLogoMaxHeight: { envVar: 'LOGIN_LOGO_MAX_HEIGHT', type: 'string', defaultValue: '' },
   loginLogoMaxWidth: { envVar: 'LOGIN_LOGO_MAX_WIDTH', type: 'string', defaultValue: '' },
+  // The login page's layout and background (lib/login-backdrop.ts): the form
+  // in a card in the middle, or in a panel at the side with the background
+  // filling the rest. The dark image falls back to the light one. Dim is a
+  // percentage (0-80), blur a radius in px (0-24).
+  loginLayout: { envVar: 'LOGIN_LAYOUT', type: 'enum', defaultValue: 'centered', enumValues: ['centered', 'split'] },
+  loginBackgroundLightUrl: { envVar: 'LOGIN_BACKGROUND_LIGHT_URL', type: 'url', defaultValue: '' },
+  loginBackgroundDarkUrl: { envVar: 'LOGIN_BACKGROUND_DARK_URL', type: 'url', defaultValue: '' },
+  loginBackgroundDim: { envVar: 'LOGIN_BACKGROUND_DIM', type: 'string', defaultValue: '' },
+  loginBackgroundBlur: { envVar: 'LOGIN_BACKGROUND_BLUR', type: 'string', defaultValue: '' },
+  // Font files on this site that themes can name by family (#1277): a JSON
+  // list of { family, src, weight?, style?, unicodeRange? }. The root layout
+  // writes their @font-face rules (lib/theme-fonts.ts); theme CSS itself still
+  // can't load files.
+  themeFonts: { envVar: 'THEME_FONTS', type: 'json', defaultValue: [] },
   loginShowHeading: { envVar: 'LOGIN_SHOW_HEADING', type: 'boolean', defaultValue: true },
   loginShowSubtitle: { envVar: 'LOGIN_SHOW_SUBTITLE', type: 'boolean', defaultValue: true },
   // Hide the manual "I have a 2FA code" toggle on the login form. Deployments
@@ -308,9 +443,10 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   // Show the "Remember me" box on the login form. Off (the default) remembers
   // every sign-in, as long as a SESSION_SECRET makes that possible.
   loginShowRememberMe: { envVar: 'LOGIN_SHOW_REMEMBER_ME', type: 'boolean', defaultValue: false },
-  // Show the build version in the login footer. Off keeps the exact version
-  // from being disclosed to unauthenticated visitors.
-  loginShowVersion: { envVar: 'LOGIN_SHOW_VERSION', type: 'boolean', defaultValue: true },
+  // A sign-in made with "Remember me" unticked lasts until the browser closes
+  // (session cookies) instead of ending at the next reload or new tab. Needs
+  // SESSION_SECRET, like remembering does.
+  browserSessionSignIn: { envVar: 'BROWSER_SESSION_SIGN_IN', type: 'boolean', defaultValue: false },
   oauthEnabled: { envVar: 'OAUTH_ENABLED', type: 'boolean', defaultValue: false },
   oauthOnly: { envVar: 'OAUTH_ONLY', type: 'boolean', defaultValue: false },
   // With OAUTH_ONLY, keep a demoted "Sign in with a password" link on the
@@ -362,14 +498,40 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   // "password" and "off" require an admin password to be configured, or the
   // dashboard would become unreachable.
   stalwartAdminAccess: { envVar: 'STALWART_ADMIN_ACCESS', type: 'enum', defaultValue: 'auto', enumValues: ['auto', 'password', 'off'] },
+  // Mail accounts, each on one configured server, that get what a Stalwart
+  // superuser gets under stalwartAdminAccess: [{ serverUrl, account }]. Set
+  // only in the dashboard, so it has no environment variable
+  // (lib/admin/admin-accounts.ts).
+  adminAccounts: { type: 'json', defaultValue: [] },
+  // Groups at the identity provider whose members get what a Stalwart
+  // superuser gets under stalwartAdminAccess, as a JSON list of names
+  // (["mail-admins"]). Read from the claim named in adminGroupsClaim of the
+  // provider's userinfo answer (lib/admin/admin-groups.ts).
+  adminGroups: { envVar: 'ADMIN_GROUPS', type: 'json', defaultValue: [] },
+  adminGroupsClaim: { envVar: 'ADMIN_GROUPS_CLAIM', type: 'string', defaultValue: 'groups' },
+  // Whether the shared admin password still opens the dashboard. Off leaves
+  // the mail accounts above as the only way in, so every admin session
+  // carries a name. ADMIN_PASSWORD_LOGIN=true in the environment wins over
+  // the dashboard's setting, as the way back in (lib/admin/sign-in-options.ts).
+  adminPasswordLogin: { envVar: 'ADMIN_PASSWORD_LOGIN', type: 'boolean', defaultValue: true },
   jmapServers: { envVar: 'JMAP_SERVERS', type: 'json', defaultValue: [] },
   jmapServerAutoPickByDomain: { envVar: 'JMAP_SERVER_AUTO_PICK_BY_DOMAIN', type: 'boolean', defaultValue: false },
   domainBranding: { envVar: 'DOMAIN_BRANDING', type: 'json', defaultValue: [] },
   autoSsoEnabled: { envVar: 'AUTO_SSO_ENABLED', type: 'boolean', defaultValue: false },
   cookieSameSite: { envVar: 'COOKIE_SAME_SITE', type: 'enum', defaultValue: 'lax', enumValues: ['lax', 'strict', 'none'] },
   allowedFrameAncestors: { envVar: 'ALLOWED_FRAME_ANCESTORS', type: 'string', defaultValue: '' },
+  // One DNS label (for example "plugins"). When set, privileged plugin frames
+  // load from <label>.<webmail host> instead of the webmail's own origin, so
+  // the webmail's scripts and a privileged plugin cannot reach into each
+  // other. That host name must reach this same server. Empty = off
+  // (lib/plugin-sandbox/frame-origin.ts).
+  pluginFrameSubdomain: { envVar: 'PLUGIN_FRAME_SUBDOMAIN', type: 'string', defaultValue: '' },
   parentOrigin: { envVar: 'NEXT_PUBLIC_PARENT_ORIGIN', type: 'string', defaultValue: '' },
   settingsSyncEnabled: { envVar: 'SETTINGS_SYNC_ENABLED', type: 'boolean', defaultValue: false },
+  // Guest scheduling in the calendar. Both serve pages to people without an
+  // account, so they stay off until an admin turns them on.
+  meetingPollsEnabled: { envVar: 'MEETING_POLLS_ENABLED', type: 'boolean', defaultValue: false },
+  bookingPagesEnabled: { envVar: 'BOOKING_PAGES_ENABLED', type: 'boolean', defaultValue: false },
   logFormat: { envVar: 'LOG_FORMAT', type: 'enum', defaultValue: 'text', enumValues: ['text', 'json'] },
   logLevel: { envVar: 'LOG_LEVEL', type: 'enum', defaultValue: 'info', enumValues: ['error', 'warn', 'info', 'debug'] },
   // Error reporting to a Sentry-protocol tracker (Bugsink, GlitchTip,
@@ -379,12 +541,20 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   errorReportingSampleRate: { envVar: 'ERROR_REPORTING_SAMPLE_RATE', type: 'string', defaultValue: '1' },
   errorReportingEnvironment: { envVar: 'ERROR_REPORTING_ENVIRONMENT', type: 'string', defaultValue: 'production' },
   sessionSecret: { envVar: 'SESSION_SECRET', fileEnvVar: 'SESSION_SECRET_FILE', fileKey: "sessionSecretFile", type: 'string', defaultValue: '' },
+  // Shared with a legacy-proxy's LOGIN_GRANT_SECRET: signs the login grant a
+  // server entry marked extraAccountOnly gets (#1687, lib/auth/extra-account.ts).
+  loginGrantSecret: { envVar: 'LOGIN_GRANT_SECRET', fileEnvVar: 'LOGIN_GRANT_SECRET_FILE', fileKey: 'loginGrantSecretFile', type: 'string', defaultValue: '' },
   extensionDirectoryUrl: { envVar: 'EXTENSION_DIRECTORY_URL', type: 'url', defaultValue: 'https://extensions.bulwarkmail.org' },
-  // Root keys (base64 raw Ed25519, comma-separated) a self-hosted extension
-  // directory signs its keyring with. The official directory's are built in
-  // (lib/admin/directory-keys.ts); with none known, marketplace bundles are
-  // installed without a signature check.
+  // Root keys a self-hosted extension directory signs its keyring with,
+  // comma-separated: base64 raw Ed25519, or mldsa65-ed25519:<base64> for a
+  // post-quantum root, which holds the directory to post-quantum signatures.
+  // The official directory's are built in (lib/admin/directory-keys.ts); with
+  // none known, marketplace bundles are installed without a signature check.
   extensionDirectoryRootKeys: { envVar: 'EXTENSION_DIRECTORY_ROOT_KEYS', type: 'string', defaultValue: '' },
+  // "Require post-quantum signatures": whether a self-hosted directory with
+  // only Ed25519 root keys is refused. 'auto' is off before 2030-01-01 and on
+  // from then (lib/admin/directory-keys.ts requirePostQuantumSignatures).
+  extensionDirectoryRequirePostQuantum: { envVar: 'EXTENSION_DIRECTORY_REQUIRE_POST_QUANTUM', type: 'enum', defaultValue: 'auto', enumValues: ['auto', 'on', 'off'] },
   // 'beta' also offers pre-release versions from the marketplace.
   extensionDirectoryChannel: { envVar: 'EXTENSION_DIRECTORY_CHANNEL', type: 'enum', defaultValue: 'stable', enumValues: ['stable', 'beta'] },
   // Connector links (connector.bulwarkmail.org): docs and the extension
@@ -398,7 +568,7 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   // Fail-closed "no third-party traffic" mode (#903): every built-in outside
   // host in lib/outgoing-hosts.ts is off (telemetry, version check, the
   // built-in push relay, the official extension directory, the connector,
-  // sender favicons, MyMemory, maps links, WKD) and plugins that declare
+  // sender favicons, maps links, WKD) and plugins that declare
   // network access don't run. Instance-wide on purpose. An env "on" can't be
   // switched off in the admin panel (lib/admin/third-party-mode.ts).
   noThirdPartyTraffic: { envVar: 'NO_THIRD_PARTY_TRAFFIC', type: 'boolean', defaultValue: false },
@@ -406,6 +576,14 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
   // sender's DNS record and an enforcing DMARC policy; on also requires a
   // valid Verified Mark or Common Mark Certificate, as Gmail and Apple Mail do.
   bimiRequireCertificate: { envVar: 'BIMI_REQUIRE_CERTIFICATE', type: 'boolean', defaultValue: false },
+  // Hostnames, comma-separated, whose Authentication-Results the sender check
+  // acts on besides the receiving Stalwart's (lib/trusted-authserv.ts): other
+  // JMAP servers, mailboxes behind legacy-proxy, a filtering gateway. Exact
+  // match, no wildcards. Empty = only the receiving Stalwart's (#1740).
+  trustedAuthservIds: { envVar: 'TRUSTED_AUTHSERV_IDS', type: 'string', defaultValue: '' },
+  // Show the spam score and AI verdict from the headers Stalwart writes below
+  // its own Received line. Off: a user of the same server can forge them (#2260).
+  stalwartSpamHeaders: { envVar: 'STALWART_SPAM_HEADERS', type: 'boolean', defaultValue: false },
   // WOPI document editing (#425). `wopiClientUrl` is the editor's base URL
   // (Collabora Online / OnlyOffice / EuroOffice, ...); discovery is fetched
   // from `<url>/hosting/discovery` unless the URL already carries a path.
@@ -425,7 +603,7 @@ export const CONFIG_ENV_MAP: Record<string, { envVar: string; fileEnvVar?: strin
 };
 
 /** Keys that should never be exposed to the client config endpoint */
-export const SENSITIVE_CONFIG_KEYS = new Set(['oauthClientSecret', 'sessionSecret']);
+export const SENSITIVE_CONFIG_KEYS = new Set(['oauthClientSecret', 'sessionSecret', 'loginGrantSecret']);
 
 /** Admin session cookie name */
 export const ADMIN_SESSION_COOKIE = 'admin_session';

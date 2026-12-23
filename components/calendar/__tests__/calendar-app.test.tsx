@@ -3,11 +3,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Calendar, CalendarEvent } from '@/lib/jmap/types';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { useAuthStore } from '@/stores/auth-store';
+import { readLocalSettingStamps } from '@/stores/settings-sync';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useToastStore } from '@/stores/toast-store';
 import { useTaskStore } from '@/stores/task-store';
 import { usePolicyStore } from '@/stores/policy-store';
 import { DEFAULT_ORGANISATION_POLICY } from '@/lib/admin/organisation-policy';
+import { useAccountStore } from '@/stores/account-store';
+import { savePendingWebcal } from '@/lib/protocol-handlers/session';
 
 // The whole calendar page, with the shell around it stubbed out and the
 // stores holding a fixed set of calendars and events.
@@ -29,7 +32,13 @@ vi.mock('@/components/plugins/app-top-banner-slot', () => ({ AppTopBannerSlot: (
 vi.mock('@/hooks/use-refresh-gesture', () => ({ useRefreshGesture: () => ({ indicator: null }) }));
 vi.mock('@/hooks/use-calendar-push-refresh', () => ({ useCalendarPushRefresh: () => {} }));
 vi.mock('@/hooks/use-account-principal-emails', () => ({ useAccountPrincipalEmails: () => [] }));
-vi.mock('../participant-availability', () => ({ ParticipantAvailability: () => null }));
+// One router for the whole page, so a test can see where it was sent.
+const router = vi.hoisted(() => ({ push: vi.fn(), back: vi.fn(), replace: vi.fn() }));
+vi.mock('@/i18n/navigation', () => ({
+  useRouter: () => router,
+  usePathname: () => '/en',
+  Link: ({ children }: { children: React.ReactNode }) => children,
+}));
 const config = vi.hoisted(() => ({ demoMode: false }));
 vi.mock('@/hooks/use-config', () => ({ useConfig: () => config }));
 const lite = vi.hoisted(() => ({ on: false }));
@@ -39,6 +48,7 @@ vi.mock('@/lib/lite', async (importOriginal) => ({
 }));
 
 import { CalendarApp } from '../calendar-app';
+import { PHONE_VIEW_KEY } from '../use-calendar-view-mode';
 import { useRegisteredCommandGroups } from '@/lib/command-registry';
 import { interceptLeave } from '@/lib/leave-guard';
 
@@ -116,8 +126,12 @@ function renderApp() {
 beforeEach(() => {
   media.mobile = false;
   media.desktop = true;
+  localStorage.removeItem(PHONE_VIEW_KEY);
   setUp();
 });
+
+// A phone opens on the view last picked on it; these tests leave it on one.
+const phoneLeftOn = (view: string) => localStorage.setItem(PHONE_VIEW_KEY, view);
 
 describe('CalendarApp keyboard shortcuts', () => {
   it('leaves Ctrl, Cmd and Alt combinations to the browser', () => {
@@ -204,6 +218,7 @@ describe('CalendarApp in the Tasks view', () => {
   it('creates a task with the phone create button', () => {
     media.mobile = true;
     media.desktop = false;
+    phoneLeftOn('tasks');
     renderApp();
     // The floating button, after the drawer's.
     fireEvent.click(screen.getAllByRole('button', { name: 'events.new_task' }).at(-1)!);
@@ -225,12 +240,12 @@ describe('CalendarApp recurring event editor', () => {
   it('goes back to the editor with the changes when the scope question is cancelled', async () => {
     renderApp();
     openEditorOn();
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Standup moved' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Standup moved' } });
     fireEvent.click(screen.getByRole('button', { name: 'form.save' }));
     const scope = await screen.findByRole('dialog', { name: 'edit_title' });
     fireEvent.click(within(scope).getByRole('button', { name: 'cancel' }));
     expect(screen.queryByRole('dialog', { name: 'edit_title' })).toBeNull();
-    expect(screen.getByPlaceholderText('form.title')).toHaveValue('Standup moved');
+    expect(screen.getByPlaceholderText('form.title_example')).toHaveValue('Standup moved');
     expect(store.updateEvent).not.toHaveBeenCalled();
   });
 });
@@ -239,17 +254,17 @@ describe('CalendarApp unsaved editor changes', () => {
   it('asks before Escape drops a typed title, and keeps it on Keep editing', async () => {
     renderApp();
     fireEvent.keyDown(document.body, { key: 'n', code: 'KeyN' });
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Lunch' } });
-    fireEvent.keyDown(screen.getByPlaceholderText('form.title'), { key: 'Escape' });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Lunch' } });
+    fireEvent.keyDown(screen.getByPlaceholderText('form.title_example'), { key: 'Escape' });
     const ask = await screen.findByRole('alertdialog', { name: 'discard.title' });
     fireEvent.click(within(ask).getByRole('button', { name: 'discard.keep' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(screen.getByPlaceholderText('form.title')).toHaveValue('Lunch');
+    expect(screen.getByPlaceholderText('form.title_example')).toHaveValue('Lunch');
 
     fireEvent.click(screen.getByText('form.cancel'));
     const again = await screen.findByRole('alertdialog', { name: 'discard.title' });
     fireEvent.click(within(again).getByRole('button', { name: 'discard.confirm' }));
-    await waitFor(() => expect(screen.queryByPlaceholderText('form.title')).toBeNull());
+    await waitFor(() => expect(screen.queryByPlaceholderText('form.title_example')).toBeNull());
   });
 
   it('opens the editor on n without typing the n into its title', async () => {
@@ -258,27 +273,27 @@ describe('CalendarApp unsaved editor changes', () => {
     document.body.dispatchEvent(press);
     // A key whose keydown is not cancelled goes on to type its character
     expect(press.defaultPrevented).toBe(true);
-    expect(await screen.findByPlaceholderText('form.title')).toHaveValue('');
+    expect(await screen.findByPlaceholderText('form.title_example')).toHaveValue('');
   });
 
   it('closes an untouched editor without asking', () => {
     renderApp();
     fireEvent.keyDown(document.body, { key: 'n', code: 'KeyN' });
     fireEvent.click(screen.getByText('form.cancel'));
-    expect(screen.queryByPlaceholderText('form.title')).toBeNull();
+    expect(screen.queryByPlaceholderText('form.title_example')).toBeNull();
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
   it('asks before a click on an empty slot replaces an editor with changes', async () => {
     renderApp();
     fireEvent.keyDown(document.body, { key: 'n', code: 'KeyN' });
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Lunch' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Lunch' } });
     // A single click on a slot opens the quick editor after the double-click window.
     fireEvent.click(slots()[3]);
     const ask = await screen.findByRole('alertdialog', { name: 'discard.title' }, { timeout: 2000 });
     fireEvent.click(within(ask).getByRole('button', { name: 'discard.keep' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(screen.getByPlaceholderText('form.title')).toHaveValue('Lunch');
+    expect(screen.getByPlaceholderText('form.title_example')).toHaveValue('Lunch');
   });
 
   it('asks before Cancel drops a changed task', async () => {
@@ -306,13 +321,13 @@ describe('CalendarApp unsaved editor changes', () => {
       expect(navigated).toHaveBeenCalledOnce();
       expect(screen.queryByRole('alertdialog')).toBeNull();
 
-      fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Lunch' } });
+      fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Lunch' } });
       act(() => { link.click(); });
       const ask = await screen.findByRole('alertdialog', { name: 'discard.title' });
       expect(navigated).toHaveBeenCalledOnce();
       fireEvent.click(within(ask).getByRole('button', { name: 'discard.keep' }));
       await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-      expect(screen.getByPlaceholderText('form.title')).toHaveValue('Lunch');
+      expect(screen.getByPlaceholderText('form.title_example')).toHaveValue('Lunch');
       expect(navigated).toHaveBeenCalledOnce();
 
       act(() => { link.click(); });
@@ -339,7 +354,7 @@ describe('CalendarApp browser Back with an editor open (R5)', () => {
     renderApp();
     await openEditorEntry();
     window.history.back();
-    await waitFor(() => expect(screen.queryByPlaceholderText('form.title')).toBeNull());
+    await waitFor(() => expect(screen.queryByPlaceholderText('form.title_example')).toBeNull());
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(backEntry()).toBeUndefined();
   });
@@ -347,19 +362,19 @@ describe('CalendarApp browser Back with an editor open (R5)', () => {
   it('asks before Back drops changes, and asks again after Keep editing', async () => {
     renderApp();
     await openEditorEntry();
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Lunch' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Lunch' } });
     window.history.back();
     const ask = await screen.findByRole('alertdialog', { name: 'discard.title' });
     fireEvent.click(within(ask).getByRole('button', { name: 'discard.keep' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(screen.getByPlaceholderText('form.title')).toHaveValue('Lunch');
+    expect(screen.getByPlaceholderText('form.title_example')).toHaveValue('Lunch');
     // The entry is back, so the next Back asks again
     expect(backEntry()).toBeTruthy();
 
     window.history.back();
     const again = await screen.findByRole('alertdialog', { name: 'discard.title' });
     fireEvent.click(within(again).getByRole('button', { name: 'discard.confirm' }));
-    await waitFor(() => expect(screen.queryByPlaceholderText('form.title')).toBeNull());
+    await waitFor(() => expect(screen.queryByPlaceholderText('form.title_example')).toBeNull());
     await waitFor(() => expect(backEntry()).toBeUndefined());
   });
 
@@ -545,6 +560,64 @@ describe('CalendarApp dragging', () => {
     await waitFor(() => expect(store.updateEvent).toHaveBeenCalledTimes(2));
     expect(store.updateEvent.mock.calls[1][2]).toMatchObject({ start: '2026-10-12T10:00:00', duration: 'PT1H' });
   });
+
+  // #1752: a drag of a meeting either goes out to its attendees or moves
+  // only the user's copy; both are asked first.
+  const person = (address: string, roles: Record<string, boolean>) => ({
+    '@type': 'Participant', email: address, calendarAddress: `mailto:${address}`, roles, participationStatus: 'accepted',
+  });
+  const meeting = (organizer: string, own: boolean) => makeEvent({
+    organizerCalendarAddress: `mailto:${organizer}`,
+    isOrigin: own,
+    participants: {
+      o: person(organizer, { owner: true }),
+      a: person('bob@example.org', { attendee: true }),
+    } as never,
+  });
+
+  it('asks the organizer before the move goes out to the attendees', async () => {
+    const event = meeting('me@example.com', true);
+    setUp([event], 'month');
+    renderApp();
+
+    dropOnMonthDay(/October 14, 2026/, event);
+    const ask = await screen.findByRole('alertdialog', { name: 'move_confirm_organizer_title' });
+    expect(within(ask).getByText('move_confirm_organizer_message')).toBeInTheDocument();
+    fireEvent.click(within(ask).getByRole('button', { name: 'cancel' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog', { name: 'move_confirm_organizer_title' })).toBeNull());
+    expect(store.updateEvent).not.toHaveBeenCalled();
+
+    dropOnMonthDay(/October 14, 2026/, event);
+    fireEvent.click(within(await screen.findByRole('alertdialog', { name: 'move_confirm_organizer_title' }))
+      .getByRole('button', { name: 'move_confirm_organizer_confirm' }));
+    await waitFor(() => expect(store.updateEvent).toHaveBeenCalledTimes(1));
+    expect(store.updateEvent.mock.calls[0][2]).toMatchObject({ start: '2026-10-14T10:00:00' });
+    expect(store.updateEvent.mock.calls[0][3]).toBe(true);
+  });
+
+  it('tells an attendee that only their copy moves', async () => {
+    const event = meeting('boss@example.org', false);
+    setUp([event], 'month');
+    renderApp();
+
+    dropOnMonthDay(/October 14, 2026/, event);
+    const ask = await screen.findByRole('alertdialog', { name: 'move_confirm_attendee_title' });
+    expect(within(ask).getByText('move_confirm_attendee_message')).toBeInTheDocument();
+    fireEvent.click(within(ask).getByRole('button', { name: 'move_confirm_attendee_confirm' }));
+    await waitFor(() => expect(store.updateEvent).toHaveBeenCalledTimes(1));
+    expect(store.updateEvent.mock.calls[0][3]).toBeUndefined();
+  });
+
+  it('says it in the scope question of a series, not in a second dialog', async () => {
+    const series = { ...meeting('me@example.com', true), recurrenceRules: weekly.recurrenceRules } as CalendarEvent;
+    setUp([series], 'month');
+    renderApp();
+
+    dropOnMonthDay(/October 14, 2026/, series);
+    const scope = await screen.findByRole('dialog', { name: 'edit_title' });
+    expect(within(scope).getByText('move_confirm_organizer_message')).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog', { name: 'move_confirm_organizer_title' })).toBeNull();
+  });
 });
 
 describe('CalendarApp task feedback', () => {
@@ -610,6 +683,8 @@ describe('CalendarApp quick editor', () => {
     fireEvent.click(save);
     await waitFor(() => expect(store.createEvent).toHaveBeenCalledTimes(1));
     expect(store.createEvent.mock.calls[0][1]).toMatchObject({ title: '', showWithoutTime: false });
+    // A timed event blocks its time (#1684).
+    expect(store.createEvent.mock.calls[0][1].freeBusyStatus).toBe('busy');
   });
 });
 
@@ -627,6 +702,8 @@ describe('CalendarApp creating in the month view', () => {
     expect(store.createEvent.mock.calls[0][1]).toMatchObject({
       title: 'Holiday', start: '2026-10-15T00:00:00', duration: 'P1D', showWithoutTime: true,
     });
+    // An all-day event starts as free, as in the full editor (#1684).
+    expect(store.createEvent.mock.calls[0][1].freeBusyStatus).toBe('free');
   });
 
   // Usability report 2026-11-04: a drag over the month's days did nothing.
@@ -672,12 +749,9 @@ describe('CalendarApp creating in the month view', () => {
     fireEvent.pointerUp(thursday, { ...mouse, clientX: 450, clientY: 80 });
     const quick = await screen.findByRole('dialog', { name: 'quick_create.aria_label' });
     fireEvent.click(within(quick).getByRole('button', { name: 'quick_create.more_options' }));
-    const dates = await waitFor(() => {
-      const found = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="date"]')).map((input) => input.value);
-      expect(found.length).toBeGreaterThan(1);
-      return found;
-    });
-    expect(dates.slice(0, 2)).toEqual(['2026-10-15', '2026-10-16']);
+    const editor = within(await screen.findByRole('dialog', { name: 'events.create' }));
+    expect(editor.getByLabelText('form.start_date')).toHaveValue('10/15/2026');
+    expect(editor.getByLabelText('form.end_date')).toHaveValue('10/16/2026');
   });
 
   it('offers no new event in the month view without a calendar that can take one', () => {
@@ -693,15 +767,57 @@ describe('CalendarApp creating in the month view', () => {
     expect(day.closest('[role="grid"]')!.getAttribute('aria-multiselectable')).toBeNull();
   });
 
-  it('opens the day on a phone tap instead', () => {
+  // The synced view is the one the user picks; a look at one day from the
+  // phone's month view must not move the other devices to Day (#1953).
+  it('opens the day on a phone tap instead, without taking it as a view picked', () => {
     media.mobile = true;
     media.desktop = false;
+    phoneLeftOn('month');
     setUp([], 'month');
+    const before = readLocalSettingStamps().calendarView;
     renderApp();
-    const day = monthCell(/October 15, 2026/)!;
-    fireEvent.click(day);
+    fireEvent.click(monthCell(/October 15, 2026/)!);
     expect(screen.queryByRole('dialog', { name: 'quick_create.aria_label' })).toBeNull();
     expect(useCalendarStore.getState().viewMode).toBe('day');
+    expect(readLocalSettingStamps().calendarView).toBe(before);
+  });
+});
+
+describe('CalendarApp on a phone', () => {
+  it('opens on the week strip and the list, whatever view the desktop keeps', async () => {
+    media.mobile = true;
+    media.desktop = false;
+    setUp([makeEvent()], 'month');
+    const before = readLocalSettingStamps().calendarView;
+    renderApp();
+    expect(useCalendarStore.getState().viewMode).toBe('agenda');
+    expect(await screen.findByTestId('phone-week-strip')).toBeInTheDocument();
+    // A look, not a pick: the desktop's view and the synced choice stay.
+    expect(readLocalSettingStamps().calendarView).toBe(before);
+  });
+
+  it('keeps a view picked in the title menu for this phone only', async () => {
+    media.mobile = true;
+    media.desktop = false;
+    setUp([], 'week');
+    const before = readLocalSettingStamps().calendarView;
+    renderApp();
+    fireEvent.click(screen.getByTestId('calendar-title-menu'));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: 'views.month' }));
+    expect(useCalendarStore.getState().viewMode).toBe('month');
+    expect(localStorage.getItem(PHONE_VIEW_KEY)).toBe('month');
+    expect(readLocalSettingStamps().calendarView).toBe(before);
+  });
+
+  it('pages the agenda by the week of its strip', () => {
+    media.mobile = true;
+    media.desktop = false;
+    setUp([makeEvent()], 'agenda');
+    renderApp();
+    const start = useCalendarStore.getState().selectedDate;
+    fireEvent.keyDown(document.body, { key: 'ArrowRight', code: 'ArrowRight' });
+    const moved = useCalendarStore.getState().selectedDate;
+    expect(Math.round((moved.getTime() - start.getTime()) / 86_400_000)).toBe(7);
   });
 });
 
@@ -744,7 +860,22 @@ describe('CalendarApp event menu', () => {
     renderApp();
     fireEvent.contextMenu(screen.getAllByRole('button', { name: /Standup/ })[0], { clientX: 50, clientY: 50 });
     fireEvent.click(await screen.findByRole('menuitem', { name: 'events.edit' }));
-    expect(await screen.findByPlaceholderText('form.title')).toHaveValue('Standup');
+    expect(await screen.findByPlaceholderText('form.title_example')).toHaveValue('Standup');
+  });
+
+  it('keeps the event info popup open when copying title from the three-dot menu', async () => {
+    renderApp();
+    const card = screen.getAllByRole('button', { name: /Standup/ })[0];
+    fireEvent.click(card);
+    const popup = await screen.findByRole('dialog', { name: 'Standup' });
+    const moreButton = within(popup).getByRole('button', { name: 'toolbar.more' });
+    fireEvent.click(moreButton);
+
+    const copyTitle = await screen.findByRole('menuitem', { name: 'events.copy_title' });
+    fireEvent.click(copyTitle);
+
+    expect(screen.queryByRole('menuitem', { name: 'events.copy_title' })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Standup' })).toBeInTheDocument();
   });
 });
 
@@ -806,9 +937,13 @@ describe('CalendarApp control names', () => {
     renderApp();
     fireEvent.keyDown(document.body, { key: 'n', code: 'KeyN' });
     expect(screen.getByRole('button', { name: 'close' })).toBeInTheDocument();
-    expect(screen.getByLabelText('tasks.due_date')).toHaveAttribute('type', 'date');
+    expect(screen.getByLabelText('tasks.due_date').tagName).toBe('INPUT');
     expect(screen.getByLabelText('tasks.priority').tagName).toBe('SELECT');
     expect(screen.getByLabelText('tasks.quick_add_placeholder')).toBeInTheDocument();
+    // Toasts stand beside the panel, or above its buttons (pim-p2-19).
+    const save = screen.getByRole('button', { name: 'tasks.save' });
+    expect(save.closest('[data-end-sheet]')).not.toBeNull();
+    expect(save.closest('[data-toast-avoid="bottom"]')).not.toBeNull();
   });
 
   it('reads an all-day event as all day, not as midnight to 23:00', () => {
@@ -868,6 +1003,37 @@ describe('CalendarApp long names', () => {
   });
 });
 
+// #1731: a shared calendar the user hasn't subscribed to leaves the sidebar
+// and the grid while they hide unsubscribed ones.
+describe('CalendarApp unsubscribed shared calendars', () => {
+  const room = {
+    ...calendars[0], id: 'owner:room', originalId: 'room', accountId: 'owner', accountName: 'Owner',
+    name: 'Room 2', isDefault: false, isShared: true, isSubscribed: false,
+  } as Calendar;
+  const offsite = makeEvent({ id: 'e2', uid: 'u2', title: 'Room booking', calendarIds: { 'owner:room': true } });
+
+  function showRoom(hide: boolean) {
+    setUp([makeEvent(), offsite]);
+    useCalendarStore.setState({ calendars: [...calendars, room], selectedCalendarIds: ['cal', 'owner:room'] } as never);
+    useSettingsStore.setState({ hideUnsubscribedCalendars: hide } as never);
+    renderApp();
+  }
+  const listed = () => screen.getAllByTestId('calendar-item').map((el) => el.textContent ?? '');
+
+  it('lists it and its events while the setting is off', () => {
+    showRoom(false);
+    expect(listed().some((text) => text.includes('Room 2'))).toBe(true);
+    expect(screen.getAllByText('Room booking').length).toBeGreaterThan(0);
+  });
+
+  it('leaves it and its events out while the setting is on', () => {
+    showRoom(true);
+    expect(listed().some((text) => text.includes('Room 2'))).toBe(false);
+    expect(screen.queryByText('Room booking')).toBeNull();
+    expect(screen.getAllByText('Standup').length).toBeGreaterThan(0);
+  });
+});
+
 describe('CalendarApp after saving', () => {
   it('brings a new event into view when it starts outside the hours shown', async () => {
     useSettingsStore.setState({ calendarLimitHours: true, calendarDayStartHour: 8, calendarDayEndHour: 18 } as never);
@@ -875,8 +1041,8 @@ describe('CalendarApp after saving', () => {
       renderApp();
       expect(screen.queryAllByRole('button', { name: /01:00$/ })).toHaveLength(0);
       fireEvent.keyDown(document.body, { key: 'n', code: 'KeyN' });
-      fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Night train' } });
-      fireEvent.change(document.querySelector('input[type="time"]')!, { target: { value: '01:00' } });
+      fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Night train' } });
+      fireEvent.change(screen.getByLabelText('form.start_time'), { target: { value: '01:00' } });
       fireEvent.click(screen.getByRole('button', { name: 'form.save' }));
       await waitFor(() => expect(store.createEvent).toHaveBeenCalled());
       await waitFor(() => expect(screen.getAllByRole('button', { name: /01:00$/ }).length).toBeGreaterThan(0));
@@ -927,10 +1093,36 @@ describe('CalendarApp day view tasks', () => {
       useSettingsStore.setState({ showTasksOnCalendar: false } as never);
     }
   });
+
+  // A task-only list is never among the selected calendars: its tasks follow
+  // the task list tick instead.
+  it.each([
+    [[], true],
+    [['todo'], false],
+  ])('draws the tasks of a task-only list by its task list tick (hidden: %j)', async (hiddenTaskListIds, shown) => {
+    setUp([], 'day');
+    const todo = { ...calendars[0], id: 'todo', name: 'To-do', isTasksOnly: true, isDefault: false };
+    const task = { id: 't2', '@type': 'Task', title: 'Water plants', calendarIds: { todo: true }, progress: 'needs-action', priority: 0, due: '2026-10-12', showWithoutTime: true } as never;
+    useCalendarStore.setState({ calendars: [...calendars, todo], hiddenTaskListIds } as never);
+    useSettingsStore.setState({ showTasksOnCalendar: true } as never);
+    useTaskStore.setState({ tasks: [task] } as never);
+    client.getCalendarTasks.mockResolvedValue([task]);
+    try {
+      renderApp();
+      if (shown) {
+        await waitFor(() => expect(document.querySelector('[data-calendar-task="t2"]')).not.toBeNull());
+      } else {
+        expect(document.querySelector('[data-calendar-task="t2"]')).toBeNull();
+      }
+    } finally {
+      useSettingsStore.setState({ showTasksOnCalendar: false } as never);
+      useCalendarStore.setState({ hiddenTaskListIds: [] } as never);
+    }
+  });
 });
 
 describe('CalendarApp company calendars on a phone', () => {
-  it('lists them in the toolbar\'s calendar list, where hiding one is the synced choice', async () => {
+  it('lists them in the drawer\'s calendar list, where hiding one is the synced choice', async () => {
     media.mobile = true;
     media.desktop = false;
     const policy = usePolicyStore.getState().policy;
@@ -938,10 +1130,10 @@ describe('CalendarApp company calendars on a phone', () => {
     useSettingsStore.setState({ hiddenCompanyCalendars: [] } as never);
     try {
       renderApp();
-      // The toolbar's list (the sidebar heading has the same words).
-      fireEvent.click(document.querySelector<HTMLElement>('button[aria-label="my_calendars"]')!);
-      const list = (await screen.findByRole('heading', { name: 'my_calendars' })).parentElement!;
-      fireEvent.click(within(list).getByRole('button', { name: 'Holidays' }));
+      // The drawer the menu opens lists every calendar, the company's too.
+      fireEvent.click(screen.getByRole('button', { name: 'nav_open_menu' }));
+      const drawer = screen.getByTestId('calendar-sidebar-drawer');
+      fireEvent.click(await within(drawer).findByRole('checkbox', { name: /Holidays/ }));
       expect(useSettingsStore.getState().hiddenCompanyCalendars).toEqual(['hol']);
     } finally {
       usePolicyStore.setState({ policy });
@@ -1001,5 +1193,66 @@ describe('CalendarApp sidebar drawer', () => {
     fireEvent.click(scrim);
     expect(drawer()).toHaveAttribute('inert');
     expect(document.activeElement).toBe(menu());
+  });
+});
+
+// Two zones that change their clocks on different nights: a machine set to
+// one of them reads the other's two grid hours as two hours of its own.
+it.each([
+  ['Europe/Berlin', 29],
+  ['America/New_York', 8],
+])('uses the selected grid hours in the display zone when saving a quick event (%s)', async (zone, day) => {
+  const { timeZone, defaultEventLength, calendarLimitHours } = useSettingsStore.getState();
+  useSettingsStore.setState({ timeZone: zone, defaultEventLength: 120, calendarLimitHours: false });
+  useCalendarStore.setState({ selectedDate: new Date(2026, 2, day), viewMode: 'day' });
+  store.createEvent.mockClear();
+  const app = renderApp();
+  const date = `2026-03-${String(day).padStart(2, '0')}`;
+  try {
+    const column = document.querySelector(`[data-time-column="${date}"]`)!;
+    fireEvent.doubleClick(column.querySelectorAll('[data-slot]')[1]);
+    const quick = await screen.findByRole('dialog', { name: 'quick_create.aria_label' });
+    fireEvent.click(within(quick).getByRole('button', { name: 'form.save' }));
+    await waitFor(() => expect(store.createEvent).toHaveBeenCalledOnce());
+    expect(store.createEvent.mock.calls[0][1]).toMatchObject({
+      start: `${date}T01:00:00`, timeZone: zone, duration: 'PT1H',
+    });
+  } finally {
+    app.unmount();
+    useSettingsStore.setState({ timeZone, defaultEventLength, calendarLimitHours });
+  }
+});
+
+describe('a webcal link opened on an account without calendars', () => {
+  it('offers the logins that have calendars instead of going back to mail', async () => {
+    const withCalendars = { ...client, supportsCalendars: () => true };
+    const auth = useAuthStore.getState();
+    const accounts = useAccountStore.getState().accounts;
+    useAuthStore.setState({
+      client: { ...client, supportsCalendars: () => false } as never,
+      getAllConnectedClients: () => new Map([['work', withCalendars], ['home', withCalendars]]) as never,
+    });
+    useAccountStore.setState({
+      accounts: [
+        { id: 'acc', isConnected: true }, { id: 'work', isConnected: true }, { id: 'home', isConnected: true },
+      ] as never,
+    });
+    useCalendarStore.setState({ supportsCalendar: false, calendars: [] } as never);
+    savePendingWebcal({
+      originalUrl: 'webcal://example.com/team.ics',
+      subscriptionUrl: 'https://example.com/team.ics',
+      suggestedName: 'Team',
+    });
+    router.push.mockClear();
+    const app = renderApp();
+    try {
+      const picker = await screen.findByRole('dialog', { name: 'select_account_title' });
+      expect(picker.querySelectorAll('[data-account-option]')).toHaveLength(2);
+      expect(router.push).not.toHaveBeenCalledWith('/');
+    } finally {
+      app.unmount();
+      useAuthStore.setState({ client: auth.client, getAllConnectedClients: auth.getAllConnectedClients });
+      useAccountStore.setState({ accounts });
+    }
   });
 });

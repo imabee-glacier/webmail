@@ -4,7 +4,7 @@
  * retention). Stalwart Enterprise only, and only when the admin sets
  * `archiveDeletedItemsFor` (DataRetention). Nothing here could be tried on a
  * server yet (no test server has a license): the shapes come from the
- * Stalwart source, 0.16.23 and 1.0 alike.
+ * Stalwart source.
  *
  * - x:ArchivedItem/query, /get, /set: crates/jmap/src/registry/mapping/archived_item.rs.
  *   A user without the Impersonate permission only ever sees the items of
@@ -49,7 +49,8 @@
  *   and does no harm.
  */
 
-import { jmapErrorType } from '@/lib/jmap/jmap-error';
+import { jmapErrorType } from '@/lib/jmap/core/errors';
+import { errorMessage } from '@/lib/error-message';
 
 export const STALWART_CAPABILITY = 'urn:stalwart:jmap';
 export const ARCHIVED_ITEM_USING = ['urn:ietf:params:jmap:core', STALWART_CAPABILITY];
@@ -305,7 +306,7 @@ export function readRestoreResults(
 export function classifyArchiveError(error: unknown): 'unsupported' | 'error' {
   const type = jmapErrorType(error);
   if (type === 'forbidden' || type === 'unknownMethod' || type === 'unknownCapability' || type === 'accountNotFound') return 'unsupported';
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   if (/unknownCapability|unknownMethod/.test(message)) return 'unsupported';
   return 'error';
 }

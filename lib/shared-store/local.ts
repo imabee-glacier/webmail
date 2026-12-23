@@ -2,7 +2,28 @@ import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { appendFile, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { LOCK_SUFFIX, withFileLock, type HeldLock } from './file-lock';
 import { assertDocId, assertKey, assertName, toBuffer, versionOf } from './keys';
+
+/**
+ * rename() over an existing file. On Windows it fails with EPERM, EACCES or
+ * EBUSY while another handle has the target open (a read of the same file,
+ * the virus scanner, the search indexer): the admin's change then failed with
+ * a 500. Those clear within milliseconds, so try again a few times.
+ */
+export async function renameOver(from: string, to: string, attempts = 6): Promise<void> {
+  for (let i = 0; ; i++) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (i >= attempts - 1 || (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 20 * 2 ** i));
+    }
+  }
+}
+import { StoreUnavailableError } from './types';
 import type {
   AppendLog,
   CollectionOptions,
@@ -34,7 +55,11 @@ import type {
 interface LocalState {
   kv: Map<string, { value: string; expiresAt: number }>;
   kvSets: number;
+  /** No kv entry expires before this (a lower bound), so a full map needn't be scanned before then. */
+  kvNextExpiry: number;
   counters: Map<string, { count: number; resetAt: number }>;
+  /** The same for counters. */
+  counterNextExpiry: number;
   queues: Map<string, Promise<unknown>>;
   pruned: Map<string, number>;
   leases: Map<string, { holder: string; expiresAt: number }>;
@@ -43,7 +68,17 @@ interface LocalState {
 }
 
 const STATE_KEY = Symbol.for('bulwark.sharedStore.local');
+/**
+ * At most this many counters and kv entries are held. Expired ones are
+ * dropped to make room; a live one never is, so a flood of new keys can't
+ * make the store forget a limit that was reached (the admin sign-in ceiling
+ * across all clients, say). With no room left, a new counter is refused,
+ * which its caller reads as "limit reached", and a new kv entry fails with
+ * StoreUnavailableError, which callers already treat as "can't be done right
+ * now". Both make room again as entries expire.
+ */
 const MAX_COUNTERS = 50_000;
+const MAX_KV_ENTRIES = 50_000;
 
 function state(): LocalState {
   const g = globalThis as typeof globalThis & { [STATE_KEY]?: LocalState };
@@ -51,7 +86,9 @@ function state(): LocalState {
     g[STATE_KEY] = {
       kv: new Map(),
       kvSets: 0,
+      kvNextExpiry: Infinity,
       counters: new Map(),
+      counterNextExpiry: Infinity,
       queues: new Map(),
       pruned: new Map(),
       leases: new Map(),
@@ -74,6 +111,17 @@ export function serializeLocal<T>(key: string, task: () => Promise<T>): Promise<
   return run;
 }
 
+/**
+ * Read, change and write `file` with nothing else writing it meanwhile: other
+ * tasks for it in this process queue (serializeLocal), another process on the
+ * same volume waits for the lock (see file-lock.ts). Call `lock.check()` right
+ * before the write.
+ */
+export function withLocalFileLock<T>(file: string, task: (lock: HeldLock) => Promise<T>): Promise<T> {
+  const resolved = path.resolve(file);
+  return serializeLocal(`doc\0${resolved}`, () => withFileLock(resolved, task));
+}
+
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 }
@@ -90,15 +138,32 @@ function kvLive(key: string, now = Date.now()): { value: string; expiresAt: numb
   return entry;
 }
 
+/** Drop the expired kv entries; returns the earliest expiry left. */
+function kvDropExpired(now: number): number {
+  let next = Infinity;
+  for (const [key, entry] of state().kv) {
+    if (entry.expiresAt <= now) state().kv.delete(key);
+    else if (entry.expiresAt < next) next = entry.expiresAt;
+  }
+  return next;
+}
+
 function kvSweep(): void {
   const s = state();
   if (++s.kvSets % 1000 !== 0) return;
-  const now = Date.now();
-  for (const [key, entry] of s.kv) if (entry.expiresAt <= now) s.kv.delete(key);
+  s.kvNextExpiry = kvDropExpired(Date.now());
 }
 
 function kvWrite(key: string, value: string, ttlMs: number | undefined): void {
-  state().kv.set(key, { value, expiresAt: ttlMs && ttlMs > 0 ? Date.now() + ttlMs : Infinity });
+  const s = state();
+  const now = Date.now();
+  if (!s.kv.has(key) && s.kv.size >= MAX_KV_ENTRIES) {
+    if (now >= s.kvNextExpiry) s.kvNextExpiry = kvDropExpired(now);
+    if (s.kv.size >= MAX_KV_ENTRIES) throw new StoreUnavailableError('The local store is full');
+  }
+  const expiresAt = ttlMs && ttlMs > 0 ? now + ttlMs : Infinity;
+  s.kv.set(key, { value, expiresAt });
+  if (expiresAt < s.kvNextExpiry) s.kvNextExpiry = expiresAt;
   kvSweep();
 }
 
@@ -144,17 +209,32 @@ function counterLive(key: string, now: number): { count: number; resetAt: number
   return entry;
 }
 
-function counterPrune(now: number): void {
-  const counters = state().counters;
-  if (counters.size < MAX_COUNTERS) return;
-  for (const [key, entry] of counters) if (entry.resetAt <= now) counters.delete(key);
-  // Still full of live windows: drop the oldest.
-  while (counters.size >= MAX_COUNTERS) {
-    const oldest = counters.keys().next().value;
-    if (oldest === undefined) break;
-    counters.delete(oldest);
+/**
+ * Whether `newKeys` more counters fit, after dropping expired ones. Live
+ * counters are never dropped (see MAX_COUNTERS).
+ */
+function counterRoom(newKeys: number, now: number): boolean {
+  const s = state();
+  if (s.counters.size + newKeys <= MAX_COUNTERS) return true;
+  // Nothing has expired yet: skip the scan, so a full store costs nothing per request.
+  if (now < s.counterNextExpiry) return false;
+  let next = Infinity;
+  for (const [key, entry] of s.counters) {
+    if (entry.resetAt <= now) s.counters.delete(key);
+    else if (entry.resetAt < next) next = entry.resetAt;
   }
+  s.counterNextExpiry = next;
+  return s.counters.size + newKeys <= MAX_COUNTERS;
 }
+
+function counterSet(key: string, entry: { count: number; resetAt: number }): void {
+  const s = state();
+  s.counters.set(key, entry);
+  if (entry.resetAt < s.counterNextExpiry) s.counterNextExpiry = entry.resetAt;
+}
+
+/** A counter the store had no room for: more than any limit, never stored. */
+const NO_ROOM = Number.MAX_SAFE_INTEGER;
 
 const counters: CounterStore = {
   async reserve(limits: CounterLimit[], now = Date.now()): Promise<ReserveResult> {
@@ -171,12 +251,17 @@ const counters: CounterStore = {
         retryAfterMs = Math.max(retryAfterMs, entry.resetAt - now);
       }
     });
-    if (!ok) return { ok, retryAfterMs, counts: current.map((e) => e?.count ?? 0), resetAts: current.map((e) => e?.resetAt ?? 0) };
-    counterPrune(now);
+    const refused = () => ({ ok: false, retryAfterMs, counts: current.map((e) => e?.count ?? 0), resetAts: current.map((e) => e?.resetAt ?? 0) });
+    if (!ok) return refused();
+    const newKeys = new Set(limits.map((limit) => limit.key).filter((key) => !state().counters.has(key))).size;
+    if (newKeys > 0 && !counterRoom(newKeys, now)) {
+      retryAfterMs = Math.max(1, state().counterNextExpiry - now);
+      return refused();
+    }
     const after = limits.map((limit, i) => {
       const entry = current[i] ?? { count: 0, resetAt: now + limit.windowMs };
       entry.count++;
-      state().counters.set(limit.key, entry);
+      counterSet(limit.key, entry);
       return entry;
     });
     return { ok, retryAfterMs: 0, counts: after.map((e) => e.count), resetAts: after.map((e) => e.resetAt) };
@@ -192,10 +277,10 @@ const counters: CounterStore = {
   },
   async hit(key, windowMs, now = Date.now()) {
     assertKey(key);
-    counterPrune(now);
+    if (!state().counters.has(key) && !counterRoom(1, now)) return { count: NO_ROOM, resetAt: now + windowMs };
     const entry = counterLive(key, now) ?? { count: 0, resetAt: now + windowMs };
     entry.count++;
-    state().counters.set(key, entry);
+    counterSet(key, entry);
     return { count: entry.count, resetAt: entry.resetAt };
   },
   async get(key, now = Date.now()) {
@@ -242,7 +327,7 @@ export function localCollection(name: string, options: CollectionOptions): DocCo
     return { data, version: versionOf(data) };
   }
 
-  async function writeCurrent(file: string, data: Buffer): Promise<void> {
+  async function writeCurrent(file: string, data: Buffer, lock: HeldLock): Promise<void> {
     await mkdir(path.dirname(file), { recursive: true });
     const tmp = layout.tmpName ? layout.tmpName(file) : `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     if (layout.fsync) {
@@ -260,7 +345,8 @@ export function localCollection(name: string, options: CollectionOptions): DocCo
       await writeFile(tmp, data, layout.mode !== undefined ? { mode: layout.mode } : undefined);
     }
     try {
-      await rename(tmp, file);
+      await lock.check();
+      await renameOver(tmp, file);
     } catch (error) {
       await unlink(tmp).catch(() => {});
       throw error;
@@ -292,50 +378,64 @@ export function localCollection(name: string, options: CollectionOptions): DocCo
     }
   }
 
-  const queueKey = (file: string) => `doc\0${file}`;
-
   return {
     name,
     async get(id) {
       return readCurrent(fileFor(id));
     },
+    // Writes replace the file (a new inode); a hand edit changes its size or time.
+    ...(options.ttlMs ? {} : {
+      async stamp(id: string) {
+        try {
+          const info = await stat(fileFor(id), { bigint: true });
+          return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+        } catch (error) {
+          if (isMissing(error)) return null;
+          throw error;
+        }
+      },
+    }),
     async put(id, data, putOptions: PutOptions = {}): Promise<PutResult> {
       const file = fileFor(id);
       const bytes = toBuffer(data);
       await pruneExpired();
-      return serializeLocal(queueKey(file), async () => {
+      return withLocalFileLock(file, async (lock) => {
         if (putOptions.ifVersion !== undefined) {
           const current = await readCurrent(file);
           const matches = putOptions.ifVersion === null ? current === null : current?.version === putOptions.ifVersion;
           if (!matches) return { ok: false, current };
         }
-        await writeCurrent(file, bytes);
+        await writeCurrent(file, bytes, lock);
         return { ok: true, version: versionOf(bytes) };
       });
     },
     async update(id, fn) {
       const file = fileFor(id);
-      return serializeLocal(queueKey(file), async () => {
+      return withLocalFileLock(file, async (lock) => {
         const current = await readCurrent(file);
         const next = fn(current?.data ?? null);
         if (next === undefined) return { data: undefined, version: current?.version ?? null };
         if (next === null) {
-          if (current) await removeCurrent(file);
+          if (current) {
+            await lock.check();
+            await removeCurrent(file);
+          }
           return { data: null, version: null };
         }
         const bytes = toBuffer(next);
-        await writeCurrent(file, bytes);
+        await writeCurrent(file, bytes, lock);
         return { data: bytes, version: versionOf(bytes) };
       });
     },
     async delete(id, putOptions: PutOptions = {}) {
       const file = fileFor(id);
-      return serializeLocal(queueKey(file), async () => {
+      return withLocalFileLock(file, async (lock) => {
         if (putOptions.ifVersion !== undefined) {
           const current = await readCurrent(file);
           const matches = putOptions.ifVersion === null ? current === null : current?.version === putOptions.ifVersion;
           if (!matches) return false;
         }
+        await lock.check();
         await removeCurrent(file);
         return true;
       });
@@ -366,7 +466,7 @@ export function localCollection(name: string, options: CollectionOptions): DocCo
   };
 }
 
-/** Every regular file under `dir`, skipping temp files. */
+/** Every regular file under `dir`, skipping temp files and write locks. */
 async function walk(dir: string): Promise<string[]> {
   let entries;
   try {
@@ -378,7 +478,9 @@ async function walk(dir: string): Promise<string[]> {
   const files: string[] = [];
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) files.push(...(await walk(full)));
+    if (entry.isDirectory()) {
+      if (!entry.name.endsWith(LOCK_SUFFIX) && !entry.name.endsWith('.tmp')) files.push(...(await walk(full)));
+    }
     else if (entry.isFile() && !entry.name.endsWith('.tmp')) files.push(full);
   }
   return files;
@@ -409,7 +511,7 @@ export function localLog(name: string, options: LogOptions): AppendLog {
   return {
     async append(line) {
       const file = path.resolve(local.path());
-      await serializeLocal(`log\0${file}`, async () => {
+      await withLocalFileLock(file, async () => {
         await mkdir(path.dirname(file), { recursive: true });
         await appendFile(file, line.replace(/[\r\n]+/g, ' ') + '\n', 'utf-8');
         await rotateIfNeeded(file);
@@ -418,7 +520,7 @@ export function localLog(name: string, options: LogOptions): AppendLog {
     async appendMany(lines) {
       if (lines.length === 0) return;
       const file = path.resolve(local.path());
-      await serializeLocal(`log\0${file}`, async () => {
+      await withLocalFileLock(file, async () => {
         await mkdir(path.dirname(file), { recursive: true });
         await appendFile(file, lines.map((line) => line.replace(/[\r\n]+/g, ' ') + '\n').join(''), 'utf-8');
         await rotateIfNeeded(file);
@@ -426,7 +528,7 @@ export function localLog(name: string, options: LogOptions): AppendLog {
     },
     async clear() {
       const file = path.resolve(local.path());
-      await serializeLocal(`log\0${file}`, async () => {
+      await withLocalFileLock(file, async () => {
         await unlink(file).catch((error) => {
           if (!isMissing(error)) throw error;
         });

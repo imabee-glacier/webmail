@@ -63,6 +63,10 @@
       <string id="KeystoreEnabled_Explain">When disabled, nothing in the app can sign or decrypt with the certificates and smart cards in the operating system&apos;s store, and nobody is asked. This overrides the list of sites below. It also holds when plugins are turned off. Imported keys are not affected.</string>
       <string id="KeystoreAllowedOrigins">Sites that may use the system certificate store</string>
       <string id="KeystoreAllowedOrigins_Explain">The Bulwark servers, by https address, whose plugins may sign and decrypt with the certificates in the operating system&apos;s store, without the user being asked for each site. One per line.</string>
+      <string id="KeystoreUnwrapGrant">How long to remember permission to decrypt mail</string>
+      <string id="KeystoreUnwrapGrant_Explain">By default, permission expires after 15 minutes of inactivity. With Always allow, users can let a site decrypt mail with a particular certificate across screen locks and restarts. They can take back permission in Privacy &amp; security. Signing still asks every time.</string>
+      <string id="KeystoreUnwrapGrant_15m">Allow for 15 minutes</string>
+      <string id="KeystoreUnwrapGrant_always">Always allow</string>
       <string id="BrowserSignIn">Offer sign-in through the browser</string>
       <string id="BrowserSignIn_Explain">When enabled or not configured, the login page offers &quot;Sign in with your browser&quot;, so people can use their password manager, passkeys and your single sign-on there. When disabled, the button is gone and the app refuses the flow. The form in the app stays, unless the server only allows OAuth.</string>
       <string id="WipeOfflineData">Delete mail kept on the device</string>
@@ -79,6 +83,8 @@
       <string id="FilesFolderSyncEnabled_Explain">When enabled or not configured, people can keep a folder on the computer and a folder in Files the same, in both directions. When disabled, this is not offered and folders that sync now stop. The files in those folders stay where they are.</string>
       <string id="FilesDriveLetter">Drive letter for Files</string>
       <string id="FilesDriveLetter_Explain">Windows only. A letter from D to Z gives the Files drive that letter for every user, and they can&apos;t change it. Enter none to never give it a letter. When not configured, people choose under Settings, and there is no letter until they do. A value the app can&apos;t read counts as none.</string>
+      <string id="ComposeInNewWindow">Write messages in a new window</string>
+      <string id="ComposeInNewWindow_Explain">When enabled, every new message, reply, forward and draft opens in a window of its own instead of inside the main window. When disabled, they open inside the main window, and &quot;Open in new window&quot; still moves one out. Forced, the setting is locked. As a recommendation, it is the starting value of the setting under Settings, which people can change. When not configured, the setting is off until the user turns it on.</string>
     </stringTable>
     <presentationTable>
       <presentation id="InstanceUrl"><textBox refId="InstanceUrl_Value"><label>Address of the Bulwark server</label></textBox></presentation>
@@ -97,6 +103,7 @@
       <presentation id="AuthNegotiateDelegateAllowlist"><textBox refId="AuthNegotiateDelegateAllowlist_Value"><label>Servers</label></textBox></presentation>
       <presentation id="AutoSelectCertificateForUrls"><listBox refId="AutoSelectCertificateForUrls_Value">Rules</listBox></presentation>
       <presentation id="KeystoreAllowedOrigins"><listBox refId="KeystoreAllowedOrigins_Value">Addresses</listBox></presentation>
+      <presentation id="KeystoreUnwrapGrant"><dropdownList refId="KeystoreUnwrapGrant_Value" noSort="true" defaultItem="0">How long to remember permission to decrypt mail</dropdownList></presentation>
       <presentation id="WipeOfflineData"><textBox refId="WipeOfflineData_Value"><label>Wipe code</label></textBox></presentation>
       <presentation id="DeveloperToolsAvailability"><decimalTextBox refId="DeveloperToolsAvailability_Value" defaultValue="2">Value (0, 1 or 2)</decimalTextBox></presentation>
       <presentation id="FilesDriveLetter"><textBox refId="FilesDriveLetter_Value"><label>Drive letter</label></textBox></presentation>

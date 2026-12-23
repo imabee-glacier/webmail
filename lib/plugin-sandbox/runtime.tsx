@@ -27,12 +27,14 @@ import type {
   SlotInit,
   RegionalSnapshot,
 } from './protocol';
-import { themeSnapshotToCSS, type ThemeSnapshot } from './host-theme';
+import { BUNDLE_KEY_META, HOST_ORIGIN_META, TEST_HOST_MESSAGE } from './protocol';
+import { applyThemeAttributes, themeSnapshotToCSS, type ThemeSnapshot } from './host-theme';
 import { backgroundReactDom, backgroundUiKit } from './ui-kit/background-kit';
-import { initFloatingDropdownBridge, dispatchFloatingDropdownEvent } from './ui-kit/floating-dropdown-bridge';
+import { initFloatingDropdownBridge, dispatchFloatingDropdownEvent, dispatchFloatingMenuEvent, initKitLinkOpener } from './ui-kit/floating-dropdown-bridge';
 import { interpolate, lookup, textDirection, type LocaleTables } from './plugin-i18n';
-import { isFillableSlot, isInlineSlot, MAX_INLINE_SLOT_WIDTH } from './slot-layout';
+import { isFillableSlot, isInlineSlot, MAX_INLINE_SLOT_WIDTH, maxSlotHeight } from './slot-layout';
 import { frameEscapeListener } from './frame-escape';
+import { blockMediaSaving, NO_SAVE_MEDIA_IMPORTANT_CSS } from '../device-frame';
 import type {
   AppInfoView, AppSettingsView, HostFeaturesView, SettingsSearchResult, CalendarEventInput, CalendarEventView, CalendarView, ComposeInput, DraftInput, EmailForwardInput, EmailForwardResult, EmailReadView,
   EmailSummary, IdentityPatch, IdentityView, MailboxView, NotificationInput, SlotName, TaskInput,
@@ -41,22 +43,29 @@ import type {
 import { AddressBook, ContactCard } from '../jmap/types';
 import { withAssistantRuntime } from './assistant/runtime';
 import { DEFAULT_API_TIMEOUT_MS, NETWORK_API_TIMEOUT_MS } from './api-timeouts';
+import { apiErrorFromHost, apiTimeoutError } from './api-errors';
+import { thrownText } from '@/lib/error-message';
 import { EncryptionAtRestConfig, PublicKeyInput } from '@/stores/account-security-store';
+import { parseSharedJson, type PlainDataCache } from './plain-data';
+
+const plainDataCache: PlainDataCache = new Map();
 
 // ─── Module-scope state ──────────────────────────────────────
 
 interface PluginExports {
-  slots?: Record<string, { component: React.ComponentType<Record<string, unknown>>; shouldShow?: (ctx: unknown) => boolean; order?: number; fill?: boolean; startFolded?: boolean }>;
+  slots?: Record<string, { component: React.ComponentType<Record<string, unknown>>; shouldShow?: (ctx: unknown) => boolean; order?: number; fill?: boolean; startFolded?: boolean; placeholderHeight?: number }>;
   hooks?: Record<string, (...args: unknown[]) => unknown>;
   /**
    * Keyboard shortcut bindings. Each entry's `handler` is registered as a
    * hook named `shortcut:<id>` so the host's keydown dispatcher can fire it.
+   * The handler gets what the shortcut is about: { view, composerId } and,
+   * with email:read, { emailId, accountId, selection } (app-context.ts).
    */
   shortcuts?: Record<string, {
     keys: string;
     label: string;
     category?: string;
-    handler: () => void | Promise<void>;
+    handler: (context?: { view: string; emailId?: string; accountId?: string; selection?: { text: string }; composerId?: string }) => void | Promise<void>;
   }>;
   activate?: (api: unknown) => void | Promise<void> | { dispose: () => void };
   default?: unknown;
@@ -115,6 +124,8 @@ function applyLocale(locale: string, regional?: RegionalSnapshot): void {
       dateLocale: locale,
     };
   }
+  // The kit's date and time fields read these.
+  (globalThis as unknown as { __PLUGIN_REGIONAL__?: RegionalSnapshot }).__PLUGIN_REGIONAL__ = currentRegional;
   document.documentElement.lang = locale;
   // Slots sit inside an RTL page in Arabic, Hebrew and Persian; their own
   // document has to flip too.
@@ -151,6 +162,75 @@ function applySettings(next: Record<string, unknown>): void {
     try { listener(settingsState); } catch (err) { console.error('[plugin] settings listener failed', err); }
   }
 }
+/** The parts ui.confirm and ui.alert take. */
+interface DialogOptions {
+  title?: string;
+  message?: string;
+  confirmLabel?: string;
+  items?: string[];
+  detail?: string;
+  link?: { label?: string; url: string };
+  checkbox?: DialogCheckbox;
+}
+interface DialogCheckbox { label: string; checked?: boolean }
+
+/** What api.storage.onChange hands a listener. */
+export interface StorageChange { key: string; value: unknown; removed: boolean }
+type StorageSelector = string | { prefix: string } | null;
+const storageListeners = new Set<{ selector: StorageSelector; listener: (change: StorageChange) => void }>();
+
+function storageSelects(selector: StorageSelector, key: string): boolean {
+  if (selector === null) return true;
+  if (typeof selector === 'string') return selector === key;
+  return key.startsWith(selector.prefix);
+}
+
+function applyStorageChange(change: StorageChange): void {
+  for (const { selector, listener } of storageListeners) {
+    if (!storageSelects(selector, change.key)) continue;
+    try { listener(change); } catch (err) { console.error('[plugin] storage listener failed', err); }
+  }
+}
+
+/**
+ * api.storage.onChange(key, listener), onChange({ prefix }, listener) or
+ * onChange(listener) for every key. Returns an unsubscribe function.
+ */
+function onStorageChange(first: unknown, second?: unknown): () => void {
+  const listener = (typeof first === 'function' ? first : second) as ((change: StorageChange) => void) | undefined;
+  if (typeof listener !== 'function') throw new Error('storage.onChange: pass a listener function');
+  let selector: StorageSelector = null;
+  if (typeof first === 'string') selector = first;
+  else if (first && typeof first === 'object' && typeof (first as { prefix?: unknown }).prefix === 'string') {
+    selector = { prefix: (first as { prefix: string }).prefix };
+  } else if (typeof first !== 'function' && first !== null && first !== undefined) {
+    throw new Error('storage.onChange: the first argument is a key, { prefix } or the listener');
+  }
+  const entry = { selector, listener };
+  storageListeners.add(entry);
+  return () => { storageListeners.delete(entry); };
+}
+
+const configListeners = new Set<(config: Record<string, unknown>) => void>();
+let configWatched = false;
+
+/** api.config.onChange: tells the host once per frame that this frame listens. */
+function onConfigChange(listener: (config: Record<string, unknown>) => void): () => void {
+  if (typeof listener !== 'function') throw new Error('onConfigChange: pass a listener function');
+  configListeners.add(listener);
+  if (!configWatched) {
+    configWatched = true;
+    void callApi('plugin.watchConfig', []).catch(() => { configWatched = false; });
+  }
+  return () => { configListeners.delete(listener); };
+}
+
+function applyConfigChange(config: Record<string, unknown>): void {
+  for (const listener of configListeners) {
+    try { listener(config); } catch (err) { console.error('[plugin] config listener failed', err); }
+  }
+}
+
 // What api.host.features says: one object for the iframe's lifetime,
 // updated in place on 'host-change' like the settings.
 // noThirdPartyTraffic starts on, as the host's own mode does until it knows.
@@ -247,16 +327,27 @@ const ACTIVITY_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'touchstart', 
  */
 export const ACTIVITY_REPORT_MS = 15_000;
 
-let reportActivity: (() => void) | null = null;
+let reportActivity: ((what: null | 'acted') => void) | null = null;
 let lastActivityReport = -Infinity;
+let lastActedReport = -Infinity;
+/** A click or a key: the user acted in this frame, which lets the plugin open a full-screen panel on a phone (user-actions.ts). */
+const ACTED_EVENTS = new Set(['pointerdown', 'keydown']);
+/** At most one report of acting this often. */
+export const ACTED_REPORT_MS = 1000;
 
 function onUserInput(event: Event): void {
   // A plugin can dispatch events, but not trusted ones.
   if (!event.isTrusted || !reportActivity) return;
   const at = Date.now();
+  if (ACTED_EVENTS.has(event.type) && at - lastActedReport >= ACTED_REPORT_MS) {
+    lastActedReport = at;
+    lastActivityReport = at;
+    reportActivity('acted');
+    return;
+  }
   if (at - lastActivityReport < ACTIVITY_REPORT_MS) return;
   lastActivityReport = at;
-  reportActivity();
+  reportActivity(null);
 }
 
 /**
@@ -271,8 +362,8 @@ function openActivityPort(): MessagePort | null {
   if (typeof MessageChannel === 'undefined') return null;
   const channel = new MessageChannel();
   const post = channel.port1.postMessage.bind(channel.port1);
-  reportActivity = () => {
-    try { post(null); } catch { /* host gone */ }
+  reportActivity = (what) => {
+    try { post(what); } catch { /* host gone */ }
   };
   return channel.port2;
 }
@@ -295,6 +386,11 @@ function openActivityPort(): MessagePort | null {
  *    CSP's frame-ancestors also admits the portals the operator lets frame
  *    the mail UI (#1533), so the origin check on every message is what keeps
  *    a portal that frames this route directly from driving it.
+ *  - On the plugin origin (PLUGIN_FRAME_SUBDOMAIN, frame-origin.ts) the host
+ *    page is not served from this document's origin. The server then names
+ *    the webmail's origin in the document it writes (sandbox-document.ts),
+ *    from the host name of the request: a fact of the response, like the
+ *    script that reads it, and never a message or a part of the URL.
  *
  * Pinning the first sender instead (pre-fix) let any website window.open()
  * the route, post its own `init` before a real host could, and run its code
@@ -305,11 +401,31 @@ function resolveHost(): { window: Window; origin: string } | null {
   if (typeof window === 'undefined') return null;
   const parent = window.parent;
   if (!parent || parent === window) return null;
-  const origin = window.location.origin;
+  const origin = hostOriginOfDocument() ?? window.location.origin;
   // 'null' is what opaque URL origins (blob:, data:, file:) serialise to; an
   // attacker frame could match it, so it never counts as a host origin.
   if (!origin || origin === 'null') return null;
   return { window: parent, origin };
+}
+
+/** The webmail's origin as the server wrote it into a plugin-origin document. */
+function hostOriginOfDocument(): string | null {
+  if (typeof document === 'undefined') return null;
+  const value = document.querySelector(`meta[name="${HOST_ORIGIN_META}"]`)?.getAttribute('content');
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    // An origin and nothing else, over http(s).
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.origin !== value) return null;
+    // The scheme is this frame's own. The plugin host and its webmail always
+    // share one (frame-origin.ts), and the browser knows it for certain; the
+    // server, behind a TLS proxy that sends no X-Forwarded-Proto, takes an
+    // HTTPS webmail for plain HTTP, and every message from it would miss the
+    // origin pin.
+    return `${window.location.protocol}//${url.host}`;
+  } catch {
+    return null;
+  }
 }
 
 // ─── Theme replay ────────────────────────────────────────────
@@ -332,6 +448,8 @@ function applyHostTheme(theme: ThemeSnapshot): void {
   }
   styleEl.textContent = themeSnapshotToCSS(theme);
   document.documentElement.classList.toggle('dark', theme.dark);
+  // Large targets, layout and motion, which the kit follows.
+  applyThemeAttributes(document.documentElement, theme);
 }
 
 function uid(): string {
@@ -356,7 +474,7 @@ function callApi(method: string, args: unknown[], timeoutMs: number = DEFAULT_AP
         const entry = pendingApi.get(id);
         if (!entry) return;
         pendingApi.delete(id);
-        entry.reject(new Error(`API call ${method} timed out after ${Math.round(timeoutMs / 1000)}s`));
+        entry.reject(apiTimeoutError(method, timeoutMs));
       }, timeoutMs);
     }
   });
@@ -415,6 +533,42 @@ async function proxyFetch(credentialId: string, url: string, init: ProxyFetchIni
     proxyStreams.delete(streamId);
     throw err;
   }
+}
+
+// ─── api.http.eventSource ────────────────────────────────────
+
+interface EventSourceInit {
+  /** Sent with every connection, e.g. Authorization. */
+  headers?: Record<string, string>;
+  /** Each event the server sends; `type` is "message" when the server names none. */
+  onEvent: (event: { type: string; data: string; lastEventId: string }) => void;
+  /** The connection stands (again, after a reconnect). */
+  onOpen?: () => void;
+  /**
+   * The connection failed or the server ended it. `closed: false`: the host
+   * reconnects by itself. `closed: true`: it gave up (the server refused,
+   * `status` says how); subscribe anew, e.g. with a fresh token.
+   */
+  onError?: (error: { message: string; status?: number; closed: boolean }) => void;
+}
+const eventSources = new Map<string, EventSourceInit>();
+
+async function openEventSource(url: string, init: EventSourceInit): Promise<{ close: () => void }> {
+  if (!init || typeof init.onEvent !== 'function') throw new Error('onEvent must be a function');
+  const streamId = uid().replace(/[^a-z0-9]/g, '').slice(0, 24);
+  eventSources.set(streamId, init);
+  try {
+    await callApi('http.openEventStream', [url, { headers: init.headers, streamId }]);
+  } catch (err) {
+    eventSources.delete(streamId);
+    throw err;
+  }
+  return {
+    close: () => {
+      if (!eventSources.delete(streamId)) return;
+      void callApi('http.closeEventStream', [streamId]).catch(() => {});
+    },
+  };
 }
 
 function invokeHostCallback(callbackId: string, args: unknown[]): Promise<unknown> {
@@ -554,9 +708,42 @@ function buildCoreApi(manifest: PluginManifest) {
     },
     storage: {
       get: (key: string) => callApi('storage.get', [key]),
-      set: (key: string, value: unknown) => callApi('storage.set', [key, value]),
+      /**
+       * `{ sync: true }` keeps the key in the account's synced settings: it
+       * reaches every browser of the account, and later sets and removes of
+       * the key follow. At most 16 KB per plugin; past that the set throws
+       * "Synced plugin storage is full". Never put a secret here.
+       */
+      set: (key: string, value: unknown, options?: { sync?: boolean }) =>
+        callApi('storage.set', options === undefined ? [key, value] : [key, value, options]),
       remove: (key: string) => callApi('storage.remove', [key]),
       keys: () => callApi('storage.keys', []),
+      /**
+       * Called when a key changes, in every frame of the plugin and its
+       * background, also when another tab or (for synced keys) another
+       * browser of the account changed it: onChange('key', fn),
+       * onChange({ prefix: 'notes:' }, fn) or onChange(fn) for all keys. The
+       * listener gets { key, value, removed }; setting a key to the value it
+       * has is no change. Returns an unsubscribe function.
+       */
+      onChange: (keyOrListener: string | { prefix: string } | ((change: StorageChange) => void), listener?: (change: StorageChange) => void) =>
+        onStorageChange(keyOrListener, listener),
+    },
+    /**
+     * Translation through the service the administrator set up on this
+     * server. Needs `translate`. text() takes `text` or `html` (cut to text
+     * first), at most 5000 characters, and rejects with an error whose `code`
+     * says why: not_configured (no service: tell the user to ask their
+     * administrator), rate_limited, too_long, empty, timeout, failed.
+     * detect() guesses a language in the browser and sends nothing.
+     */
+    translate: {
+      text: (opts: { text?: string; html?: string; to: string; from?: string }) =>
+        callApi('translate.text', [opts], 30_000) as Promise<{ text: string; from: string | null; to: string }>,
+      languages: () =>
+        callApi('translate.languages', []) as Promise<{ available: boolean; provider: string | null; languages: string[] }>,
+      detect: (opts: { text?: string; html?: string }) =>
+        callApi('translate.detect', [opts]) as Promise<{ language: string | null }>,
     },
     user: {
       getAccounts: () => callApi('user.getAccounts', []),
@@ -590,6 +777,13 @@ function buildCoreApi(manifest: PluginManifest) {
       /** The IANA time zone the app shows times in (the user's setting, else the browser's). */
       getTimeZone: () => callApi('user.getTimeZone', []) as Promise<string>,
       logout: () => callApi('user.logout', []),
+      /**
+       * End the impersonation and sign back in to the account that started
+       * it; signs out when the server holds nothing to return to. Only in an
+       * impersonated session (the app-top-banner slot's `canReturn` says
+       * whether a return is waiting). Needs auth:impersonation-return.
+       */
+      returnToOwnAccount: () => callApi('user.returnToOwnAccount', []) as Promise<void>,
     },
     http: {
       // A Blob/File body is sent as a binary request; options.headers may then
@@ -598,6 +792,13 @@ function buildCoreApi(manifest: PluginManifest) {
       post: (path: string, body: Record<string, unknown> | Blob, options?: { headers?: Record<string, string> }) =>
         callApi('http.post', [path, body, options], NETWORK_API_TIMEOUT_MS),
       fetch: (url: string, init?: unknown) => callApi('http.fetch', [url, init], NETWORK_API_TIMEOUT_MS),
+      /**
+       * Subscribes to Server-Sent Events from one of the manifest's
+       * `httpOrigins` (permission `http:fetch`). The host holds the
+       * connection, reconnects by itself and closes it with this frame.
+       * Rejects as `fetch` does for an address the plugin may not reach.
+       */
+      eventSource: (url: string, init: EventSourceInit) => openEventSource(url, init),
     },
     // Safe keyword methods are available to untrusted plugins with the
     // matching email permission. Raw blob/submission methods remain restricted
@@ -642,13 +843,19 @@ function buildCoreApi(manifest: PluginManifest) {
       /** Upload bytes to the mail server (email:blob-write); pass the blob id to a composer's onAttach. */
       uploadBlob: (content: Uint8Array, name: string, type: string) =>
         callApi('jmap.uploadBlob', [content, name, type]) as Promise<{ blobId: string; size: number; type: string; }>,
-      /** Submit a fully-formed raw RFC822 message (already signed/encrypted). */
+      /**
+       * Submit a fully-formed raw RFC822 message (already signed/encrypted).
+       * Rejects with an error named SendUnconfirmedError (code
+       * 'send_unconfirmed') when the answer was lost and the message may have
+       * gone out: don't send it again. A second send of the same Message-ID
+       * is refused that way until the server shows the first didn't arrive.
+       */
       sendRaw: (
         rawBytes: ArrayBuffer | ArrayBufferView,
         identityId: string,
         opts?: { delayedUntil?: string; envelopeRecipients?: string[] },
       ) => callApi('jmap.sendRaw', [rawBytes, identityId, opts]),
-      /** Submit without putting in sent box a fully-formed raw RFC822 message (already signed/encrypted). */
+      /** Submit without putting in sent box a fully-formed raw RFC822 message (already signed/encrypted). Unconfirmed as with sendRaw. */
       submitRaw: (
         rawBytes: ArrayBuffer | ArrayBufferView,
         identityId: string,
@@ -791,22 +998,47 @@ function buildCoreApi(manifest: PluginManifest) {
     },
     ui: {
       /** Opens a host-rendered confirm dialog. Resolves to true on confirm, false otherwise.
-       *  No timeout - it waits for the user's choice. */
-      confirm: (opts: { title?: string; message?: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean }) =>
-        callApi('ui.confirm', [opts], 0) as Promise<boolean>,
-      /** Opens a host-rendered alert (one button). Resolves once dismissed. No timeout. */
-      alert: (opts: { title?: string; message?: string; confirmLabel?: string }) =>
-        callApi('ui.alert', [opts], 0) as Promise<void>,
+       *  No timeout - it waits for the user's choice.
+       *  `items` lists lines under the message (recipients, files), `detail` adds a
+       *  smaller paragraph, `link` ({ label?, url }, http or https) a link that opens
+       *  like ui.openExternalUrl while the dialog stays. With `checkbox`
+       *  ({ label, checked? }) it resolves to { confirmed, checked } instead. */
+      confirm: ((opts: DialogOptions & { cancelLabel?: string; danger?: boolean }) =>
+        callApi('ui.confirm', [opts], 0)) as {
+          (opts: DialogOptions & { cancelLabel?: string; danger?: boolean; checkbox: DialogCheckbox }): Promise<{ confirmed: boolean; checked: boolean }>;
+          (opts: DialogOptions & { cancelLabel?: string; danger?: boolean }): Promise<boolean>;
+        },
+      /** Opens a host-rendered alert (one button). Resolves once dismissed. No timeout.
+       *  Takes items, detail, link and checkbox as confirm does; with a checkbox it
+       *  resolves to { checked }. */
+      alert: ((opts: DialogOptions) => callApi('ui.alert', [opts], 0)) as {
+        (opts: DialogOptions & { checkbox: DialogCheckbox }): Promise<{ checked: boolean }>;
+        (opts: DialogOptions): Promise<void>;
+      },
       /** Opens a host-rendered prompt collecting one or more (optionally masked)
        *  fields. Resolves to a name→value map on submit, or null if cancelled.
-       *  No timeout. */
+       *  No timeout. `validate(values)` runs on submit before the dialog closes:
+       *  return (or resolve to) null when the values are fine, else a message the
+       *  dialog shows under the fields, or { [fieldName]: message }; the dialog
+       *  stays open for another try (a wrong passphrase). */
       prompt: (opts: {
         title?: string;
         message?: string;
         confirmLabel?: string;
         cancelLabel?: string;
         fields?: Array<{ name: string; label: string; type?: 'text' | 'password'; placeholder?: string; required?: boolean }>;
-      }) => callApi('ui.prompt', [opts], 0) as Promise<Record<string, string> | null>,
+        validate?: (values: Record<string, string>) => string | Record<string, string> | null | undefined | Promise<string | Record<string, string> | null | undefined>;
+      }) => {
+        if (typeof opts?.validate !== 'function') {
+          return callApi('ui.prompt', [opts], 0) as Promise<Record<string, string> | null>;
+        }
+        // The host runs the validator here, in this frame, as a handler of its own.
+        const handlerName = `__prompt-validate:${uid()}`;
+        const validate = opts.validate;
+        hookHandlers[handlerName] = (values: unknown) => validate((values ?? {}) as Record<string, string>);
+        return (callApi('ui.prompt', [{ ...opts, validate: handlerName }], 0) as Promise<Record<string, string> | null>)
+          .finally(() => { delete hookHandlers[handlerName]; });
+      },
       /** Opens one of this plugin's OWN slots (see the 'plugin-dialog'
        *  SlotName) inside a real, app-root, full-size dialog - unlike every
        *  other slot, which renders wherever it's placed in the page and is
@@ -827,11 +1059,52 @@ function buildCoreApi(manifest: PluginManifest) {
        *  height, and closes on Escape or a click outside (null). Hosts
        *  without it ignore the option.
        *
+       *  `anchor: 'frame'` draws the popover beside the frame that called
+       *  openDialog instead - at its end side (right in LTR, left in RTL),
+       *  its bottom lined up with the frame's bottom, inside the window. No
+       *  click needed, so it stands at the same place when opened by
+       *  keyboard or again after another dialog. Meant for a slot's own
+       *  flyout (a `navigation-rail-bottom` button); from the background
+       *  frame, which has no place, the dialog is centred. Any other value
+       *  is ignored (centred).
+       *
+       *  `anchor: { left, top, right, bottom }` names a spot inside the
+       *  calling frame, in its own CSS pixels, as a plain object (copy a
+       *  tile's getBoundingClientRect() into one: a DOMRect's sides are
+       *  getters and do not survive the message): the popover stands below
+       *  it (above when only that fits), over the page, the frame keeping
+       *  its size. Meant for a menu of a tile in a top banner. Clamped to
+       *  the frame; from the background frame, or without four numbers,
+       *  centred. Like `trigger` and `frame`, the place is measured when
+       *  the dialog opens; the popover does not follow the frame after.
+       *
        *  `fill: true` gives the dialog (or the popover) a fixed height, as
        *  tall as the window lets it be up to 640 px, and the plugin's root
        *  fills it, for a chat whose input stays at the bottom. */
-      openDialog: (opts: { title?: string; slot: string; extraProps?: Record<string, unknown>; width?: number; anchor?: 'trigger'; fill?: boolean }) =>
+      openDialog: (opts: { title?: string; slot: string; extraProps?: Record<string, unknown>; width?: number; anchor?: 'trigger' | 'frame' | { left: number; top: number; right: number; bottom: number }; fill?: boolean }) =>
         callApi('ui.openDialog', [opts], 0) as Promise<unknown>,
+      /** Shows one of this plugin's OWN slots ('plugin-notice' unless `slot`
+       *  names another) as a notice in the toasts' stack at the bottom end
+       *  corner: no backdrop, never takes the focus, the page stays usable.
+       *  Don't focus a field in it by script: in its first 2 s the host
+       *  gives the focus back to where the user had it.
+       *  The host draws a line with the plugin's name and a close button
+       *  over it; `title` is read out, not shown. `height` fixes the frame's
+       *  height in px (40-400) and the plugin's root fills it; without it the
+       *  frame takes its content's height, up to 400 px. On a short screen
+       *  the host gives each notice less, so all notices up fit, and what
+       *  doesn't fit scrolls. The frame gets
+       *  `extraProps` and `noticeId`, and may open a dialog (openDialog),
+       *  which stands above it. At most 3 per plugin: a fourth closes the
+       *  oldest. It stays until closeNotice, the user's close button, or the
+       *  frame that showed it going (show it from the background to keep it
+       *  while the plugin runs). Resolves to the notice's id. Needs
+       *  `ui:notices`. */
+      showNotice: (opts: { slot?: string; extraProps?: Record<string, unknown>; title?: string; height?: number }) =>
+        callApi('ui.showNotice', [opts]) as Promise<string>,
+      /** Closes one of this plugin's notices, from any of its frames; one
+       *  already closed is ignored. Needs `ui:notices`. */
+      closeNotice: (id: string) => callApi('ui.closeNotice', [id]) as Promise<void>,
       /** Re-runs the onRenderEmailBody hook for the open message (e.g. after a
        *  crypto plugin unlocks a key) so its body re-renders without a reload. */
       rerenderEmail: () => callApi('ui.rerenderEmail', []) as Promise<void>,
@@ -877,6 +1150,16 @@ function buildCoreApi(manifest: PluginManifest) {
       }>) =>
         callApi('ui.setActions', [surface, actions]) as Promise<void>,
       /**
+       * What one composer shows for one of your actions on a composer surface
+       * (composer-options-menu, composer-toolbar-actions, ...): `checked`,
+       * `pressed`, `label`, `description`, `disabled`, on top of what
+       * setActions declared, so Sign and Encrypt can be per draft. Pass
+       * `{ composerId }` alone to go back to the declared state. Dropped when
+       * the composer closes.
+       */
+      setActionState: (surface: string, actionId: string, state: { composerId: string; checked?: boolean; pressed?: boolean; label?: string; description?: string; disabled?: boolean }) =>
+        callApi('ui.setActionState', [surface, actionId, state]) as Promise<void>,
+      /**
        * Keyword filters for the message list, drawn as chips in the list
        * header of the folders they apply to. A chip the user turns on adds
        * its condition to the folder's query; replaces this plugin's earlier
@@ -888,9 +1171,35 @@ function buildCoreApi(manifest: PluginManifest) {
       }>) => callApi('ui.setListFilters', [filters]) as Promise<void>,
       /**
        * Ask every visible message row for its onEmailListItemRender badges
-       * again, e.g. after a task was created elsewhere. At most once a second.
+       * again, e.g. after a task was created elsewhere. At most once a second:
+       * calls within the second come together into one refresh after it.
        */
       refreshRowBadges: () => callApi('ui.refreshRowBadges', []) as Promise<void>,
+      /**
+       * Which of the slots in exports.slots this plugin offers now, e.g. by a
+       * setting: the host takes the others down and puts them back without
+       * a reload, and keeps the choice for the next page load. Call it at
+       * start and in onSettingsChange. null offers every declared slot.
+       */
+      setOfferedSlots: (slots: string[] | null) => callApi('ui.setOfferedSlots', [slots]) as Promise<void>,
+      /**
+       * Badges on message-list rows whose message has a keyword, declared
+       * once and drawn by the host without asking the plugin per row (as
+       * onEmailListItemRender does). Replaces this plugin's earlier ones; []
+       * removes them. Kept for the next page load. Needs ui:message-list.
+       */
+      setKeywordBadges: (badges: Array<{ keyword: string; label?: string; icon?: string; tone?: 'neutral' | 'info' | 'success' | 'warning' | 'danger'; title?: string }>) =>
+        callApi('ui.setKeywordBadges', [badges]) as Promise<void>,
+      /**
+       * This plugin's notices for one message in the reader, replacing what
+       * it showed there (also what onReaderNotices answered), e.g.
+       * "Translating…" and then the result. [] removes them. Needs
+       * ui:email-banner. See ReaderNotice for the fields.
+       */
+      setReaderNotices: (email: { id: string; accountId?: string } | string, notices: Array<{
+        id: string; tone?: 'neutral' | 'info' | 'success' | 'warning' | 'danger'; icon?: string; title?: string; text?: string;
+        actions?: Array<{ id: string; label: string; icon?: string; primary?: boolean }>; dismissible?: boolean; busy?: boolean;
+      }>) => callApi('ui.setReaderNotices', [email, notices]) as Promise<void>,
       /** Short labels and dots on calendar days. Replaces this plugin's earlier labels. */
       setDayLabels: (labels: Array<{ date: string; text?: string; title?: string; dot?: boolean }>) =>
         callApi('ui.setDayLabels', [labels]) as Promise<void>,
@@ -906,9 +1215,20 @@ function buildCoreApi(manifest: PluginManifest) {
         callApi('ui.registerPrintTheme', [theme]) as Promise<{ warnings: string[] }>,
       /** Removes one of this plugin's print styles; printouts that used it go back to Standard. */
       unregisterPrintTheme: (id: string) => callApi('ui.unregisterPrintTheme', [id]) as Promise<void>,
-      /** Full pages with a button in the navigation bar; the `app-page` slot renders them. */
-      setPages: (pages: Array<{ id: string; title: string; icon?: string }>) =>
+      /**
+       * Full pages with a button in the navigation bar; the `app-page` slot
+       * renders them. `badge` puts a count on a page's entry, drawn like the
+       * mail's unread count (0 or none: no mark). Declaring the pages again
+       * replaces them, counts included.
+       */
+      setPages: (pages: Array<{ id: string; title: string; icon?: string; badge?: number }>) =>
         callApi('ui.setPages', [pages]) as Promise<void>,
+      /**
+       * Changes the count on one of this plugin's pages (set with setPages)
+       * without declaring the pages again. null or 0 removes it.
+       */
+      setPageBadge: (pageId: string, badge: number | null) =>
+        callApi('ui.setPageBadge', [pageId, badge]) as Promise<void>,
       /**
        * Moves this tab to one of this plugin's own pages (set with setPages),
        * e.g. from a dialog's link to the record its page shows. `path` is
@@ -931,9 +1251,12 @@ function buildCoreApi(manifest: PluginManifest) {
       /**
        * Opens one of the user's tasks (an id from tasks.list) in Bulwark's
        * task editor, as a click on it in the calendar's task list does: for
-       * a plugin drawing the task view (calendar-task-view). Resolves to
-       * false when the calendar is not on screen or has not loaded the task.
-       * Needs ui:tasks or tasks:read; at most 20 a minute.
+       * a plugin drawing the task view (calendar-task-view). Where the
+       * calendar is not on screen, or has not loaded the task, the tab moves
+       * to the task view and the task opens there (webmails that say
+       * `openTaskAnywhere` in api.host.features; older ones resolve to false
+       * then). Resolves to false when the task view can't be opened or does
+       * not have the task. Needs ui:tasks or tasks:read; at most 20 a minute.
        */
       openTask: (taskId: string) => callApi('ui.openTask', [taskId]) as Promise<boolean>,
       /**
@@ -948,11 +1271,40 @@ function buildCoreApi(manifest: PluginManifest) {
       openEmail: (email: { id: string; accountId?: string }) =>
         callApi('ui.openEmail', [email]) as Promise<void>,
       /**
+       * Opens one of the user's calendar events (an id from calendar.getEvents),
+       * as a click on it in the calendar does: in place when the calendar is
+       * on screen, else the tab moves to the event. `accountId` names the
+       * JMAP account holding it (a shared calendar). Resolves to false when
+       * the app could not take it yet. Needs calendar:read; at most 10 a minute.
+       */
+      openEvent: (event: string | { id: string; accountId?: string }) =>
+        callApi('ui.openEvent', [event]) as Promise<boolean>,
+      /**
+       * Puts text on the clipboard and shows the app's "Copied" toast, for
+       * a Copy button: only right after the user clicked or pressed a key
+       * (rejects otherwise). Resolves to false when the browser refused (the
+       * toast says so). At most 100,000 characters, 20 a minute.
+       */
+      copyText: (text: string) => callApi('ui.copyText', [text]) as Promise<boolean>,
+      /**
        * The header of this plugin's sidebar section (the host draws it like
        * Folders and Tags), e.g. a translated "Upcoming birthdays". null goes
        * back to the plugin's name. At most 40 characters.
        */
       setSectionTitle: (title: string | null) => callApi('ui.setSectionTitle', [title]) as Promise<void>,
+      /**
+       * This plugin's sidebar section as data, drawn by the host with the
+       * mail sidebar's own header and rows (no frame): up to 50 rows, up to
+       * 3 header icon buttons, an `empty` line. Clicks arrive in onAction
+       * with surface 'sidebar-rows', the row's or button's id and
+       * `context.place` ('row' | 'header'). Kept for the next page load and
+       * drawn at once then. null removes it. Needs ui:sidebar-widget.
+       */
+      setSidebarSection: (section: {
+        title?: string; empty?: string; order?: number;
+        rows: Array<{ id: string; label: string; icon?: string; detail?: string; badge?: number; tone?: 'neutral' | 'info' | 'success' | 'warning' | 'danger'; title?: string }>;
+        actions?: Array<{ id: string; label: string; icon: string }>;
+      } | null) => callApi('ui.setSidebarSection', [section]) as Promise<void>,
       /**
        * The button and header of this plugin's `side-panel` slot, the panel
        * beside the mail: a title (at most 40 characters, e.g. a translated
@@ -967,7 +1319,7 @@ function buildCoreApi(manifest: PluginManifest) {
        * Open, close or toggle the panel this plugin's slot sits in:
        * 'composer-sidebar', 'composer-sidebar-right' (pass the composerId
        * from the click context or the slot's props), 'email-detail-sidebar'
-       * or 'side-panel' (this plugin's panel beside the mail). Resolve to
+       * or 'side-panel' (this plugin's panel beside the mail and its pages). Resolve to
        * whether the panel is open afterwards, or null when no such panel is
        * on screen (no composer or message open, or a phone), so the
        * plugin can fall back to a dialog. A panel opened this way gets a new
@@ -1005,12 +1357,18 @@ function buildCoreApi(manifest: PluginManifest) {
       get: (emailId: string, accountId?: string) =>
         callApi('email.get', [emailId, accountId]) as Promise<EmailReadView | null>,
       /**
-       * Move messages (at most 100) into a folder of the account, like the
+       * Move messages (at most 100) into a folder of their account, like the
        * user would; the move hooks run. 20 moves a minute. Needs email:write.
+       * Ids repeat across accounts: for messages of a shared or team
+       * account, pass its `accountId` (or entries `{ id, accountId }`, one
+       * account per call) and one of its folders. Without one, the user's
+       * own messages, and only while a folder of their own is open.
        */
-      move: (emailIds: string[], mailboxId: string) => callApi('email.move', [emailIds, mailboxId]) as Promise<void>,
-      /** Move messages into the account's Archive folder. Needs email:write. */
-      archive: (emailIds: string[]) => callApi('email.archive', [emailIds]) as Promise<void>,
+      move: (emailIds: Array<string | { id: string; accountId?: string }>, mailboxId: string, accountId?: string) =>
+        callApi('email.move', [emailIds, mailboxId, accountId]) as Promise<void>,
+      /** Move messages into the Archive folder of their account (see move). Needs email:write. */
+      archive: (emailIds: Array<string | { id: string; accountId?: string }>, accountId?: string) =>
+        callApi('email.archive', [emailIds, accountId]) as Promise<void>,
       /**
        * A page of a folder (or of all mail without mailboxId), in the user's
        * list order: summaries without the body. limit 1-100 (default 50).
@@ -1038,6 +1396,14 @@ function buildCoreApi(manifest: PluginManifest) {
       /** The full RFC 5322 source of a message, to save as .eml (email:blob-read, at most 25 MB). */
       getRaw: (emailId: string, accountId?: string) =>
         callApi('email.getRaw', [emailId, accountId], NETWORK_API_TIMEOUT_MS) as Promise<ArrayBuffer>,
+      /**
+       * Header fields of a message without its body (email:read), e.g.
+       * getHeaders(id, ['List-Unsubscribe']) for a rule on new mail. Up to 20
+       * names; the answer maps each name asked to its values, as text, and
+       * leaves out fields the message lacks.
+       */
+      getHeaders: (emailId: string, names: string[], accountId?: string) =>
+        callApi('email.getHeaders', accountId === undefined ? [emailId, names] : [emailId, names, accountId]) as Promise<Record<string, string[]>>,
       setKeyword: (emailId: string, keyword: string, accountId?: string) =>
         callApi('email.setKeyword', [emailId, keyword, accountId]) as Promise<void>,
       removeKeyword: (emailId: string, keyword: string, accountId?: string) =>
@@ -1175,6 +1541,22 @@ function buildCoreApi(manifest: PluginManifest) {
     search: {
       run: (query: unknown, options?: { label?: string }) =>
         callApi('search.run', [query, options]) as Promise<void>,
+      /**
+       * End this plugin's own search; the folder's list shows again.
+       * Resolves false, changing nothing, when the running search is not
+       * this plugin's (none, one the user typed, another plugin's).
+       */
+      clear: () => callApi('search.clear', []) as Promise<boolean>,
+      /**
+       * Show messages the plugin found itself as the message list, under a
+       * chip with the label, in place of any search: ids of the user's own
+       * account, or { id, accountId } for a shared or team account's. At
+       * most 200, in the order given; ones the server doesn't have are left
+       * out. The user's own search, a filter or another folder replaces it,
+       * and clear() ends it.
+       */
+      showMessages: (emails: Array<string | { id: string; accountId?: string }>, options?: { label?: string }) =>
+        callApi('search.showMessages', [emails, options]) as Promise<void>,
     },
     // Calendar events (permissions: calendar:read / calendar:write). Writes
     // go through the calendar the way the user's own edits do, so other
@@ -1205,14 +1587,14 @@ function buildCoreApi(manifest: PluginManifest) {
     // the way the user's own edits go.
     tasks: {
       /** Open tasks, or every task with includeCompleted. At most 1000. */
-      list: (options?: { includeCompleted?: boolean }) => callApi('tasks.list', [options]) as Promise<TaskView[]>,
+      list: (options?: { includeCompleted?: boolean; calendarIds?: string[] }) => callApi('tasks.list', [options]) as Promise<TaskView[]>,
       /** One task, or null. */
       get: (id: string) => callApi('tasks.get', [id]) as Promise<TaskView | null>,
       /** Resolves to the new task, or null when another plugin stopped it. */
       create: (task: TaskInput) => callApi('tasks.create', [task]) as Promise<TaskView | null>,
       /**
-       * Change the given fields. `alerts`, `links` and `relatedTo` merge
-       * by id: an entry given is set, one given null is removed, the rest
+       * Change the given fields. `alerts`, `links`, `relatedTo` and
+       * `keywords` merge by id: an entry given is set, one given null is removed, the rest
        * stay as they are (each written by its own JMAP patch path); null
        * for the whole map clears it.
        */
@@ -1244,6 +1626,13 @@ function buildCoreApi(manifest: PluginManifest) {
     // Sender identities. Read them with api.user.getIdentities()
     // (identity:read); change one with identity:write.
     identities: {
+      /**
+       * Reload the identities from the mail server, after the plugin added
+       * an address to the account, so the composer offers it right away.
+       * Resolves to the same list as api.user.getIdentities(). Needs
+       * identity:read; at most 10 calls a minute.
+       */
+      refresh: () => callApi('identities.refresh', [], NETWORK_API_TIMEOUT_MS),
       /**
        * Change the name, reply-to addresses or signatures of one identity.
        * The address can't be changed. An HTML signature is sanitised like
@@ -1286,12 +1675,22 @@ function buildCoreApi(manifest: PluginManifest) {
      */
     config: {
       get: () => callApi('plugin.getConfig', []) as Promise<Record<string, unknown>>,
+      /**
+       * Called with those settings (what get() returns) when the
+       * administrator changes them: when the app next refreshes the
+       * organisation policy (the user coming back to the tab, at most once a
+       * minute, and every 15 minutes), at once when the plugin changed them
+       * itself with admin.setConfig. Returns an unsubscribe function.
+       */
+      onChange: onConfigChange,
     },
     admin: {
       getConfig: (key: string) => callApi('admin.getConfig', [key]),
       getAllConfig: () => callApi('admin.getAllConfig', []),
       setConfig: (key: string, v: unknown) => callApi('admin.setConfig', [key, v]),
       deleteConfig: (key: string) => callApi('admin.deleteConfig', [key]),
+      /** The same as api.config.onChange: the settings without secrets. */
+      onConfigChange,
     },
     log: {
       debug: (...a: unknown[]) => console.debug(`[plugin:${manifest.id}]`, ...a),
@@ -1407,12 +1806,12 @@ function evaluateBundle(code: string, api: ReturnType<typeof buildPluginApi> | n
       code,
     ) as (...args: unknown[]) => void;
   } catch (err) {
-    throw new Error(`Bundle parse error: ${(err as Error).message}`);
+    throw new Error(`Bundle parse error: ${(err as Error).message}`, { cause: err });
   }
   try {
     fn(mod, mod.exports, requireShim, React, renderer?.ReactDOM ?? backgroundReactDom, ReactJSXRuntime, console);
   } catch (err) {
-    throw new Error(`Bundle evaluation threw: ${(err as Error).message}`);
+    throw new Error(`Bundle evaluation threw: ${(err as Error).message}`, { cause: err });
   }
   const exports = (mod.exports?.default ?? mod.exports) as PluginExports;
   if (!exports || typeof exports !== 'object') {
@@ -1439,7 +1838,7 @@ async function bootBackground(payload: BackgroundInit): Promise<void> {
   }
 
   // Enumerate slot offers.
-  const slotInfo: Array<{ name: SlotName; hasShouldShow: boolean; order: number; fill?: boolean; startFolded?: boolean }> = [];
+  const slotInfo: Array<{ name: SlotName; hasShouldShow: boolean; order: number; fill?: boolean; startFolded?: boolean; placeholderHeight?: number }> = [];
   const slots = exports.slots ?? {};
   for (const [name, def] of Object.entries(slots)) {
     if (def && typeof def.component === 'function') {
@@ -1451,6 +1850,8 @@ async function bootBackground(payload: BackgroundInit): Promise<void> {
         ...(def.fill === true && isFillableSlot(name) ? { fill: true } : {}),
         // A panel the user opens when they want it (a chat), not on every message.
         ...(def.startFolded === true && isFillableSlot(name) ? { startFolded: true } : {}),
+        // The height the host keeps for the frame the first time it is drawn (the host clamps it).
+        ...(typeof def.placeholderHeight === 'number' && Number.isFinite(def.placeholderHeight) && def.placeholderHeight > 0 ? { placeholderHeight: def.placeholderHeight } : {}),
       });
     }
   }
@@ -1470,6 +1871,11 @@ async function bootBackground(payload: BackgroundInit): Promise<void> {
       category: typeof def.category === 'string' ? def.category : undefined,
     });
   }
+
+  // The handlers can be called from here on: the host registers them now,
+  // so an event while activate() still runs (it may wait for the network)
+  // isn't missed.
+  sendToHost({ type: 'hooks-declared', hooks: hookNames });
 
   // Side effects.
   if (typeof exports.activate === 'function') {
@@ -1507,33 +1913,60 @@ async function bootSlot(payload: SlotInit): Promise<void> {
   // Filling its panel: the document is as tall as the frame and the slot's
   // root takes all of it; the height is the panel's, so nothing is measured.
   const fill = payload.fill === true && isFillableSlot(payload.slot);
+  // A page or a filled panel has room: the kit's empty and error states take 18rem there.
+  document.documentElement.dataset.kitRoom = fill || payload.slot === 'app-page' ? 'page' : 'part';
   if (fill) {
     document.documentElement.style.height = '100%';
     document.body.style.height = '100%';
     document.body.style.overflow = 'hidden';
     rootEl.style.height = '100%';
   }
+  // An inline slot's frame is sized to its content. With fractional display
+  // scaling (Windows at 125 %) that size can fall a fraction of a pixel
+  // short; the frame then shows classic scrollbars, which take room of
+  // their own and cut the row off. Nothing in it needs to scroll.
+  if (inline) {
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+  }
 
   // A trivial pub/sub so host-pushed `props-update` messages re-render the
-  // slot tree without tearing down the iframe.
-  const propsListeners = new Set<(p: Record<string, unknown>) => void>();
-  slotPropsUpdater = (next) => {
-    currentProps = decodeCallbacks(next) as Record<string, unknown>;
-    for (const l of propsListeners) {
-      try { l(currentProps); } catch { /* ignore */ }
+  // slot tree without tearing down the iframe. A frame the host keeps for
+  // later (frame-keeper.ts) is parked: the component unmounts and its props
+  // go. Taken back, it mounts afresh (`remount`), so nothing of the place it
+  // was in before, its props or the component's own state, carries over.
+  // The view is kept here, so a message that lands between the first render
+  // and the effect that listens is not lost.
+  interface SlotView { props: Record<string, unknown>; mounted: boolean; seq: number }
+  // A frame started ahead of need waits unmounted until it is taken.
+  let shellView: SlotView = payload.parked === true ? { props: {}, mounted: false, seq: 0 } : { props: currentProps, mounted: true, seq: 0 };
+  const viewListeners = new Set<(view: SlotView) => void>();
+  const setShellView = (next: SlotView) => {
+    shellView = next;
+    for (const l of viewListeners) {
+      try { l(next); } catch { /* ignore */ }
     }
+  };
+  slotPropsUpdater = (next, remount) => {
+    currentProps = decodeCallbacks(next) as Record<string, unknown>;
+    setShellView(remount === undefined ? { ...shellView, props: currentProps } : { props: currentProps, mounted: true, seq: remount });
+  };
+  slotParker = () => {
+    currentProps = {};
+    setShellView({ ...shellView, props: currentProps, mounted: false });
   };
 
   const SlotShell = () => {
     const wrapRef = React.useRef<HTMLDivElement>(null);
-    const [props, setProps] = React.useState(currentProps);
+    const [view, setView] = React.useState<SlotView>(shellView);
+    const props = view.props;
     const [, setSettingsVersion] = React.useState(0);
     React.useEffect(() => {
-      propsListeners.add(setProps);
+      viewListeners.add(setView);
       // An update can land between the first render and this effect; the
       // props it replaced carry callbacks the host has already dropped.
-      setProps(currentProps);
-      return () => { propsListeners.delete(setProps); };
+      setView(shellView);
+      return () => { viewListeners.delete(setView); };
     }, []);
     // Re-render the slot when its settings change, so a component that reads
     // api.plugin.settings while rendering shows the new values.
@@ -1548,21 +1981,41 @@ async function bootSlot(payload: SlotInit): Promise<void> {
         hostFeatureListeners.delete(bump);
       };
     }, []);
+    // The size the host gets: sent on the first commit, then on every change.
+    const report = (el: HTMLElement, always = false) => {
+      const rect = el.getBoundingClientRect();
+      const h = Math.ceil(rect.height);
+      const w = inline ? Math.ceil(rect.width) : undefined;
+      if (!always && h === lastHeight && (w === undefined || w === lastWidth)) return;
+      lastHeight = h;
+      if (w !== undefined) lastWidth = w;
+      // The frame is as tall as the slot: what pokes out of it (a touch
+      // target's larger hit area under the last row) would give the frame a
+      // scrollbar of its own next to the page's. Only content past the
+      // slot's limit scrolls inside.
+      if (!inline) document.documentElement.style.overflowY = h > maxSlotHeight(payload.slot) ? 'auto' : 'hidden';
+      sendToHost({ type: 'slot-resize', height: h, ...(w !== undefined ? { width: w } : {}) });
+    };
+    // The host shows the frame on init-done. It goes out once the first
+    // render is on the page, with its size just before it, so the first
+    // thing the user sees of the frame is the slot as drawn, at its height.
+    React.useLayoutEffect(() => {
+      if (started) return;
+      started = true;
+      if (wrapRef.current && !fill) report(wrapRef.current);
+      sendToHost({ type: 'init-done', hooks: [], slots: [], shortcuts: [] });
+    }, []);
+    // Taken back from the host's lot: the size of the new drawing, then word
+    // that it is on the page, so the host shows the frame with it.
+    React.useLayoutEffect(() => {
+      if (view.seq === 0 || !view.mounted) return;
+      if (wrapRef.current && !fill) report(wrapRef.current, true);
+      sendToHost({ type: 'props-drawn', seq: view.seq });
+    }, [view.seq, view.mounted]);
     React.useEffect(() => {
       if (!wrapRef.current || fill) return;
       const el = wrapRef.current;
-      let lastHeight = -1;
-      let lastWidth = -1;
-      const ro = new ResizeObserver(() => {
-        const rect = el.getBoundingClientRect();
-        const h = Math.ceil(rect.height);
-        const w = inline ? Math.ceil(rect.width) : undefined;
-        if (h !== lastHeight || (w !== undefined && w !== lastWidth)) {
-          lastHeight = h;
-          if (w !== undefined) lastWidth = w;
-          sendToHost({ type: 'slot-resize', height: h, ...(w !== undefined ? { width: w } : {}) });
-        }
-      });
+      const ro = new ResizeObserver(() => report(el));
       ro.observe(el);
       return () => ro.disconnect();
     }, []);
@@ -1571,39 +2024,90 @@ async function bootSlot(payload: SlotInit): Promise<void> {
     // that wraps to fit it reports a narrow width back, so it never grew.
     const style = inline
       ? { display: 'inline-block', width: 'max-content', maxWidth: MAX_INLINE_SLOT_WIDTH }
-      : fill ? { height: '100%' } : undefined;
+      // flow-root: the margins of the slot's first and last parts count in its height.
+      : fill ? { height: '100%' } : { display: 'flow-root' };
     return React.createElement('div', { ref: wrapRef, style },
-      React.createElement(SlotPropsContext.Provider, { value: props }, React.createElement(Component, props)));
+      view.mounted
+        ? React.createElement(SlotPropsContext.Provider, { value: props },
+          React.createElement(SlotErrorBoundary, { key: view.seq }, React.createElement(Component, props)))
+        : null);
   };
 
-  const reactRoot = renderer.ReactDOM.createRoot(rootEl);
-  reactRoot.render(React.createElement(SlotShell));
+  // An error while the slot renders: the slot draws nothing, and the host
+  // draws a line in its place saying the plugin could not be shown.
+  const reportSlotError = (error: unknown) => {
+    console.error(`[plugin] slot "${payload.slot}" failed to render:`, error);
+    sendToHost({ type: 'slot-error', error: thrownText(error) });
+  };
+  class SlotErrorBoundary extends React.Component<{ children?: React.ReactNode }, { failed: boolean }> {
+    state = { failed: false };
+    static getDerivedStateFromError() { return { failed: true }; }
+    componentDidCatch(error: unknown) { reportSlotError(error); }
+    render() { return this.state.failed ? null : this.props.children; }
+  }
+
+  let started = false;
+  let lastHeight = -1;
+  let lastWidth = -1;
+  const reactRoot = renderer.ReactDOM.createRoot(rootEl, { onUncaughtError: reportSlotError });
   window.addEventListener('keydown', frameEscapeListener(() => sendToHost({ type: 'frame-escape' })));
-  sendToHost({ type: 'init-done', hooks: [], slots: [], shortcuts: [] });
+  reactRoot.render(React.createElement(SlotShell));
 }
 
 // Populated by bootSlot - receives `props-update` messages.
-let slotPropsUpdater: ((next: Record<string, unknown>) => void) | null = null;
+let slotPropsUpdater: ((next: Record<string, unknown>, remount?: number) => void) | null = null;
+/** Populated by bootSlot - receives `slot-park`. */
+let slotParker: (() => void) | null = null;
 /** The last props-update that arrived before bootSlot was ready for it. */
 let propsBeforeBoot: Record<string, unknown> | null = null;
+
+// "No downloads" in a slot frame: the host's word (SlotInit.noDownloads,
+// 'device-policy'). App code in the frame, installed before the plugin's
+// bundle runs, on the window in the capture phase. It stops the person
+// using the frame from saving or dragging out a picture the plugin shows.
+// It is no boundary against the plugin's own code, which runs in the same
+// realm and which the admin trusts by installing it: that code can replace
+// preventDefault, remove the style or fire a 'device-policy' message of its
+// own, and a frame it builds inside this one has none of it.
+let noDownloads = false;
+let noSaveStyle: HTMLStyleElement | null = null;
+
+function applyNoDownloads(on: boolean): void {
+  if (!noSaveStyle) {
+    blockMediaSaving(window, () => noDownloads);
+    noSaveStyle = document.createElement('style');
+    document.head.appendChild(noSaveStyle);
+  }
+  noDownloads = on;
+  noSaveStyle.textContent = on ? NO_SAVE_MEDIA_IMPORTANT_CSS : '';
+}
 
 async function handleInit(payload: InitPayload): Promise<void> {
   if (bootDone) return;
   bootDone = true;
   mode = payload.mode;
+  if (payload.mode === 'slot') applyNoDownloads(payload.noDownloads === true);
   // Make the active locale available to plugin code (api.i18n) right away -
   // not only after the first 'locale-change' push.
   applyLocale(payload.locale, payload.regional);
   // Before the bundle runs, so activate() and shouldShow already see it.
   applyHostFeatures(payload.hostFeatures);
   try {
+    // On the plugin origin the page that frames us is the one thing this
+    // origin is kept apart from, so its word is not enough for what runs here.
+    if (hostOriginOfDocument() !== null) {
+      // Loaded only in frames on the plugin origin, with the verifier behind it.
+      const { assertBundleSigned } = await import('./frame-bundle-check');
+      const key = document.querySelector(`meta[name="${BUNDLE_KEY_META}"]`)?.getAttribute('content');
+      await assertBundleSigned(payload.code, payload.codeSignatures, key, { id: payload.pluginId, version: payload.manifest.version });
+    }
     if (payload.mode === 'background') {
       await bootBackground(payload);
     } else {
       await bootSlot(payload);
     }
   } catch (err) {
-    sendToHost({ type: 'init-error', error: (err as Error).message ?? String(err) });
+    sendToHost({ type: 'init-error', error: thrownText(err) });
   }
 }
 
@@ -1614,6 +2118,14 @@ function handleHostMessage(ev: MessageEvent): void {
   // Both were bound by `resolveHost` before this listener was installed; a
   // message never establishes them (GHSA-96cx-gx36-3g79).
   if (!parentWindow || !parentOrigin) return;
+  // A real postMessage is trusted; a MessageEvent the plugin's code makes
+  // and dispatches at this window is not, and is dropped here. This stops
+  // only that: plugin code that redefines the event's source and origin
+  // getters and posts to its own window still passes, as its own code can
+  // undo anything this frame does to itself (see "No downloads" above).
+  // Tests mark their hand-made messages instead (TEST_HOST_MESSAGE), read
+  // only in a test run.
+  if (!ev.isTrusted && !(process.env.NODE_ENV === 'test' && (ev as unknown as Record<symbol, unknown>)[TEST_HOST_MESSAGE] === true)) return;
   if (ev.source !== parentWindow) return;
   if (ev.origin !== parentOrigin) return;
 
@@ -1630,7 +2142,7 @@ function handleHostMessage(ev: MessageEvent): void {
       if (!pending) return;
       pendingApi.delete(msg.id);
       if (msg.ok) pending.resolve(msg.result);
-      else pending.reject(new Error(msg.error ?? 'api error'));
+      else pending.reject(apiErrorFromHost(msg));
       break;
     }
 
@@ -1650,13 +2162,14 @@ function handleHostMessage(ev: MessageEvent): void {
         return;
       }
       try {
-        const result = handler(...(msg.args ?? []));
+        const args = typeof msg.argsJson === 'string' ? parseSharedJson(msg.argsJson, plainDataCache) as unknown[] : (msg.args ?? []);
+        const result = handler(...args);
         Promise.resolve(result).then(
           (v) => sendToHost({ type: 'hook-result', id: msg.id, ok: true, result: v }),
-          (e) => sendToHost({ type: 'hook-result', id: msg.id, ok: false, error: (e as Error).message ?? String(e) }),
+          (e) => sendToHost({ type: 'hook-result', id: msg.id, ok: false, error: thrownText(e) }),
         );
       } catch (err) {
-        sendToHost({ type: 'hook-result', id: msg.id, ok: false, error: (err as Error).message });
+        sendToHost({ type: 'hook-result', id: msg.id, ok: false, error: thrownText(err) });
       }
       break;
     }
@@ -1667,7 +2180,7 @@ function handleHostMessage(ev: MessageEvent): void {
       let show = true;
       try {
         if (slotDef && typeof slotDef.shouldShow === 'function') {
-          show = !!slotDef.shouldShow(msg.context);
+          show = !!slotDef.shouldShow(typeof msg.contextJson === 'string' ? parseSharedJson(msg.contextJson, plainDataCache) : msg.context);
         }
       } catch {
         show = false;
@@ -1692,13 +2205,31 @@ function handleHostMessage(ev: MessageEvent): void {
       applySettings(msg.settings ?? {});
       break;
 
+    case 'config-change':
+      if (msg.config && typeof msg.config === 'object') applyConfigChange(msg.config);
+      break;
+
+    case 'storage-change':
+      if (typeof msg.key === 'string') applyStorageChange({ key: msg.key, value: msg.value ?? null, removed: msg.removed === true });
+      break;
+
     case 'host-change':
       applyHostFeatures(msg.features);
       break;
 
-    case 'props-update':
-      if (slotPropsUpdater) slotPropsUpdater(msg.props ?? {});
-      else if (mode === 'slot') propsBeforeBoot = msg.props ?? {};
+    case 'device-policy':
+      if (mode === 'slot') applyNoDownloads(msg.noDownloads === true);
+      break;
+
+    case 'props-update': {
+      const props = typeof msg.propsJson === 'string' ? parseSharedJson(msg.propsJson, plainDataCache) as Record<string, unknown> : (msg.props ?? {});
+      if (slotPropsUpdater) slotPropsUpdater(props, typeof msg.remount === 'number' ? msg.remount : undefined);
+      else if (mode === 'slot') propsBeforeBoot = props;
+      break;
+    }
+
+    case 'slot-park':
+      slotParker?.();
       break;
 
     case 'stream-chunk': {
@@ -1717,6 +2248,19 @@ function handleHostMessage(ev: MessageEvent): void {
       break;
     }
 
+    case 'event-stream': {
+      const source = eventSources.get(msg.streamId);
+      if (!source) break;
+      const e = msg.event;
+      if (e.kind === 'error' && e.closed) eventSources.delete(msg.streamId);
+      try {
+        if (e.kind === 'open') source.onOpen?.();
+        else if (e.kind === 'event') source.onEvent({ type: e.type, data: e.data, lastEventId: e.lastEventId });
+        else source.onError?.({ message: e.message, ...(e.status ? { status: e.status } : {}), closed: e.closed });
+      } catch { /* plugin's own error */ }
+      break;
+    }
+
     case 'stream-progress':
       try { proxyStreams.get(msg.streamId)?.onProgress?.(msg.loaded, msg.total); } catch { /* plugin's own error */ }
       break;
@@ -1731,6 +2275,14 @@ function handleHostMessage(ev: MessageEvent): void {
 
     case 'floating-dropdown-dismiss':
       dispatchFloatingDropdownEvent(msg.id, { type: 'dismiss' });
+      break;
+
+    case 'floating-menu-select':
+      if (typeof msg.itemId === 'string') dispatchFloatingMenuEvent(msg.id, { type: 'select', itemId: msg.itemId });
+      break;
+
+    case 'floating-menu-dismiss':
+      dispatchFloatingMenuEvent(msg.id, { type: 'dismiss' });
       break;
   }
 }
@@ -1754,6 +2306,8 @@ export function startSandboxRuntime(): () => void {
     (msg) => sendToHost(msg),
     () => !!parentWindow,
   );
+  // The kit's links open through the host, which checks them.
+  initKitLinkOpener((url) => { void callApi('ui.openExternalUrl', [url]).catch(() => {}); });
   window.addEventListener('message', handleHostMessage);
   for (const event of ACTIVITY_EVENTS) window.addEventListener(event, onUserInput, { capture: true, passive: true });
   // Initial ping, targeted at the host origin so it can only land on the

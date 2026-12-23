@@ -9,12 +9,16 @@ import { useEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
 import { appLifecycleHooks, routerHooks, toastHooks, uiHooks } from '@/lib/plugin-hooks';
 import { usePluginStore } from '@/stores/plugin-store';
+import { expectMailContent, isMailPath } from '@/lib/plugin-sandbox/start-gate';
 import { useThemeStore } from '@/stores/theme-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { useAccountStore } from '@/stores/account-store';
 
 /** How often onInterval fires. */
 export const PLUGIN_INTERVAL_MS = 60_000;
+
+/** Waits between further plugin starts while a start keeps meeting a 401. */
+export const PLUGIN_START_RETRY_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 
 type SelectionSource = 'email-body' | 'composer' | 'task-detail' | 'event-detail' | 'other';
 
@@ -129,11 +133,52 @@ export function PluginAppEvents() {
   // were missing on Calendar, Contacts, Files or Settings opened directly.
   // Server themes had the same problem: one installed by the admin never
   // reached the theme picker until the mail view had been opened.
+  // Not on the sign-in page: the page it goes to next starts them, after its
+  // own content (start-gate.ts), so the plugins don't load beside the list.
+  const onSignInPage = !!pathname && /(^|\/)login\/?$/.test(pathname);
+  // On the mail page they wait for its list (start-gate.ts). Said here too:
+  // this runs as soon as the route changes, before the mail page's segment
+  // has mounted and said so itself.
+  const onMailPage = !!pathname && isMailPath(pathname);
   useEffect(() => {
     if (!signedIn) return;
-    void usePluginStore.getState().initializePlugins();
     void useThemeStore.getState().syncServerThemes();
-  }, [signedIn]);
+    if (onSignInPage) return;
+    if (onMailPage) expectMailContent();
+    void usePluginStore.getState().initializePlugins();
+  }, [signedIn, onSignInPage, onMailPage]);
+
+  // A start that hit a 401 before the session was renewed (a tab that slept
+  // past its token) gave up; the renewed token starts it again (#1895).
+  const tokenExpiresAt = useAuthStore((s) => s.tokenExpiresAt);
+  useEffect(() => {
+    if (!signedIn || !tokenExpiresAt || usePluginStore.getState().initialized) return;
+    void usePluginStore.getState().initializePlugins();
+  }, [signedIn, tokenExpiresAt]);
+
+  // When the browser dropped its session cookies (a phone app reopened after
+  // Android closed it), the per-session sign-in context is restored only after
+  // the token renewal. Both starts above then meet a 401 from /api/plugins and
+  // nothing starts the plugins until the next renewal, hours later. Try again
+  // a few times while they are not started.
+  useEffect(() => {
+    if (!signedIn || pluginsReady) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let stopped = false;
+    const retry = (attempt: number) => {
+      if (attempt >= PLUGIN_START_RETRY_MS.length) return;
+      timer = setTimeout(async () => {
+        if (stopped || usePluginStore.getState().initialized) return;
+        await usePluginStore.getState().initializePlugins();
+        if (!stopped) retry(attempt + 1);
+      }, PLUGIN_START_RETRY_MS[attempt]);
+    };
+    retry(0);
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [signedIn, pluginsReady]);
 
   const readyFired = useRef(false);
   useEffect(() => {

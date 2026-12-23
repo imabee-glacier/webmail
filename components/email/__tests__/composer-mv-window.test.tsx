@@ -142,6 +142,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -154,7 +155,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
     onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
+    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed', interceptOutcomeTogether: async () => 'allowed' },
     onComposeSend: { takeOver: async () => 'default' },
     onTransformOutgoingEmail: { transform: async (email: unknown) => email },
   },
@@ -167,13 +168,13 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -245,9 +246,13 @@ describe('composer in the Mountain View compose window', () => {
     expect(onPopOut).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps its own header and a top toolbar outside the window', () => {
+  it('keeps its own header outside the window, the toolbar behind Formatting above the text', () => {
+    localStorage.removeItem('composer-formatting-bar');
     render(<EmailComposer initialData={DATA} />);
     expect(document.querySelector('[data-mv-compose-titlebar]')).toBeNull();
+    expect(screen.getByTestId('rich-text-editor')).toHaveAttribute('data-placement', 'hidden');
+    fireEvent.click(document.querySelector('[data-formatting-toggle]')!);
     expect(screen.getByTestId('rich-text-editor')).toHaveAttribute('data-placement', 'top');
+    fireEvent.click(document.querySelector('[data-formatting-toggle]')!);
   });
 });

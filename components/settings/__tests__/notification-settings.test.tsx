@@ -1,4 +1,4 @@
-import { fireEvent, render, waitFor } from '@testing-library/react';
+import { fireEvent, render, waitFor, within } from '@testing-library/react';
 import { act } from 'react';
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { NotificationSettings } from '../notification-settings';
@@ -7,7 +7,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { usePolicyStore } from '@/stores/policy-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useIdentityStore } from '@/stores/identity-store';
-import { jmapSetError } from '@/lib/jmap/jmap-error';
+import { jmapSetError } from '@/lib/jmap/core/errors';
 import type { Mailbox } from '@/lib/jmap/types';
 import * as webPush from '@/lib/web-push';
 
@@ -108,6 +108,44 @@ describe('NotificationSettings - pushNotifyInboxOnly', () => {
     );
   });
 
+  it('shows the devices of the account switched to when the list of the one before answers later', async () => {
+    const list = webPush.listPushDevices as ReturnType<typeof vi.fn>;
+    let releaseOld: () => void = () => {};
+    list.mockImplementationOnce(() => new Promise((resolve) => {
+      releaseOld = () => resolve([{ id: 'old-1', deviceClientId: 'oldoldold-device', isThisDevice: false, relayStatus: 'active', expires: null }]);
+    }));
+    const { findByText, queryByText } = render(<NotificationSettings />);
+    await findByText('push.devices_loading');
+    const otherClient = { getAccountId: () => 'acct-2' } as unknown as typeof fakeClient;
+    await act(async () => { useAuthStore.setState({ client: otherClient }); });
+    await findByText('push.devices_empty');
+    await act(async () => { releaseOld(); await Promise.resolve(); });
+    expect(queryByText('oldoldol')).toBeNull();
+    expect(queryByText('push.devices_empty')).not.toBeNull();
+  });
+
+  it('keeps the devices of the account switched to when a revoke on the account before refreshes after the switch', async () => {
+    const otherClient = { getAccountId: () => 'acct-2' } as unknown as typeof fakeClient;
+    const list = webPush.listPushDevices as ReturnType<typeof vi.fn>;
+    list.mockImplementation(async ({ client }: { client: unknown }) => (client === otherClient ? [] : [
+      { id: 'old-1', deviceClientId: 'oldoldold-device', isThisDevice: false, relayStatus: 'active', expires: null },
+    ]));
+    let releaseRevoke: () => void = () => {};
+    (webPush.revokePushDevice as ReturnType<typeof vi.fn>).mockImplementationOnce(() => new Promise<void>((resolve) => { releaseRevoke = resolve; }));
+    const { findByText, findByRole, queryByText, getAllByRole } = render(<NotificationSettings />);
+    await findByText('oldoldol');
+    fireEvent.click(getAllByRole('button', { name: 'push.revoke' })[0]);
+    const dialog = await findByRole('alertdialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'push.revoke' }));
+    await waitFor(() => expect(webPush.revokePushDevice).toHaveBeenCalled());
+    await act(async () => { useAuthStore.setState({ client: otherClient }); });
+    await findByText('push.devices_empty');
+    await act(async () => { releaseRevoke(); await new Promise((r) => setTimeout(r, 20)); });
+    expect(queryByText('oldoldol')).toBeNull();
+    expect(queryByText('push.devices_empty')).not.toBeNull();
+    list.mockImplementation(async () => []);
+  });
+
   it('checks push again when the user comes back to the tab', async () => {
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
     const { findByText } = render(<NotificationSettings />);
@@ -192,12 +230,7 @@ describe('NotificationSettings - mailboxes shared by ACL', () => {
     const { findByText } = render(<NotificationSettings />);
 
     await findByText('push.shared_mailboxes_no_push');
-    // The identities tell the user's groups apart on Stalwart 0.16.
-    expect(webPush.mailAccountsWithoutPush).toHaveBeenCalledWith(
-      fakeClient,
-      ['acct-group', 'acct-acl'],
-      ['me@example.com', 'team@example.com'],
-    );
+    expect(webPush.mailAccountsWithoutPush).toHaveBeenCalledWith(fakeClient, ['acct-group', 'acct-acl']);
   });
 
   it('says nothing when every shared mailbox is covered', async () => {
@@ -314,5 +347,45 @@ describe('NotificationSettings - several accounts', () => {
     expect(queryByText('push.enable')).toBeNull();
     expect(queryByText('select_all')).toBeNull();
     expect(queryByRole('checkbox')).toBeNull();
+  });
+});
+
+describe('NotificationSettings - calendar section', () => {
+  const withCalendars = (supported: boolean) =>
+    ({ getAccountId: () => 'acct-1', supportsCalendars: () => supported }) as unknown as ReturnType<
+      typeof useAuthStore.getState
+    >['client'];
+  const setPolicy = (calendarEnabled: boolean) =>
+    usePolicyStore.setState({
+      ...usePolicyStore.getState(),
+      policy: {},
+      isSettingLocked: () => false,
+      isSettingHidden: () => false,
+      isFeatureEnabled: (feature: string) => feature !== 'calendarEnabled' || calendarEnabled,
+    } as never);
+
+  beforeEach(() => {
+    useAuthStore.setState({ client: withCalendars(true), username: 'me@example.com' });
+    setPolicy(true);
+  });
+
+  it('shows the calendar notifications when the account has a calendar', () => {
+    const { queryByText } = render(<NotificationSettings />);
+    expect(queryByText('calendar.enabled')).not.toBeNull();
+    expect(queryByText('calendar.sound')).not.toBeNull();
+  });
+
+  it('hides them when the admin turned the calendar off', () => {
+    setPolicy(false);
+    const { queryByText } = render(<NotificationSettings />);
+    expect(queryByText('calendar.enabled')).toBeNull();
+    expect(queryByText('calendar.sound')).toBeNull();
+  });
+
+  it('hides them when the server has no calendar for the account', () => {
+    useAuthStore.setState({ client: withCalendars(false) });
+    const { queryByText } = render(<NotificationSettings />);
+    expect(queryByText('calendar.enabled')).toBeNull();
+    expect(queryByText('calendar.sound')).toBeNull();
   });
 });

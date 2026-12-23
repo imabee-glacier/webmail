@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { createTranslator } from 'use-intl/core';
 import { loadCatalog, loadFirstScreenCatalog } from '@/i18n/catalog';
 import { FIRST_SCREEN_MESSAGES, READER_FIRST_SCREEN_MESSAGES, fillIn, opensReader, pickMessages } from '@/i18n/first-screen';
+import { confirmMailRemoval, type RemovalConfirmT } from '@/lib/mail-removal-confirm';
+import { useSettingsStore } from '@/stores/settings-store';
 
 // The sign-in page and the mail view get only the first screen's part of the
 // catalog (i18n/first-screen.ts). The whole catalog in the page was over 400 KB
@@ -31,9 +34,27 @@ describe('the first screen catalog', () => {
       const list = size(await loadFirstScreenCatalog(locale, '/en/mail/folder/inbox'));
       const reader = await loadFirstScreenCatalog(locale, '/en/mail/message/m1');
       expect(size(reader), locale).toBeGreaterThan(list);
-      expect(size(reader), locale).toBeLessThan(75_000);
+      // Includes ~1.6 KB for login.server_signin (fork's server-held OIDC sign-in screen).
+      expect(size(reader), locale).toBeLessThan(80_000);
       // Every string of the reader's buttons and header, not just the ones the list draws.
       expect(reader.email_viewer, locale).toEqual((await loadCatalog(locale)).email_viewer);
+    }
+  });
+
+  it("has the sign-in page's notices, which draw on its first screen", async () => {
+    // Why the session ended, a wipe, mail the outbox lost (app/(main)/[locale]/login/page.tsx).
+    // The sign-in page holds the rest of the catalog back (lib/sign-in-hold.ts): a notice
+    // left out of this part would stay blank there for seconds.
+    const notices = [
+      'session_limits.reason_idle', 'session_limits.reason_max', 'session_limits.drafts_not_saved',
+      'offlineWipe.note', 'offlineWipe.note_unsent', 'offlineWipe.note_unknown',
+      'offlineWipe.session_waiting', 'offlineWipe.session_waiting_unknown', 'offlineWipe.refused_waiting', 'offlineWipe.refused_waiting_unknown',
+      'offline.signout.lost', 'offline.outbox.no_subject',
+    ];
+    for (const locale of ['en', 'de']) {
+      const first = await loadFirstScreenCatalog(locale, '/en/login');
+      const have = new Set(leaves(first));
+      for (const key of notices) expect([...have].some((leaf) => leaf === key || leaf.startsWith(`${key}.`)), `${locale} ${key}`).toBe(true);
     }
   });
 
@@ -62,5 +83,31 @@ describe('the first screen catalog', () => {
     const picked = pickMessages(catalog, ['b.c.d', 'a', 'a.x', 'g']);
     expect(picked).toEqual({ a: { x: 'ax', y: 'ay' }, b: { c: { d: 'bcd' } }, g: 'g' });
     expect(catalog.b.c).toEqual({ d: 'bcd', e: 'bce' });
+  });
+});
+
+// The mail view's questions before a delete or an archive draw from the first
+// screen's catalog: a Delete pressed before the rest of the catalog arrived
+// opened a dialog with an empty title and message. A missing key draws as
+// nothing there, as IntlProvider's fallback does.
+
+describe("the list's delete and archive questions on the first screen", () => {
+  it.each(['en', 'de', 'ja'])('have their words in %s', async (locale) => {
+    const messages = await loadFirstScreenCatalog(locale, `/${locale}/mail/folder/inbox`);
+    const translator = (namespace?: string) => createTranslator({ locale, messages, namespace: namespace as never, getMessageFallback: () => '', onError: () => {} }) as unknown as (key: string, values?: Record<string, unknown>) => string;
+    useSettingsStore.setState({ confirmDelete: true, confirmArchive: true } as never);
+    for (const kind of ['delete', 'archive'] as const) {
+      for (const count of [1, 3]) {
+        let asked: { title: string; message?: string; confirmText?: string } | undefined;
+        await confirmMailRemoval(kind, count, async (question) => { asked = question as never; return true; }, translator('remove_questions') as RemovalConfirmT);
+        expect(asked?.title, `${kind} ${count}`).toBeTruthy();
+        expect(asked?.message, `${kind} ${count}`).toBeTruthy();
+        expect(asked?.confirmText, `${kind} ${count}`).toBeTruthy();
+      }
+    }
+    // The batch question ("Delete these emails?").
+    const t = translator();
+    expect(t('remove_questions.delete_confirm_title')).toBeTruthy();
+    expect(t('remove_questions.delete_confirm_message', { count: 3 })).toBeTruthy();
   });
 });

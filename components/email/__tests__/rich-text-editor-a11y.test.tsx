@@ -156,7 +156,7 @@ describe('RichTextEditor image descriptions (MA-02)', () => {
   async function dropImage() {
     const onChange = vi.fn();
     const { editor } = await setup({ onChange, onImageUpload: async () => ({ src: 'data:image/png;base64,AAAA' }) });
-    editor.view.posAtCoords = () => ({ pos: 1, inside: -1 });
+    editor.view.posAtCoords = () => ({ pos: 1, inside: -1, affinity: 0 });
     await act(async () => { editor.view.dom.dispatchEvent(imageDrop(new File(['png'], 'IMG_2041.png', { type: 'image/png' }))); });
     return { editor, onChange };
   }

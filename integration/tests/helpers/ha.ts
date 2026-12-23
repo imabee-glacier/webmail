@@ -15,7 +15,7 @@
  *   IT_HA_SSH                  ssh host of the rig (default stw-test)
  *   IT_HA_IMAGE                image the lifecycle specs start (default bulwark-local:ha)
  */
-import { request as pwRequest, expect, type APIRequestContext, type APIResponse } from '@playwright/test';
+import { request as pwRequest, expect, test, type APIRequestContext, type APIResponse } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -50,9 +50,10 @@ export const HA_USERS = {
 /** How long the plan promises an admin change takes to reach every replica. */
 export const SPREAD_MS = 5000;
 
+/** Without the passwords the spec's tests are skipped, as requireEntEnv does. */
 export function requireHaEnv(): void {
   if (!HA.password || !HA.adminPassword) {
-    throw new Error('Set IT_HA_PASSWORD and IT_ADMIN_PASSWORD (run-ha-spec.sh does) to run the ha specs');
+    test.skip(true, 'Set IT_HA_PASSWORD and IT_ADMIN_PASSWORD (run-ha-spec.sh does) to run the ha specs');
   }
 }
 
@@ -76,7 +77,7 @@ export function vm(command: string, timeoutMs = 180_000): string {
 /** docker compose in the rig's folder, with the image under test. */
 export function compose(args: string, opts: { image?: string; env?: Record<string, string> } = {}): string {
   // The server the rig points at follows IT_JMAP_URL, so a restart keeps it.
-  const server = { HA_JMAP_URL: HA.jmap, HA_STALWART_VERSION: HA.server === '0.16' ? '0.16' : '1.0' };
+  const server = { HA_JMAP_URL: HA.jmap, HA_STALWART_VERSION: '1.0' };
   const env = Object.entries({ HA_IMAGE: opts.image ?? HA.image, ...server, ...(opts.env ?? {}) })
     .map(([k, v]) => `${k}=${v}`).join(' ');
   return vm(`cd /opt/stw-test/bulwark-ha && ${env} docker compose ${args} 2>&1`);

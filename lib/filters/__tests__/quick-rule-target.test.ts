@@ -4,12 +4,13 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useAccountStore } from '@/stores/account-store';
 import { useIdentityStore } from '@/stores/identity-store';
-import { getOwnAddresses, getRuleAccountAddresses, knownListId, loadListIds, resolveQuickRuleTarget, sourceMailboxOf, type QuickRuleTarget } from '../quick-rule-target';
+import { getOwnAddresses, getRuleAccountAddresses, knownListId, knownSpamBypass, loadListIds, resolveMailboxRuleTarget, resolveQuickRuleTarget, resolveUnifiedRuleTargets, sourceMailboxOf, type QuickRuleTarget } from '../quick-rule-target';
 
 const client = {
   getAccountId: () => 'd',
   getSieveAccountId: () => 'd',
   supportsSieve: () => true,
+  getSieveAccounts: () => [{ id: 'd', name: 'usera', isPrimary: true }, { id: 'c', name: 'Group', isPrimary: false }],
 };
 
 // usera's own folders plus the Inbox of the group account `c` they belong to.
@@ -40,9 +41,12 @@ describe('resolveQuickRuleTarget', () => {
     expect(target!.mailboxes.map((m) => m.id)).toEqual(['a', 'h']);
   });
 
-  it('treats a message in the group Inbox as shared', () => {
+  it('writes a rule for a message in the group Inbox to the group\'s own script', () => {
     useEmailStore.setState({ selectedMailbox: 'c:a' } as never);
-    expect(resolveQuickRuleTarget(email({ 'c:a': true }))?.shared).toBe(true);
+    const target = resolveQuickRuleTarget(email({ 'c:a': true }))!;
+    expect(target).toMatchObject({ shared: true, accountId: 'c', sieveAccountId: 'c', supportsSieve: true });
+    expect(target.mailboxes.map((m) => m.id)).toEqual(['a']);
+    expect(sourceMailboxOf(email({ 'c:a': true }), target)?.id).toBe('a');
   });
 
   it('treats a stamped message of another account as shared', () => {
@@ -57,6 +61,34 @@ describe('resolveQuickRuleTarget', () => {
     const target = resolveQuickRuleTarget(email({ h: true }))!;
     expect(sourceMailboxOf(email({ h: true }), target)?.id).toBe('h');
     expect(sourceMailboxOf(email({ 'c:a': true }), target)).toBeUndefined();
+  });
+});
+
+describe('rules on a folder', () => {
+  beforeEach(() => {
+    useAuthStore.setState({ client, activeAccountId: 'login-a' } as never);
+    useEmailStore.setState({ mailboxes, selectedMailbox: 'a', viewingAccountId: null, accountMailboxes: {} } as never);
+  });
+
+  it('runs a group folder\'s rules from the group\'s own script, under its server ids', () => {
+    const resolved = resolveMailboxRuleTarget(mailboxes[2])!;
+    expect(resolved.target).toMatchObject({ shared: true, accountId: 'c', sieveAccountId: 'c', supportsSieve: true });
+    expect(resolved.mailbox.id).toBe('a');
+    expect(resolved.target.mailboxes.map((m) => m.id)).toEqual(['a']);
+  });
+
+  it('offers no rules for a group whose script the login cannot reach', () => {
+    useAuthStore.setState({ client: { ...client, getSieveAccounts: () => [{ id: 'd', name: 'usera', isPrimary: true }] } } as never);
+    expect(resolveMailboxRuleTarget(mailboxes[2])?.target.supportsSieve).toBe(false);
+  });
+
+  it('gives a unified row one folder per account in its scope', () => {
+    const scope = [
+      { accountId: 'login-a', accountLabel: 'usera', client, mailboxes, clientAccountId: 'login-a', jmapAccountId: 'd' },
+      { accountId: 'c', accountLabel: 'Group', client, mailboxes, clientAccountId: 'login-a', jmapAccountId: 'c', isShared: true },
+    ];
+    const targets = resolveUnifiedRuleTargets('inbox', scope as never);
+    expect(targets.map((t) => [t.label, t.target.sieveAccountId, t.mailbox.id])).toEqual([['usera', 'd', 'a'], ['Group', 'c', 'a']]);
   });
 });
 
@@ -80,6 +112,30 @@ describe('List-Id of list rows', () => {
     expect(knownListId(target, opened)).toBe('news.example.org');
     const withoutList = email({ a: true }, { headers: { Subject: 'x' } } as Partial<Email>);
     expect(knownListId(target, withoutList)).toBeNull();
+  });
+
+  it('reads X-Spam-Status bypass reasons from opened messages and list-row fetches (#2076)', async () => {
+    const getEmailFields = async (ids: string[]) => ids.map((id) => ({
+      id,
+      'header:List-Id:asText': null,
+      'header:List-Id': null,
+      // The relay's own verdict stands below the server's.
+      'header:X-Spam-Status:all': id === 'bypassed' ? [' No, reason=card-exists', ' No, score=-0.1'] : [' No, score=-0.5'],
+    }));
+    const target = { key: 'k-spam-bypass', accountId: 'd', client: { getEmailFields } } as unknown as QuickRuleTarget;
+    const rows = [
+      email({ a: true }, { id: 'bypassed' } as Partial<Email>),
+      email({ a: true }, { id: 'clean' } as Partial<Email>),
+    ];
+    expect(rows.map((e) => knownSpamBypass(target, e))).toEqual([undefined, undefined]);
+    await loadListIds(target, rows);
+    expect(rows.map((e) => knownSpamBypass(target, e))).toEqual([true, false]);
+
+    const openedTrusted = email({ a: true }, {
+      id: 'open-trusted',
+      headers: { 'x-spam-status': 'No, reason=trusted-reply', Subject: 'Re: hi' },
+    } as Partial<Email>);
+    expect(knownSpamBypass(target, openedTrusted)).toBe(true);
   });
 });
 

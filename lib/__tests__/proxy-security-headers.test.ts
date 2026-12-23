@@ -292,3 +292,59 @@ describe('isStaticAssetPath', () => {
     expect(isStaticAssetPath('/plugin-sandbox')).toBe(false);
   });
 });
+
+// Camera and microphone are off, but an inline app the operator granted them
+// needs its origin in the header (and the document itself, through which a
+// frame inherits): no frame's `allow` widens it.
+describe('Permissions-Policy for the operator\'s sidebar apps', () => {
+  afterEach(() => {
+    vi.mocked(configManager.getPolicy).mockImplementation(() => ({ features: { pluginsEnabled: false } }) as never);
+  });
+
+  const withApps = (defaultSidebarApps: unknown[]) =>
+    vi.mocked(configManager.getPolicy).mockImplementation(() => ({ features: {}, defaultSidebarApps }) as never);
+  const chat = { id: 'admin-app-chat', name: 'Chat', url: 'https://chat.example.com/team', icon: 'Globe', openMode: 'inline', showOnMobile: false };
+
+  it('turns camera and microphone off without such an app', async () => {
+    withApps([{ ...chat, allow: ['clipboard-write', 'fullscreen'] }]);
+    expect((await load('/en/mail')).headers.get('permissions-policy'))
+      .toBe('camera=(), microphone=(), geolocation=(), payment=()');
+  });
+
+  it('names the app\'s origin, and the document\'s own, for what it was granted', async () => {
+    withApps([
+      { ...chat, allow: ['microphone', 'camera'] },
+      { ...chat, id: 'admin-app-talk', url: 'https://talk.example.com', allow: ['microphone'] },
+    ]);
+    expect((await load('/en/mail')).headers.get('permissions-policy')).toBe(
+      'camera=(self "https://chat.example.com"), microphone=(self "https://chat.example.com" "https://talk.example.com"), geolocation=(), payment=()'
+    );
+  });
+
+  it('never for an app that opens in a tab', async () => {
+    withApps([{ ...chat, openMode: 'tab', allow: ['microphone', 'camera'] }]);
+    expect((await load('/en/mail')).headers.get('permissions-policy'))
+      .toBe('camera=(), microphone=(), geolocation=(), payment=()');
+  });
+});
+
+// #1806: which scope a page is for isn't known to the proxy, so a scope's own
+// inline apps are allowed in the headers as Everyone's are.
+describe("a scope's own sidebar apps", () => {
+  afterEach(() => {
+    vi.mocked(configManager.getPolicy).mockImplementation(() => ({ features: { pluginsEnabled: false } }) as never);
+  });
+
+  const crm = { id: 'admin-app-crm', name: 'CRM', url: 'https://crm.org-a.test/app', icon: 'Globe', openMode: 'inline', showOnMobile: false, allow: ['microphone'] };
+
+  it('can be framed and granted what the admin allowed', async () => {
+    vi.mocked(configManager.getPolicy).mockImplementation(() => ({
+      features: {},
+      defaultSidebarApps: [],
+      scopes: [{ id: 'org-a', label: 'Org A', match: { domains: ['org-a.test'] }, policy: { defaultSidebarApps: [crm] } }],
+    }) as never);
+    const res = await load('/en/mail');
+    expect(/frame-src [^;]*/.exec(res.headers.get('content-security-policy') ?? '')?.[0]).toContain('https://crm.org-a.test');
+    expect(res.headers.get('permissions-policy')).toBe('camera=(), microphone=(self "https://crm.org-a.test"), geolocation=(), payment=()');
+  });
+});

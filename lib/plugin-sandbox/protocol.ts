@@ -25,8 +25,32 @@ export interface RegionalSnapshot {
   firstDayOfWeek: 0 | 1 | 6;
 }
 
+/**
+ * A signature as it travels: the algorithm id (lib/pqc/ids.ts) and the signature, base64. A reader
+ * takes only the ids it knows and never reads another one as Ed25519.
+ */
+export interface BundleSignature {
+  alg: string;
+  signature: string;
+  /**
+   * What a hybrid signature covers: a statement of the plugin, its version,
+   * tier, permissions and bundle hash (bundle-statement.ts). Ed25519
+   * signatures cover the code itself and have none.
+   */
+  statement?: string;
+}
+
+/**
+ * In both init payloads: the server's signatures for a frame on the plugin origin, one per
+ * algorithm the server signs with. The frame takes the one its key (BUNDLE_KEY_META) is for.
+ */
+export interface SignedCode {
+  codeSignatures?: BundleSignature[];
+}
+
 /** Initialisation payload for a background-instance iframe (one per plugin). */
-export interface BackgroundInit {
+
+export interface BackgroundInit extends SignedCode {
   mode: 'background';
   pluginId: string;
   /**
@@ -55,7 +79,7 @@ export interface BackgroundInit {
 }
 
 /** Initialisation payload for a slot-instance iframe (one per slot mount). */
-export interface SlotInit {
+export interface SlotInit extends SignedCode {
   mode: 'slot';
   pluginId: string;
   /** Execution tier (mirrors `BackgroundInit.tier`). */
@@ -68,6 +92,12 @@ export interface SlotInit {
    * controls at the bottom (a chat input). Only for panel slots.
    */
   fill?: boolean;
+  /**
+   * Started ahead of need into the host's lot of kept frames
+   * (frame-keeper.ts prewarmFrame): the bundle runs, the component doesn't
+   * mount until a `props-update` with `remount`.
+   */
+  parked?: boolean;
   /** Same bundle code as the background instance. */
   code: string;
   /**
@@ -101,6 +131,12 @@ export interface SlotInit {
   theme: ThemeSnapshot;
   /** Mirrors `BackgroundInit.hostFeatures`. */
   hostFeatures?: HostFeaturesView;
+  /**
+   * "No downloads" (the strictest signed-in account): the runtime refuses
+   * the context menu and dragging on pictures in the frame. Host pushes
+   * changes via 'device-policy'.
+   */
+  noDownloads?: boolean;
 }
 
 export type InitPayload = BackgroundInit | SlotInit;
@@ -119,7 +155,7 @@ export interface InitDoneMsg {
   /** Hook names the plugin registered. The host installs proxy handlers. */
   hooks: string[];
   /** Slots the plugin claims. Used by the host to know when a slot is offered. `fill`: a panel slot that fills its panel (see slot-layout.ts). */
-  slots: Array<{ name: SlotName; hasShouldShow: boolean; order: number; fill?: boolean; startFolded?: boolean }>;
+  slots: Array<{ name: SlotName; hasShouldShow: boolean; order: number; fill?: boolean; startFolded?: boolean; placeholderHeight?: number }>;
   /**
    * Keyboard shortcuts the plugin declares. The host installs a global
    * keydown listener that dispatches to the `shortcut:<id>` hook when the
@@ -185,6 +221,18 @@ export interface SlotResizeMsg {
  */
 export interface FrameEscapeMsg { type: 'frame-escape'; }
 
+/**
+ * A background frame has run the bundle: its hook handlers (and shortcuts as
+ * `shortcut:<id>`) can be called from now, while activate() may still run.
+ */
+export interface HooksDeclaredMsg { type: 'hooks-declared'; hooks: string[]; }
+
+/** A kept frame has drawn the props of `props-update` number `seq` (its size went out just before). */
+export interface PropsDrawnMsg { type: 'props-drawn'; seq: number; }
+
+/** The plugin's slot component threw while rendering; the frame draws nothing. */
+export interface SlotErrorMsg { type: 'slot-error'; error: string; }
+
 export interface SlotShouldShowResultMsg {
   type: 'slot-should-show-result';
   id: string;
@@ -233,6 +281,56 @@ export interface FloatingDropdownCloseMsg {
   id: string;
 }
 
+// ─── Kit Menu drawn by the host ──────────────────────────────
+// The kit's Menu (ui-kit/menu.tsx) hands its items to the host, which draws
+// them outside the frame (plugin-floating-menu.tsx) and answers with the id
+// of the item picked. Only text, an app icon name and flags cross; the host
+// checks them (floating-menu-sanitize.ts) and names the plugin in the menu.
+
+export interface FloatingMenuItem {
+  /** Answered back in floating-menu-select. */
+  id: string;
+  kind: 'item' | 'check' | 'radio' | 'separator' | 'header';
+  label?: string;
+  /** An app icon name, as api.ui.setActions takes. */
+  icon?: string;
+  /** A second line under the label. */
+  hint?: string;
+  /** A key combination shown at the row's end, e.g. "Ctrl+Shift+K". */
+  shortcut?: string;
+  checked?: boolean;
+  danger?: boolean;
+  disabled?: boolean;
+}
+
+export interface FloatingMenuOpenMsg {
+  type: 'floating-menu-open';
+  id: string;
+  /** The trigger's box in the frame. */
+  rect: FloatingDropdownRect;
+  /** Line the menu up with the trigger's start (default) or end edge. */
+  align?: 'start' | 'end';
+  /** The menu's accessible name. */
+  label?: string;
+  items: FloatingMenuItem[];
+}
+
+export interface FloatingMenuCloseMsg {
+  type: 'floating-menu-close';
+  id: string;
+}
+
+export interface FloatingMenuSelectMsg {
+  type: 'floating-menu-select';
+  id: string;
+  itemId: string;
+}
+
+export interface FloatingMenuDismissMsg {
+  type: 'floating-menu-dismiss';
+  id: string;
+}
+
 export type SandboxToHost =
   | ReadyMsg
   | InitDoneMsg
@@ -242,11 +340,16 @@ export type SandboxToHost =
   | HookResultMsg
   | SlotResizeMsg
   | FrameEscapeMsg
+  | SlotErrorMsg
+  | PropsDrawnMsg
+  | HooksDeclaredMsg
   | ThemeAppliedMsg
   | SlotShouldShowResultMsg
   | FloatingDropdownOpenMsg
   | FloatingDropdownUpdateMsg
-  | FloatingDropdownCloseMsg;
+  | FloatingDropdownCloseMsg
+  | FloatingMenuOpenMsg
+  | FloatingMenuCloseMsg;
 
 // ─── Host → Sandbox messages ─────────────────────────────────
 
@@ -258,6 +361,9 @@ export interface ApiResponseMsg {
   ok: boolean;
   result?: unknown;
   error?: string;
+  /** For an error a plugin tells apart: its name and code (api-errors.ts). */
+  errorName?: string;
+  errorCode?: string;
 }
 
 export interface HookInvokeMsg {
@@ -265,6 +371,8 @@ export interface HookInvokeMsg {
   id: string;
   hookName: string;
   args: unknown[];
+  /** The arguments as JSON in place of `args`: one copy shared by every plugin (plain-data.ts). */
+  argsJson?: string;
 }
 
 export interface LocaleChangeMsg {
@@ -278,19 +386,55 @@ export interface LocaleChangeMsg {
 /** Host → sandbox: the resolved theme changed; re-inject the slot's theme CSS. */
 export interface ThemeChangeMsg { type: 'theme-change'; theme: ThemeSnapshot; }
 
+/** "No downloads" turned on or off while a slot frame runs (SlotInit.noDownloads). */
+export interface DevicePolicyMsg { type: 'device-policy'; noDownloads: boolean; }
+
 /** Host → sandbox: the user changed this plugin's settings. */
 export interface SettingsChangeMsg { type: 'settings-change'; settings: Record<string, unknown>; }
+
+/**
+ * Host → sandbox: one of the plugin's storage keys changed (api.storage.onChange),
+ * in this tab, another tab or another browser of the account. `value` is the
+ * new value, null with `removed` when the key went.
+ */
+export interface StorageChangeMsg { type: 'storage-change'; key: string; value: unknown; removed: boolean; }
+
+/**
+ * Host → sandbox: the administrator changed the plugin's settings
+ * (api.config.onChange). `config` is what plugin.getConfig returns now:
+ * the settings any user may read, never secrets.
+ */
+export interface ConfigChangeMsg { type: 'config-change'; config: Record<string, unknown>; }
 
 /** Host → sandbox: a Bulwark feature that replaces plugins was turned on or off. */
 export interface HostChangeMsg { type: 'host-change'; features: HostFeaturesView; }
 
-export interface PropsUpdateMsg { type: 'props-update'; props: Record<string, unknown>; }
+/**
+ * New props for a slot frame. With `remount`, a kept frame taken back for a
+ * new place (frame-keeper.ts): the component mounts afresh with these props,
+ * and the frame answers `props-drawn` with the same number once it has.
+ */
+export interface PropsUpdateMsg {
+  type: 'props-update';
+  props: Record<string, unknown>;
+  /** The props as JSON in place of `props`: one copy shared by every frame they go to (plain-data.ts). */
+  propsJson?: string;
+  remount?: number;
+}
+
+/**
+ * A slot frame goes into the host's lot of kept frames: the runtime unmounts
+ * the component and drops its props until a `props-update` with `remount`.
+ */
+export interface SlotParkMsg { type: 'slot-park'; }
 
 export interface SlotShouldShowMsg {
   type: 'slot-should-show';
   id: string;
   slot: SlotName;
   context: unknown;
+  /** The context as JSON in place of `context` (plain-data.ts). */
+  contextJson?: string;
 }
 
 /** Host → sandbox: a piece of a streamed api.proxy.fetch response. */
@@ -299,6 +443,20 @@ export interface StreamChunkMsg { type: 'stream-chunk'; streamId: string; chunk:
 export interface StreamEndMsg { type: 'stream-end'; streamId: string; error?: string; }
 /** Host → sandbox: upload progress of an api.proxy.fetch request. */
 export interface StreamProgressMsg { type: 'stream-progress'; streamId: string; loaded: number; total: number; }
+
+/**
+ * Host → sandbox: news of an api.http.eventSource subscription: the
+ * connection stands, an event arrived, or the connection failed (`closed`:
+ * for good; else the host is reconnecting).
+ */
+export interface EventStreamMsg {
+  type: 'event-stream';
+  streamId: string;
+  event:
+    | { kind: 'open' }
+    | { kind: 'event'; type: string; data: string; lastEventId: string }
+    | { kind: 'error'; message: string; status?: number; closed: boolean };
+}
 
 export interface FloatingDropdownSelectMsg {
   type: 'floating-dropdown-select';
@@ -322,18 +480,25 @@ export type HostToSandbox =
   | StreamChunkMsg
   | StreamEndMsg
   | StreamProgressMsg
+  | EventStreamMsg
   | ApiResponseMsg
   | CallbackResponseMsg
   | HookInvokeMsg
   | LocaleChangeMsg
   | ThemeChangeMsg
+  | DevicePolicyMsg
   | SettingsChangeMsg
+  | StorageChangeMsg
+  | ConfigChangeMsg
   | HostChangeMsg
   | PropsUpdateMsg
+  | SlotParkMsg
   | SlotShouldShowMsg
   | FloatingDropdownSelectMsg
   | FloatingDropdownHighlightMsg
-  | FloatingDropdownDismissMsg;
+  | FloatingDropdownDismissMsg
+  | FloatingMenuSelectMsg
+  | FloatingMenuDismissMsg;
 
 // ─── Constants ───────────────────────────────────────────────
 
@@ -342,9 +507,46 @@ export type HostToSandbox =
 export const SANDBOX_PATH = '/plugin-sandbox';
 
 /**
+ * Marks a hand-made host message in tests (lib/__tests__/helpers/host-message.ts).
+ * The runtime reads it only while NODE_ENV is "test"; the sandbox build
+ * defines NODE_ENV as "production", so a shipped frame never does.
+ */
+export const TEST_HOST_MESSAGE = Symbol.for('bulwark.test.host-message');
+
+/**
  * Path used for the privileged (same-origin) sandbox iframe `src`. A distinct
  * route so the iframe gets `allow-same-origin` (real WebCrypto + IndexedDB)
  * while keeping the same CSP relaxations as the untrusted sandbox. Matched in
  * `proxy.ts`. Serves the same document (sandbox-document.ts).
  */
 export const SANDBOX_PRIVILEGED_PATH = '/plugin-sandbox-privileged';
+
+/**
+ * `<meta name>` of the sandbox document that names the webmail's origin when
+ * the document is served on the plugin origin (frame-origin.ts). proxy.ts
+ * hands it to the route in the request header of the same name.
+ */
+export const HOST_ORIGIN_META = 'bulwark-host-origin';
+export const HOST_ORIGIN_HEADER = 'x-plugin-host-origin';
+
+/**
+ * A frame on the plugin origin does not take its code on trust from the page
+ * that frames it: that page is what the separate origin is there to keep out,
+ * and a script on it could otherwise hand a new frame a bundle of its own.
+ * The frame runs a bundle only with the server's signature for a privileged
+ * frame, which the server makes for privileged plugins alone, and it checks
+ * that against the key the server wrote into its own document.
+ *
+ * `mldsa65-ed25519` signs the code under the context
+ * SIGNATURE_CONTEXTS.privilegedFrameBundle (lib/pqc/ids.ts). `ed25519`, from
+ * a server without the hybrid key, signs this prefix and the code.
+ */
+export const FRAME_BUNDLE_SIGNATURE_PREFIX = 'bulwark-privileged-frame-bundle-v1\n';
+/**
+ * `<meta name>` of the sandbox document with the key a privileged frame checks
+ * against, as JSON `{ "alg", "publicKey" }` (raw key, base64): the hybrid key
+ * when the server has one, else the Ed25519 key.
+ */
+export const BUNDLE_KEY_META = 'bulwark-bundle-key';
+/** Response header of the bundle route with the Ed25519 frame signature (base64), for frames of older versions. */
+export const FRAME_SIGNATURE_HEADER = 'X-Bundle-Frame-Signature';

@@ -3,25 +3,29 @@ import { logger } from '@/lib/logger';
 import { JmapAuthVerificationError, resolveJmapIdentity } from '@/lib/auth/verify-jmap-auth';
 import { cookies } from 'next/headers';
 import { setStalwartAuthContext } from '@/lib/stalwart/auth-context';
+import { accountSlotFromBody } from '@/lib/stalwart/credentials';
 import { readSignInStamp, writeSignInStamp } from '@/lib/auth/session-age';
 import { refreshTokenCookieName } from '@/lib/oauth/tokens';
 import { configManager } from '@/lib/admin/config-manager';
-import { isPublicHttpUrl } from '@/lib/security/url-guard';
+import { isBasicAuthHeader, passwordSignInDisabled } from '@/lib/auth/password-sign-in';
 import { recordLogin } from '@/lib/telemetry/login-tracker';
-import { parseJmapServers, resolveTrustedJmapUrl } from '@/lib/admin/jmap-servers';
+import { pinUpstreamJmapUrl, upstreamRefusalResponse } from '@/lib/stalwart/upstream';
 import { MAX_ACCOUNT_SLOTS } from '@/lib/account-utils';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
+import { rejectNonJsonBody } from '@/app/api/auth/json-request';
 import { insecureCookieHint, verificationFailureBody } from '@/lib/auth/verification-failure';
 import { loginClientAddress } from '@/lib/auth/client-address';
 import { LOGIN_BUDGET_RETRY_AFTER_SECONDS, reserveLoginAttempt } from '@/lib/auth/verify-budget';
 import { isStoreUnavailable, storeUnavailableResponse } from '@/lib/auth/store-unavailable';
 import { recordStoredCredentialStatus } from '@/lib/stalwart/stored-credential-budget';
 import { devicePolicyServerRefusal } from '@/lib/desktop/server-policy';
+import { internalServerError, invalidJsonBody } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
+import { checkExtraAccountSignIn } from '@/lib/auth/extra-account';
 
 function getSlot(request: NextRequest, bodySlot: unknown): number {
-  if (typeof bodySlot === 'number' && bodySlot >= 0 && bodySlot < MAX_ACCOUNT_SLOTS) {
-    return bodySlot;
-  }
+  const fromBody = accountSlotFromBody(bodySlot);
+  if (fromBody !== null) return fromBody;
 
   const raw = request.nextUrl.searchParams.get('slot');
   if (raw === null) return 0;
@@ -35,13 +39,24 @@ export async function POST(request: NextRequest) {
   // so a cross-site top-level POST would otherwise reach this handler.
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
+  const notJson = rejectNonJsonBody(request);
+  if (notJson) return notJson;
   let upstreamUrl = '';
   let upstreamTrusted = false;
   try {
-    const { serverUrl, username, authHeader, slot: bodySlot } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { serverUrl, username, authHeader, slot: bodySlot } = json;
 
-    if (!serverUrl || !username || !authHeader) {
+    if (!serverUrl || !username || typeof authHeader !== 'string' || !authHeader) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
+    }
+
+    // Under OAUTH_ONLY only the identity provider's tokens make a context: a
+    // password or app password sent as Basic is refused (GHSA-pgpj-r2xr-985r).
+    await configManager.ensureLoaded();
+    if (isBasicAuthHeader(authHeader) && passwordSignInDisabled()) {
+      return NextResponse.json({ error: 'Basic authentication is disabled' }, { status: 403 });
     }
 
     const refusedByDevice = devicePolicyServerRefusal(serverUrl);
@@ -50,30 +65,20 @@ export async function POST(request: NextRequest) {
     // Pin the upstream URL to a configured JMAP server (single `jmapServerUrl`
     // or any entry in `jmapServers`). Falls back to the request URL only when
     // `allowCustomJmapEndpoint` is enabled, and even then it must be public.
-    await configManager.ensureLoaded();
-    const configuredServerUrl =
-      configManager.get<string>('jmapServerUrl', '') ||
-      process.env.JMAP_SERVER_URL ||
-      process.env.NEXT_PUBLIC_JMAP_SERVER_URL ||
-      '';
-    const allowCustomEndpoint = configManager.get<boolean>('allowCustomJmapEndpoint', false);
-    const serverList = parseJmapServers(configManager.get<unknown>('jmapServers', []));
-    const trustedUrl = resolveTrustedJmapUrl(serverUrl, configuredServerUrl, serverList);
-
-    if (trustedUrl) {
-      upstreamUrl = trustedUrl;
-      upstreamTrusted = true;
-    } else if (allowCustomEndpoint) {
-      if (!(await isPublicHttpUrl(serverUrl))) {
-        return NextResponse.json({ error: 'Server URL is not allowed' }, { status: 400 });
-      }
-      upstreamUrl = serverUrl;
-      upstreamTrusted = false;
-    } else {
-      return NextResponse.json({ error: 'JMAP server not configured' }, { status: 500 });
-    }
+    const pinned = await pinUpstreamJmapUrl(serverUrl);
+    if ('refused' in pinned) return upstreamRefusalResponse(pinned.refused);
+    upstreamUrl = pinned.url;
+    upstreamTrusted = pinned.trusted;
 
     const slot = getSlot(request, bodySlot);
+    // Only as an extra account (#1687): a new sign-in needs a sign-in to
+    // another server here, and its password check carries the login grant.
+    // Renewing the slot's own sign-in to that server needs neither.
+    const extraAccount = await checkExtraAccountSignIn(upstreamUrl, username, {
+      withGrant: isBasicAuthHeader(authHeader),
+      renewing: { slot, authHeader },
+    });
+    if (!extraAccount.ok) return extraAccount.response;
     // Always verify the credential upstream and bind the cookie's `username`
     // to it (GHSA-wxcm-j4jc-9fxq). The encrypted context this route writes is
     // accepted as proof of identity by routes that never contact the mail
@@ -98,6 +103,7 @@ export async function POST(request: NextRequest) {
       ({ serverUrl: normalizedServerUrl, accountName } = await resolveJmapIdentity(upstreamUrl, authHeader, username, {
         trusted: upstreamTrusted,
         clientIp,
+        extraHeaders: extraAccount.headers,
       }));
     } catch (error) {
       // Only a credential the server rejected spends the budget; an outage
@@ -111,7 +117,9 @@ export async function POST(request: NextRequest) {
 
     // A token sign-in's stamp (lib/auth/session-age.ts) knows no account:
     // the token routes never see one. The first verified account names it,
-    // so the maximum session length of its domain applies on renewal.
+    // so the maximum session length of its domain applies on renewal. The
+    // rest of the stamp stays as it is, the server that issued the token
+    // included (lib/oauth/slot-renewal.ts).
     const cookieStore = await cookies();
     const refreshToken = cookieStore.get(refreshTokenCookieName(slot))?.value;
     const stamp = refreshToken ? readSignInStamp(cookieStore, slot, refreshToken) : null;
@@ -121,6 +129,8 @@ export async function POST(request: NextRequest) {
         refreshToken,
         account: accountName,
         ...(stamp.remember !== undefined ? { remember: stamp.remember } : {}),
+        ...(stamp.serverId !== undefined ? { serverId: stamp.serverId } : {}),
+        ...(stamp.customServer ? { customServer: stamp.customServer } : {}),
       });
     }
 
@@ -146,9 +156,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    logger.error('Failed to store Stalwart auth context', {
-      error: error instanceof Error ? error.message : 'Unknown error',
-    });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Failed to store Stalwart auth context', error);
   }
 }

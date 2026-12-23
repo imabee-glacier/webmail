@@ -1,7 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { Check } from "@/components/icons";
 import type { Calendar, CalendarTask } from "@/lib/jmap/types";
 import { useCvdColor } from "@/hooks/use-cvd-color";
@@ -33,7 +33,7 @@ export function CalendarTaskChip({ task, calendar, onToggleComplete, onSelect, t
     <div
       data-calendar-task={task.id}
       className={cn(
-        "start-bar ps-[3px] rounded font-medium flex items-center overflow-hidden",
+        "start-bar ps-[3px] rounded-xs font-medium flex items-center overflow-hidden",
         touch ? "min-h-11 text-xs" : "h-full text-[0.625rem]",
         className,
       )}

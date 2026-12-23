@@ -12,6 +12,9 @@ const log = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), de
 vi.mock('@/lib/logger', () => ({ logger: log }));
 
 import { auditLog, readAuditLog } from '../audit';
+import type { Translate } from '../audit-format';
+import { createTranslator } from 'use-intl/core';
+import de from '@/locales/de/common.json';
 import { getStore, setStoreForTests } from '@/lib/shared-store';
 import { resetLocalStoreForTests } from '@/lib/shared-store/local';
 import { separateFakeStore } from './shared-store-fake';
@@ -46,12 +49,29 @@ describe('audit log on one instance', () => {
     expect(lines).toHaveLength(3);
     expect(lines[2]).toBe('');
     expect(JSON.parse(lines[0])).toMatchObject({ action: 'admin.login', detail: {}, ip: '203.0.113.1' });
-    expect(Object.keys(JSON.parse(lines[0]))).toEqual(['ts', 'action', 'detail', 'ip']);
+    expect(JSON.parse(lines[0])).toEqual({
+      ts: expect.any(String), action: 'admin.login', detail: {}, ip: '203.0.113.1',
+      outcome: 'success', correlationId: expect.stringMatching(/^[a-f0-9]{32}$/),
+    });
     expect(JSON.parse(lines[1]).detail.changes[0]).toEqual({ key: 'sessionSecret', old: '[redacted]', new: '[redacted]' });
 
     const { entries, total } = await readAuditLog();
     expect(total).toBe(2);
     expect(entries.map((e) => e.action)).toEqual(['config.update', 'admin.login']);
+  });
+
+  it('correlates related actions in the server and audit logs, without storing credentials', async () => {
+    const correlationId = 'a'.repeat(32);
+    await auditLog('admin.login_blocked', {}, '203.0.113.2', null, { correlationId });
+    await auditLog('license.activate', {
+      ok: false, nested: [{ access_token: 'private-value' }], url: 'https://user:private-value@example.org/?key=private-value',
+    }, '203.0.113.2', null, { correlationId });
+    const file = await readFile(statePath('audit.log'), 'utf-8');
+    expect(file).not.toContain('private-value');
+    expect(log.info).toHaveBeenLastCalledWith('audit: license.activate', { audit: expect.objectContaining({ correlationId, outcome: 'failure' }) });
+    expect(JSON.stringify(log.info.mock.calls)).not.toContain('private-value');
+    expect((await readAuditLog(1, 50, { q: correlationId })).entries.map(e => e.outcome)).toEqual(['failure', 'denied']);
+    expect((await readAuditLog(1, 50, { outcome: 'denied' })).total).toBe(1);
   });
 
   it('rotates audit.log at 10 MB and keeps three older files', async () => {
@@ -66,10 +86,39 @@ describe('audit log on one instance', () => {
     expect((await readFile(statePath('audit.log.1'), 'utf-8')).endsWith('"ip":"203.0.113.1"}\n')).toBe(true);
     expect(await readFile(statePath('audit.log.2'), 'utf-8')).toBe('one\n');
     expect(await readFile(statePath('audit.log.3'), 'utf-8')).toBe('two\n');
-    expect(await readAuditLog()).toEqual({ entries: [], total: 0 });
+    // The entry moved to audit.log.1 and is still shown.
+    expect((await readAuditLog()).entries.map((e) => e.action)).toEqual(['admin.login']);
 
     await auditLog('admin.logout', {}, '203.0.113.1');
-    expect((await readAuditLog()).entries.map((e) => e.action)).toEqual(['admin.logout']);
+    expect((await readAuditLog()).entries.map((e) => e.action)).toEqual(['admin.logout', 'admin.login']);
+  });
+
+  it('shows the entries of the rotated files too, newest first, with the filter and pages', async () => {
+    await mkdir(path.join(dir, 'state'), { recursive: true });
+    const line = (action: string, n: number) => `${JSON.stringify({ ts: `2026-11-0${n}T00:00:00.000Z`, action, detail: { n }, ip: '203.0.113.1' })}\n`;
+    await writeFile(statePath('audit.log.3'), line('config.update', 1));
+    await writeFile(statePath('audit.log.2'), line('admin.login_failed', 2));
+    await writeFile(statePath('audit.log.1'), line('config.update', 3) + line('admin.login_failed', 4));
+    await auditLog('admin.login', {}, '203.0.113.1');
+
+    const all = await readAuditLog();
+    expect(all.total).toBe(5);
+    expect(all.entries.map((e) => e.action)).toEqual(['admin.login', 'admin.login_failed', 'config.update', 'admin.login_failed', 'config.update']);
+    const changes = await readAuditLog(1, 50, 'config.update');
+    expect(changes.entries.map((e) => (e.detail as { n: number }).n)).toEqual([3, 1]);
+    const second = await readAuditLog(2, 2);
+    expect(second.entries.map((e) => e.action)).toEqual(['config.update', 'admin.login_failed']);
+  });
+
+  it('finds a plugin denial by the words its line shows, in the admin language too', async () => {
+    await auditLog('plugin.approval', { pluginId: 'p', bundleHash: 'h', decision: 'approved' }, '203.0.113.1');
+    await auditLog('plugin.approval', { pluginId: 'p', bundleHash: 'h', decision: 'denied' }, '203.0.113.1');
+    const tDe = createTranslator({ locale: 'de', messages: de, namespace: 'admin.logs' }) as unknown as Translate;
+    const decisions = async (q: string, words?: Translate) =>
+      (await readAuditLog(1, 50, { q }, words)).entries.map((e) => e.detail.decision);
+    expect(await decisions('plugin denied')).toEqual(['denied']);
+    expect(await decisions('plugin abgelehnt', tDe)).toEqual(['denied']);
+    expect(await decisions('plugin approved')).toEqual(['approved']);
   });
 });
 
@@ -102,5 +151,16 @@ describe('audit log with a shared store', () => {
     expect(log.error).toHaveBeenCalledWith('Failed to write audit log', expect.objectContaining({
       entry: expect.objectContaining({ action: 'admin.login_failed', ip: '203.0.113.9' }),
     }));
+  });
+
+  it('applies filters before paging across replicas and propagates outages', async () => {
+    for (const name of ['Alice', 'Bob', 'Alice']) {
+      await auditLog('policy.update', { name }, '203.0.113.2', { via: 'group', name });
+    }
+    const page = await readAuditLog(2, 1, { actor: 'ali', q: '203.0', action: 'policy.update', outcome: 'success' });
+    expect(page.total).toBe(2);
+    expect(page.entries.map(e => e.actor?.name)).toEqual(['Alice']);
+    store.down = true;
+    await expect(readAuditLog()).rejects.toThrow();
   });
 });

@@ -2,7 +2,7 @@ import { render, screen, fireEvent, waitFor, cleanup, act } from '@testing-libra
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import React from 'react';
 import { EmailComposer } from '../email-composer';
-import { resetSendPipeline } from '@/lib/outgoing/send-pipeline';
+import { registerPreSendCheck, resetSendPipeline } from '@/lib/outgoing/send-pipeline';
 import { usePolicyStore } from '@/stores/policy-store';
 import { DEFAULT_POLICY } from '@/lib/admin/types';
 import { DEFAULT_ORGANISATION_POLICY } from '@/lib/admin/organisation-policy';
@@ -76,6 +76,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -88,7 +89,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
     onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
+    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed', interceptOutcomeTogether: async () => 'allowed' },
     onComposeSend: { takeOver: hooks.takeOver },
     onTransformOutgoingEmail: { transform: hooks.transform },
   },
@@ -102,8 +103,10 @@ vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtmlForDisplay: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
   sanitizePluginBodyHtml: (v: string) => v,
+}));
+vi.mock('@/lib/html-escape', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/html-escape')>()),
   escapeHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 vi.mock('@/lib/email-threading', () => ({ computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }) }));
 vi.mock('@/lib/sub-addressing', () => ({ generateSubAddress: () => '' }));
@@ -157,6 +160,17 @@ describe('composer: classification label', () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend.mock.calls[0][0].subject).toBe('Budget');
     expect(onSend.mock.calls[0][0].labelHeaders).toBeUndefined();
+  });
+
+  it.each(['default', 'handled', 'failed', 'aborted'])('keeps the draft without an encrypted submission (%s)', async outcome => {
+    useLabels({ defaultId: 'confidential', list: generic.list.map(l => ({ ...l, requireEncryption: true })) });
+    hooks.takeOver.mockResolvedValue(outcome);
+    const onSend = renderComposer();
+    await send();
+    await waitFor(() => expect(hooks.takeOver).toHaveBeenCalled());
+    if (outcome === 'aborted') expect(hooks.toastError).not.toHaveBeenCalled();
+    else expect(hooks.toastError).toHaveBeenCalledWith(outcome === 'failed' ? 'send_plugin_failed' : 'encryption_required');
+    expect(onSend).not.toHaveBeenCalled();
   });
 
   it('blocks sending until a required label is picked, then stamps it', async () => {
@@ -227,6 +241,29 @@ describe('composer: classification label', () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend.mock.calls[0][0].subject).toBe('Budget');
     expect(onSend.mock.calls[0][0].labelHeaders).toBeUndefined();
+  });
+
+  // #2130: a label picked while a check waits makes another message, and
+  // that one goes, with the label it was checked with. The check isn't asked
+  // again: the label isn't part of what it looked at.
+  it('sends the label picked while a pre-send check waited', async () => {
+    useLabels({ defaultId: 'internal' });
+    let release: () => void = () => {};
+    const check = vi.fn(async () => {
+      if (check.mock.calls.length === 1) await new Promise<void>((resolve) => { release = resolve; });
+      return true;
+    });
+    registerPreSendCheck('held', 10, check);
+    const onSend = renderComposer();
+    await send();
+    await waitFor(() => expect(check).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByTestId('composer-classification-trigger'));
+    fireEvent.click(screen.getByTestId('composer-classification-option-confidential'));
+    await act(async () => { release(); });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0][0].subject).toBe('[Confidential] Budget');
+    expect(onSend.mock.calls[0][0].labelHeaders?.['header:X-Classification:asText']).toBe('Confidential');
   });
 
   it('hands a crypto takeover the labelled subject', async () => {

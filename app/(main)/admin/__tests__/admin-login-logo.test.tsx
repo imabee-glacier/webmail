@@ -13,12 +13,24 @@ vi.mock('@/hooks/use-config', () => ({
   }),
 }));
 
-const { default: AdminLoginPage } = await import('../login/page');
+vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) }));
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => {
+  const { createTranslator } = await import('use-intl/core');
+  const messages = (await import('@/locales/en/common.json')).default;
+  return {
+    useTranslations: (namespace?: string) => createTranslator({ locale: 'en', messages, namespace: namespace as never }),
+    useLocale: () => 'en',
+    useFormatter: () => ({ dateTime: (d: Date | string) => String(d), relativeTime: (d: Date | string) => String(d), number: (n: number) => String(n) }),
+  };
+});
+
+const { AdminLoginForm } = await import('../login/_login-form');
 
 describe('admin sign-in logo', () => {
   it('sends the light and the dark logo, each for its theme', () => {
     const container = document.createElement('div');
-    container.innerHTML = renderToString(<AdminLoginPage />);
+    container.innerHTML = renderToString(<AdminLoginForm passwordLogin sso={false} />);
     const logos = [...container.querySelectorAll('img')].map((img) => [img.getAttribute('src'), img.className]);
     expect(logos).toEqual([
       ['/branding/light.svg', expect.stringContaining('dark:hidden')],

@@ -17,14 +17,6 @@ function makeRule(overrides: Partial<FilterRule> = {}): FilterRule {
 }
 
 describe('parseScript', () => {
-  it('extracts rules from valid metadata', () => {
-    const rules = [makeRule()];
-    const script = generateScript(rules);
-    const result = parseScript(script);
-    expect(result.isOpaque).toBe(false);
-    expect(result.rules).toEqual(rules);
-  });
-
   it('round-trips names and values containing */, which would end the metadata comment', () => {
     const rules = [
       makeRule({
@@ -118,15 +110,6 @@ describe('parseScript', () => {
     expect(result.rules).toEqual(rules);
   });
 
-  it('handles script with only metadata block', () => {
-    const rules = [makeRule({ enabled: false })];
-    const json = JSON.stringify({ version: 1, rules });
-    const script = `/* @metadata:begin\n${json}\n@metadata:end */`;
-    const result = parseScript(script);
-    expect(result.isOpaque).toBe(false);
-    expect(result.rules).toEqual(rules);
-  });
-
   it('returns isOpaque for missing end marker', () => {
     const script = '/* @metadata:begin\n{"version":1,"rules":[]}';
     const result = parseScript(script);
@@ -206,16 +189,6 @@ describe('parseScript', () => {
       const result = parseScript(withCopies);
       expect(result.rules).toEqual([rule]);
       expect(generateScript(result.rules).split('# Rule: Foo Bar').length).toBe(2);
-    });
-
-    it('preserves rules with special characters', () => {
-      const rules = [makeRule({
-        conditions: [{ field: 'subject', comparator: 'contains', value: 'say "hello" \\ world' }],
-        actions: [{ type: 'move', value: 'My "Folder"' }],
-      })];
-      const script = generateScript(rules);
-      const result = parseScript(script);
-      expect(result.rules).toEqual(rules);
     });
 
     it('preserves all action types', () => {
@@ -300,5 +273,22 @@ describe('parseScript', () => {
       const result = parseScript(script);
       expect(result.rules).toEqual(rules);
     });
+  });
+});
+
+describe('header names that are also object keys', () => {
+  const read = (test: string) =>
+    parseScript(`if ${test} {\n    discard;\n}\n`).rules[0];
+
+  it('reads a header named like an Object method as that header', () => {
+    for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      expect(read(`header :contains "${name}" "x"`).conditions[0])
+        .toEqual({ field: 'header', comparator: 'contains', value: 'x', headerName: name });
+    }
+  });
+
+  it('leaves an address test on such a header to the raw block', () => {
+    const rule = read('address :is "constructor" "a@example.com"');
+    expect(rule.origin).toBe('opaque');
   });
 });

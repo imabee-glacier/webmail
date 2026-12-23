@@ -1,4 +1,4 @@
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Calendar, CalendarEvent } from '@/lib/jmap/types';
 import { useCalendarStore } from '@/stores/calendar-store';
@@ -25,7 +25,6 @@ vi.mock('@/components/plugins/app-top-banner-slot', () => ({ AppTopBannerSlot: (
 vi.mock('@/hooks/use-refresh-gesture', () => ({ useRefreshGesture: () => ({ indicator: null }) }));
 vi.mock('@/hooks/use-calendar-push-refresh', () => ({ useCalendarPushRefresh: () => {} }));
 vi.mock('@/hooks/use-account-principal-emails', () => ({ useAccountPrincipalEmails: () => [] }));
-vi.mock('../participant-availability', () => ({ ParticipantAvailability: () => null }));
 vi.mock('@/hooks/use-config', () => ({ useConfig: () => ({ demoMode: false }) }));
 
 import { CalendarApp } from '../calendar-app';
@@ -79,5 +78,35 @@ describe('CalendarApp event editor (pim-25)', () => {
     expect(sheet.className).toMatch(/\bend-0\b/);
     expect(sheet.className).not.toMatch(/\bflex-shrink-0\b/);
     expect(sheet.parentElement!.className).toMatch(/\brelative\b/);
+    // Toasts stand beside a sheet at the window's end, or above its buttons (pim-p2-19).
+    expect(screen.getByTestId('event-panel')).toHaveAttribute('data-end-sheet');
+    expect(within(editor).getByRole('button', { name: 'form.save' }).closest('[data-toast-avoid="bottom"]')).not.toBeNull();
+  });
+});
+
+// #1757: the sheet's 400 px were cramped for a description and attendees.
+// Expand shows the same editor as a large dialog, with what was typed.
+describe('CalendarApp event editor expanded (#1757)', () => {
+  it('expands the sheet into a large dialog and back, keeping the form', async () => {
+    render(<CalendarApp />);
+    fireEvent.keyDown(document.body, { key: 'n', code: 'KeyN' });
+    const editor = await screen.findByRole('dialog', { name: 'events.create' });
+    const title = screen.getByLabelText('form.title');
+    fireEvent.change(title, { target: { value: 'Offsite planning' } });
+
+    fireEvent.click(screen.getByTestId('event-editor-expand'));
+    const panel = screen.getByTestId('event-panel');
+    expect(panel).toHaveAttribute('data-expanded');
+    expect(panel.className).not.toMatch(/\bw-\[400px\]/);
+    expect(editor).toHaveAttribute('aria-modal', 'true');
+    // The same form, not a new one.
+    expect(screen.getByLabelText('form.title')).toBe(title);
+    expect(title).toHaveValue('Offsite planning');
+
+    // Escape goes back to the sheet first, as the composer's full screen does.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByTestId('event-panel')).not.toHaveAttribute('data-expanded');
+    expect(screen.getByTestId('event-panel').className).toMatch(/\bw-\[400px\]/);
+    expect(screen.getByRole('dialog', { name: 'events.create' })).toBe(editor);
   });
 });

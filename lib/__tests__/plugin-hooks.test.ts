@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { HookBus, pluginErrorTracker, removeAllPluginHooks, clearAllHooks, emailHooks, calendarHooks, isExternalAttachmentResult, setHookDialogGate, renderHooks } from '../plugin-hooks';
+import { removeAllPluginHooks, clearAllHooks, emailHooks, calendarHooks, isExternalAttachmentResult, renderHooks } from '../plugin-hooks';
+import { HookBus, pluginErrorTracker, setHookDialogGate, setHookVetoNotifier } from '../plugin-hook-bus';
 import { awaitPrompt, hasDialogFor, head, resolveHead, whenNoDialogFor, resetDialogLimits } from '../plugin-sandbox/host-dialog';
 import type { CalendarEventFormView } from '../plugin-types';
 
@@ -10,24 +11,12 @@ beforeEach(() => {
 
 describe('HookBus', () => {
   describe('register / size / dispose', () => {
-    it('registers a handler', () => {
-      const bus = new HookBus();
-      bus.register('p1', vi.fn());
-      expect(bus.size).toBe(1);
-    });
-
     it('dispose removes the handler', () => {
       const bus = new HookBus();
       const d = bus.register('p1', vi.fn());
+      expect(bus.size).toBe(1);
       d.dispose();
       expect(bus.size).toBe(0);
-    });
-
-    it('registering multiple handlers', () => {
-      const bus = new HookBus();
-      bus.register('p1', vi.fn());
-      bus.register('p2', vi.fn());
-      expect(bus.size).toBe(2);
     });
 
     it('removePlugin removes all handlers for that plugin', () => {
@@ -314,10 +303,6 @@ describe('isExternalAttachmentResult', () => {
 });
 
 describe('PluginErrorTracker', () => {
-  it('is not disabled initially', () => {
-    expect(pluginErrorTracker.isDisabled('some-plugin')).toBe(false);
-  });
-
   it('disables after threshold errors', () => {
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     pluginErrorTracker.record('p1', new Error('1'));
@@ -352,20 +337,7 @@ describe('PluginErrorTracker', () => {
   });
 });
 
-describe('Hook domain instances', () => {
-  it('emailHooks has expected buses', () => {
-    expect(emailHooks.onEmailOpen).toBeInstanceOf(HookBus);
-    expect(emailHooks.onBeforeEmailSend).toBeInstanceOf(HookBus);
-    expect(emailHooks.onAfterEmailDelete).toBeInstanceOf(HookBus);
-    expect(emailHooks.onNewEmailReceived).toBeInstanceOf(HookBus);
-  });
-
-  it('calendarHooks has expected buses', () => {
-    expect(calendarHooks.onCalendarEventOpen).toBeInstanceOf(HookBus);
-    expect(calendarHooks.onBeforeEventCreate).toBeInstanceOf(HookBus);
-    expect(calendarHooks.onEventRsvp).toBeInstanceOf(HookBus);
-  });
-
+describe('onCalendarEventFormSave', () => {
   it('onCalendarEventFormSave pipes a returned patch through transform with the form view', async () => {
     const { calendarFormHooks } = await import('../plugin-hooks');
     const views: CalendarEventFormView[] = [];
@@ -513,5 +485,42 @@ describe('hooks that wait on a plugin dialog (#1302)', () => {
     await vi.advanceTimersByTimeAsync(200);
     expect(await result).toEqual({ html: 'raw' });
     expect(console.error).toHaveBeenCalledWith('[plugin:pgp] Hook error:', expect.any(Error));
+  });
+});
+
+describe('plugin veto notification (#2177)', () => {
+  afterEach(() => {
+    setHookVetoNotifier(null);
+    clearAllHooks();
+  });
+
+  it('notifies once when a user-action intercept hook vetoes (delete, archive, move, compose)', async () => {
+    const notified: string[] = [];
+    setHookVetoNotifier((pluginId) => notified.push(pluginId));
+
+    emailHooks.onBeforeEmailDelete.register('guard-del', () => false);
+    expect(await emailHooks.onBeforeEmailDelete.intercept({ emailIds: ['m1'], permanent: false })).toBe(false);
+    expect(notified).toEqual(['guard-del']);
+
+    emailHooks.onBeforeEmailArchive.register('guard-arch', () => false);
+    expect(await emailHooks.onBeforeEmailArchive.intercept({ emailIds: ['m1'] })).toBe(false);
+    expect(notified).toEqual(['guard-del', 'guard-arch']);
+
+    emailHooks.onBeforeCompose.register('guard-comp', () => false);
+    expect(await emailHooks.onBeforeCompose.intercept({})).toBe(false);
+    expect(notified).toEqual(['guard-del', 'guard-arch', 'guard-comp']);
+  });
+
+  it('does not notify when a hook allows, or on silentVeto background hooks', async () => {
+    const notified: string[] = [];
+    setHookVetoNotifier((pluginId) => notified.push(pluginId));
+
+    emailHooks.onBeforeEmailMove.register('allow-move', () => true);
+    expect(await emailHooks.onBeforeEmailMove.intercept({ emailIds: ['m1'], toMailboxId: 'f1' })).toBe(true);
+    expect(notified).toEqual([]);
+
+    calendarHooks.onBeforeCalendarAlert.register('quiet-alerts', () => false);
+    expect(await calendarHooks.onBeforeCalendarAlert.intercept({ id: 'a1' })).toBe(false);
+    expect(notified).toEqual([]);
   });
 });

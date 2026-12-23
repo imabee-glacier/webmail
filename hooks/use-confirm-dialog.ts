@@ -1,24 +1,8 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useCallback } from "react";
+import { usePromiseDialog } from "@/hooks/use-promise-dialog";
+import { isFullCatalogReady, waitForFullCatalog } from "@/i18n/catalog-ready";
 
-interface ConfirmDialogState {
-  isOpen: boolean;
-  title: string;
-  message: string;
-  confirmText?: string;
-  cancelText?: string;
-  variant: "default" | "destructive";
-  onConfirm: () => void;
-}
-
-const INITIAL_STATE: ConfirmDialogState = {
-  isOpen: false,
-  title: "",
-  message: "",
-  variant: "default",
-  onConfirm: () => {},
-};
-
-interface ConfirmOptions {
+export interface ConfirmOptions {
   title: string;
   message: string;
   confirmText?: string;
@@ -26,58 +10,45 @@ interface ConfirmOptions {
   variant?: "default" | "destructive";
 }
 
+export type ConfirmInput = ConfirmOptions | (() => ConfirmOptions);
+
+function hasMissingText(options: ConfirmOptions): boolean {
+  return !options.title.trim()
+    || !options.message.trim()
+    || (options.confirmText !== undefined && !options.confirmText.trim())
+    || (options.cancelText !== undefined && !options.cancelText.trim());
+}
+
 export function useConfirmDialog() {
-  const [state, setState] = useState<ConfirmDialogState>(INITIAL_STATE);
-  const resolveRef = useRef<((value: boolean) => void) | null>(null);
+  const { request, open, answer, close } = usePromiseDialog<ConfirmOptions, boolean>(false);
+  const onConfirm = useCallback(() => answer(true), [answer]);
 
-  useEffect(() => {
-    return () => {
-      if (resolveRef.current) {
-        resolveRef.current(false);
-        resolveRef.current = null;
+  const confirm = useCallback(async (input: ConfirmInput): Promise<boolean> => {
+    if (typeof input === "function") {
+      if (!isFullCatalogReady()) {
+        const first = input();
+        if (!hasMissingText(first)) return open(first);
+        await waitForFullCatalog();
+        return open(input());
       }
-    };
-  }, []);
-
-  const confirm = useCallback(
-    (options: ConfirmOptions): Promise<boolean> => {
-      return new Promise((resolve) => {
-        resolveRef.current = resolve;
-        setState({
-          isOpen: true,
-          title: options.title,
-          message: options.message,
-          confirmText: options.confirmText,
-          cancelText: options.cancelText,
-          variant: options.variant || "default",
-          onConfirm: () => {
-            resolveRef.current = null;
-            resolve(true);
-          },
-        });
-      });
-    },
-    []
-  );
-
-  const close = useCallback(() => {
-    if (resolveRef.current) {
-      resolveRef.current(false);
-      resolveRef.current = null;
+      return open(input());
     }
-    setState(INITIAL_STATE);
-  }, []);
+    if (!isFullCatalogReady() && hasMissingText(input)) {
+      await waitForFullCatalog();
+    }
+    return open(input);
+  }, [open]);
 
   return {
     dialogProps: {
-      isOpen: state.isOpen,
+      isOpen: request !== null,
       onClose: close,
-      onConfirm: state.onConfirm,
-      title: state.title,
-      message: state.message,
-      confirmText: state.confirmText,
-      cancelText: state.cancelText,
-      variant: state.variant,
+      onConfirm,
+      title: request?.title ?? "",
+      message: request?.message ?? "",
+      confirmText: request?.confirmText,
+      cancelText: request?.cancelText,
+      variant: request?.variant || "default",
     },
     confirm,
   };

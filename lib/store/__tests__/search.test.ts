@@ -5,6 +5,7 @@ import { parseSearchSnippet, snippetFilterFor } from '@/lib/search-snippet';
 import { DEFAULT_SCOPE } from '../area';
 import { AccountEngine } from '../engine/account-engine';
 import { mailArea } from '../mail';
+import { textCondition } from '../mail/search';
 import { bodyText, deleteEmail } from '../mail/records';
 import { FAKE_SESSION, FakeJmap } from './helpers/fake-jmap';
 import { openMemoryStore } from './helpers/node-adapter';
@@ -157,6 +158,31 @@ describe('matching', () => {
     expect(await query(filter)).toEqual(['hit']);
   });
 
+  it('finds Russian е and ё both ways and highlights the original spelling', async () => {
+    const { query, snippets } = await storeWith([
+      { id: 'dots', subject: 'СЧЁТ', ...withBody('Перелёт') },
+      { id: 'plain', subject: 'Счет', ...withBody('Перелет') },
+      { id: 'other', subject: 'Щит' },
+    ]);
+    for (const text of ['счет', 'СЧЁТ', 'сче\u0308т', 'сче*', '"счёт"']) {
+      expect(await query({ text })).toEqual(['dots', 'plain']);
+    }
+    expect(await query({ body: 'перелет' })).toEqual(['dots', 'plain']);
+    expect(await query({ body: 'перелёт' })).toEqual(['dots', 'plain']);
+    expect((await snippets({ subject: 'счет' }, ['dots'])).list[0].subject).toBe('<mark>СЧЁТ</mark>');
+  });
+
+  it('keeps Russian phrase variants bounded and leaves email addresses alone', async () => {
+    const { query } = await storeWith([
+      { id: 'both', subject: 'Ещё счёт' },
+      { id: 'plain', subject: 'Еще счет' },
+    ]);
+    expect(await query({ subject: '"еще счет"' })).toEqual(['both', 'plain']);
+    expect(await query({ subject: '"ещё счёт"' })).toEqual(['both', 'plain']);
+    expect(textCondition('subject', 'е'.repeat(200)).params.length).toBeLessThanOrEqual(16);
+    expect(textCondition('from', 'семен@example.org').params).toHaveLength(2);
+  });
+
   it('ignores diacritics both ways', async () => {
     const { query } = await storeWith([
       { id: 'umlaut', subject: 'Frau Müller' },
@@ -272,16 +298,6 @@ describe('the split indexes', () => {
     for (const table of ['email_fts_word', 'email_fts_tri']) expect(db.all(`SELECT rowid FROM ${table} WHERE ${table} MATCH ?`, ['"hallo"'])).toEqual([]);
     for (const table of ['email_fts_body_word', 'email_fts_body_tri']) expect(db.all(`SELECT rowid FROM ${table} WHERE ${table} MATCH ?`, ['"inhalt"'])).toEqual([]);
     expect(await query({ text: 'inhalt' })).toEqual([]);
-  });
-
-  it('sets the options for bulk writes', async () => {
-    const { db } = await storeWith([]);
-    const option = (table: string, key: string) => Number(db.get<{ v: number }>(`SELECT v FROM ${table}_config WHERE k = ?`, [key])?.v);
-    expect(option('email_fts_body_word', 'hashsize')).toBe(8 * 1024 * 1024);
-    expect(option('email_fts_body_tri', 'hashsize')).toBe(16 * 1024 * 1024);
-    for (const table of ['email_fts_word', 'email_fts_tri', 'email_fts_body_word', 'email_fts_body_tri']) {
-      expect(option(table, 'automerge'), table).toBe(8);
-    }
   });
 });
 

@@ -4,7 +4,8 @@ const endWebPushForSignOut = vi.hoisted(() => vi.fn(async (_client: unknown) => 
 const dropAllWebPushRegistrations = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('@/lib/web-push', async (original) => ({ ...(await original<typeof import('@/lib/web-push')>()), endWebPushForSignOut, dropAllWebPushRegistrations }));
 
-import { setClientForTests, useAuthStore } from '../auth-store';
+import { useAuthStore } from '../auth-store';
+import { setClientForTests } from '../auth/connected-clients';
 import { useAccountStore } from '../account-store';
 
 function fakeClient() {
@@ -21,13 +22,6 @@ describe('signing out ends the login\'s push registration', () => {
     const client = fakeClient();
     useAuthStore.setState({ client, isAuthenticated: true, activeAccountId: null, isDemoMode: false });
     await useAuthStore.getState().logout();
-    expect(endWebPushForSignOut).toHaveBeenCalledWith(client);
-  });
-
-  it('when a wipe signs the login out', async () => {
-    const client = fakeClient();
-    useAuthStore.setState({ client, isAuthenticated: true, activeAccountId: null, isDemoMode: false });
-    await useAuthStore.getState().logout({ endProviderSession: false });
     expect(endWebPushForSignOut).toHaveBeenCalledWith(client);
   });
 

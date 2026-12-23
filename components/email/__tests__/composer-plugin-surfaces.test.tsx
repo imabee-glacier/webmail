@@ -10,13 +10,19 @@ import { useSettingsStore } from '@/stores/settings-store';
 import { SLOT_CATALOG } from '@/lib/plugin-slot-catalog';
 import { requestPanel, resetPanelRequests } from '@/lib/plugin-sandbox/panel-requests';
 import { registerShortcuts } from '@/lib/plugin-sandbox/shortcuts';
+import { FRAME_ESCAPE_EVENT } from '@/lib/plugin-sandbox/frame-escape';
+import { useUIStore } from '@/stores/ui-store';
 
 // Plugin surfaces of the composer: frames above and below the message text
 // (fed the draft, at most every 2 seconds), and entries in the Send and
 // Attach menus.
 
+const editorProps = vi.hoisted(() => ({ current: null as null | { extraActions?: { key: string; label: string; onClick: () => void }[] } }));
 vi.mock('@/components/email/rich-text-editor', () => ({
-  RichTextEditor: () => React.createElement('div', { 'data-testid': 'rich-text-editor' }),
+  RichTextEditor: (props: { extraActions?: { key: string; label: string; onClick: () => void }[] }) => {
+    editorProps.current = props;
+    return React.createElement('div', { 'data-testid': 'rich-text-editor' });
+  },
 }));
 vi.mock('@/components/plugins/plugin-iframe-slot', async () => ({
   PluginIframeSlot: (await import('@/components/plugins/__tests__/fake-plugin-offer')).FakeIframeSlot,
@@ -146,6 +152,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -158,7 +165,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
     onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
+    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed', interceptOutcomeTogether: async () => 'allowed' },
     onComposeSend: { takeOver: async () => 'default' },
     onTransformOutgoingEmail: { transform: async (email: unknown) => email },
     onBeforeAttachmentUpload: { intercept: async () => true },
@@ -167,18 +174,20 @@ vi.mock('@/lib/plugin-hooks', () => ({
     search: { call: async () => [] },
     onProvideRecipientSuggestions: { transform: async (initial: unknown) => initial },
   },
+  // The layout's own hooks, which fire when a test turns the screen into a phone or tablet.
+  uiHooks: new Proxy({}, { get: () => ({ size: 0, emit: async () => {} }) }),
 }));
 
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
   plainTextBodyHasSignature: () => false,
@@ -209,6 +218,20 @@ const DRAFT = {
 };
 
 const follows = (a: Node, b: Node) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+/** Lays out a surface's folding group `room` px wide with 32 px buttons; the rest of the page has no size. */
+function foldRoom(surface: string, room: number) {
+  const spies = [
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute('data-plugin-actions') === surface ? room : 0;
+    }),
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute('data-plugin-action-key') ? 32 : 0;
+    }),
+  ];
+  return () => spies.forEach((spy) => spy.mockRestore());
+}
+const shown = (el: HTMLElement) => el.style.display !== 'none';
 const draftOf = (el: HTMLElement) => slotProps(el).draft as { subject: string; to: string[]; htmlBody: string; identityId: string };
 
 const dispatch = vi.fn().mockResolvedValue(undefined);
@@ -398,15 +421,13 @@ describe('composer-options-menu and composer-toolbar-actions', () => {
     expect(dispatch).toHaveBeenCalledWith('smime', 'composer-options-menu', 'zones', { composerId: expect.any(String) });
   });
 
-  it('draws plugin buttons in the bottom bar like Attach, with the shortcut in the tooltip', async () => {
+  it('draws plugin buttons in the tools row like Attach, with the shortcut in the tooltip', async () => {
     act(() => setPluginActions('ai', 'Assistant', 'composer-toolbar-actions', [{ id: 'ask', label: 'Assistant', icon: 'sparkles', shortcut: 'Alt+A' }]));
     render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
     const button = screen.getByRole('button', { name: 'Assistant' });
     expect(button).toHaveAttribute('title', 'Assistant (Alt+A)');
+    expect(button).toHaveAttribute('aria-keyshortcuts', 'Alt+A');
     expect(button.className).toContain('h-9');
-    // In the bar only when it is wide enough next to the app's own buttons...
-    expect(button.className).toMatch(/(^|\s)hidden(\s|$)/);
-    expect(button.className).toContain('@[44rem]/composer-bar:inline-flex');
     let bar: HTMLElement | null = button;
     while (bar && !bar.classList.contains('@container/composer-bar')) bar = bar.parentElement;
     expect(bar).not.toBeNull();
@@ -415,13 +436,29 @@ describe('composer-options-menu and composer-toolbar-actions', () => {
     await act(async () => { fireEvent.click(button); });
     expect(dispatch).toHaveBeenCalledWith('ai', 'composer-toolbar-actions', 'ask', { composerId: expect.any(String) });
 
-    // ...and otherwise in the Options menu, which is shown only while narrow.
-    dispatch.mockClear();
+    // While it is in the row, the Options menu doesn't list it again.
     fireEvent.click(screen.getByTestId('composer-options-menu'));
-    const entry = screen.getByRole('menuitem', { name: 'Assistant' });
-    expect(entry.closest('[data-narrow-only]')!.className).toContain('@[44rem]/composer-bar:hidden');
-    await act(async () => { fireEvent.click(entry); });
-    expect(dispatch).toHaveBeenCalledWith('ai', 'composer-toolbar-actions', 'ask', { composerId: expect.any(String) });
+    expect(screen.queryByRole('menuitem', { name: 'Assistant' })).toBeNull();
+  });
+
+  it("lists the tools row's buttons that don't fit at the end of the Options menu", async () => {
+    const restore = foldRoom('composer-toolbar-actions', 40);
+    try {
+      act(() => setPluginActions('ai', 'Assistant', 'composer-toolbar-actions', [
+        { id: 'ask', label: 'Assistant', icon: 'sparkles' },
+        { id: 'fix', label: 'Fix grammar', icon: 'check' },
+      ]));
+      render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
+      expect(shown(screen.getByRole('button', { name: 'Assistant' }))).toBe(true);
+      expect(shown(document.querySelector('[data-plugin-action-key="ai:fix"]') as HTMLElement)).toBe(false);
+
+      fireEvent.click(screen.getByTestId('composer-options-menu'));
+      expect(screen.queryByRole('menuitem', { name: 'Assistant' })).toBeNull();
+      const entry = screen.getByRole('menuitem', { name: 'Fix grammar' });
+      expect(entry.closest('[role="group"]')).toHaveAttribute('aria-label', 'section');
+      await act(async () => { fireEvent.click(entry); });
+      expect(dispatch).toHaveBeenCalledWith('ai', 'composer-toolbar-actions', 'fix', { composerId: expect.any(String) });
+    } finally { restore(); }
   });
 
   it('refuses odd values for checked and description', () => {
@@ -430,8 +467,59 @@ describe('composer-options-menu and composer-toolbar-actions', () => {
   });
 });
 
+// #1936: plugin buttons in the formatting toolbar, and beside the Formatting
+// button while the toolbar is folded away.
+describe('composer-format-actions', () => {
+  const SURFACE = 'composer-format-actions';
+  // An opened toolbar stays open on the device: start each one folded.
+  beforeEach(() => { localStorage.removeItem('composer-formatting-bar'); });
+
+  it('hands the formatting toolbar the plugin buttons, with the composer in the click', async () => {
+    act(() => setPluginActions('emoji', 'Emoji', SURFACE, [{ id: 'pick', label: 'Emoji', icon: 'smile' }]));
+    render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
+    const actions = editorProps.current?.extraActions ?? [];
+    expect(actions.map((a) => [a.key, a.label])).toEqual([['emoji:pick', 'Emoji']]);
+    await act(async () => { actions[0].onClick(); });
+    expect(dispatch).toHaveBeenCalledWith('emoji', SURFACE, 'pick', { composerId: expect.any(String) });
+  });
+
+  it('puts them beside Formatting in a docked reply until the toolbar is opened', async () => {
+    act(() => setPluginActions('emoji', 'Emoji', SURFACE, [{ id: 'pick', label: 'Emoji', icon: 'smile' }]));
+    const { container } = render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} docked />);
+    const toggle = container.querySelector('[data-formatting-toggle]') as HTMLElement;
+    const button = screen.getByRole('button', { name: 'Emoji' });
+    // At the end of the tools row, right before Formatting.
+    expect(button.closest('[data-plugin-actions]')!.parentElement!.nextElementSibling).toContainElement(toggle);
+    expect(follows(button, toggle)).toBe(true);
+    expect(button.className).not.toContain('md:hidden');
+    // Pressing it keeps the text's selection.
+    expect(fireEvent.mouseDown(button)).toBe(false);
+    await act(async () => { fireEvent.click(button); });
+    expect(dispatch).toHaveBeenCalledWith('emoji', SURFACE, 'pick', { composerId: expect.any(String) });
+
+    fireEvent.click(toggle);
+    expect(screen.queryByRole('button', { name: 'Emoji' })).toBeNull();
+  });
+
+  it('shows them beside Formatting at every width, in every composer', () => {
+    act(() => setPluginActions('emoji', 'Emoji', SURFACE, [{ id: 'pick', label: 'Emoji' }]));
+    const { container } = render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
+    const button = screen.getByRole('button', { name: 'Emoji' });
+    expect(button.className).not.toContain('md:hidden');
+    expect(follows(button, container.querySelector('[data-formatting-toggle]')!)).toBe(true);
+  });
+
+  it('draws nothing beside Formatting without a plugin', () => {
+    const { container } = render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} docked />);
+    const toggle = container.querySelector('[data-formatting-toggle]') as HTMLElement;
+    expect(toggle.parentElement!.querySelector('[data-plugin-action]')).toBeNull();
+    expect(editorProps.current?.extraActions).toEqual([]);
+  });
+});
+
 describe('composer-header-actions', () => {
-  const head = () => document.querySelector('[data-composer-header], [data-mv-compose-titlebar], [data-mv-compose-inline-bar]') as HTMLElement;
+  // A docked reply has no title row: its top bar's buttons end the To row (inline-reply).
+  const head = () => document.querySelector('[data-composer-header], [data-mv-compose-titlebar], [data-mv-compose-inline-bar], [data-dock-window-buttons]') as HTMLElement;
 
   it('draws plugin icons in the top bar, before the window buttons, and hands the click the composer', async () => {
     act(() => setPluginActions('akte', 'Akte', 'composer-header-actions', [{ id: 'case', label: 'Assign a case', icon: 'folder' }]));
@@ -439,26 +527,29 @@ describe('composer-header-actions', () => {
     const bar = head();
     expect(bar.classList.contains('@container/composer-head')).toBe(true);
     const button = within(bar).getByRole('button', { name: 'Assign a case' });
-    // An icon, the label as tooltip; shown while the bar is wide enough.
+    // An icon, the label as tooltip.
     expect(button.textContent).toBe('');
-    expect(button.closest('[data-plugin-actions]')!.className).toContain('@[34rem]/composer-head:inline-flex');
     expect(follows(button, screen.getByTestId('composer-close'))).toBe(true);
     await act(async () => { fireEvent.click(button); });
     expect(dispatch).toHaveBeenCalledWith('akte', 'composer-header-actions', 'case', { composerId: expect.any(String) });
   });
 
-  it('puts them behind one button that opens a menu where the bar is narrow', async () => {
-    act(() => setPluginActions('akte', 'Akte', 'composer-header-actions', [{ id: 'case', label: 'Assign a case', icon: 'folder' }, { id: 'print', label: 'Print the case', icon: 'printer' }]));
-    render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
-    const more = head().querySelector('[data-plugin-actions-overflow]') as HTMLElement;
-    expect(more.className).toContain('@[34rem]/composer-head:hidden');
-    fireEvent.click(within(more).getByRole('button', { name: 'more_actions' }));
-    const entry = screen.getByRole('menuitem', { name: 'Print the case' });
-    await act(async () => { fireEvent.click(entry); });
-    expect(dispatch).toHaveBeenCalledWith('akte', 'composer-header-actions', 'print', { composerId: expect.any(String) });
+  it("lists those that don't fit at the end of the Options menu, with no second button", async () => {
+    const restore = foldRoom('composer-header-actions', 40);
+    try {
+      act(() => setPluginActions('akte', 'Akte', 'composer-header-actions', [{ id: 'case', label: 'Assign a case', icon: 'folder' }, { id: 'print', label: 'Print the case', icon: 'printer' }]));
+      render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
+      expect(head().querySelector('[data-plugin-actions-overflow], [data-plugin-fold-more]')).toBeNull();
+      expect(shown(within(head()).getByRole('button', { name: 'Assign a case' }))).toBe(true);
+      fireEvent.click(screen.getByTestId('composer-options-menu'));
+      expect(screen.queryByRole('menuitem', { name: 'Assign a case' })).toBeNull();
+      const entry = screen.getByRole('menuitem', { name: 'Print the case' });
+      await act(async () => { fireEvent.click(entry); });
+      expect(dispatch).toHaveBeenCalledWith('akte', 'composer-header-actions', 'print', { composerId: expect.any(String) });
+    } finally { restore(); }
   });
 
-  it('hands the same composer id as the bottom bar', async () => {
+  it('hands the same composer id as the tools row', async () => {
     act(() => {
       setPluginActions('akte', 'Akte', 'composer-header-actions', [{ id: 'case', label: 'Assign a case' }]);
       setPluginActions('akte', 'Akte', 'composer-toolbar-actions', [{ id: 'bottom', label: 'Bottom' }]);
@@ -639,7 +730,7 @@ describe('composer-sidebar and composer-sidebar-right', () => {
 
   // compose-p3-4: a panel with no room lay over To, Cc and Bcc and the
   // right half of the text. With no room beside the composer either, it
-  // goes over the text only, below the fields and above the bottom bar.
+  // goes over the text only, below the fields and the tools row.
   it('lays a panel with no room anywhere over the text, below the fields', () => {
     stubWidth(700);
     offerSlots('p1', ['composer-sidebar-right']);
@@ -652,7 +743,7 @@ describe('composer-sidebar and composer-sidebar-right', () => {
       if (this.matches('[data-composer-header]')) return rect(100, 156);
       if (this.matches('[data-composer-panels]')) return rect(156, 800);
       if (this.matches('[data-composer-subject]')) return rect(260, 300);
-      if (this.matches('[data-composer-footer]')) return rect(740, 800);
+      if (this.matches('[data-composer-bar]')) return rect(300, 344);
       return original.call(this);
     };
     try {
@@ -661,9 +752,9 @@ describe('composer-sidebar and composer-sidebar-right', () => {
       fireEvent.click(document.querySelector('[data-composer-panel-toggle="right"]')!);
       expect(panel('right').dataset.composerSidebarMode).toBe('overlay');
       expect(panel('right').dataset.composerSidebarPlace).toBe('over-text');
-      // From the end of Subject (300) in the row that starts at 156; the bottom bar stays free.
-      expect(panel('right').style.top).toBe('144px');
-      expect(panel('right').style.bottom).toBe('60px');
+      // From the end of the tools under Subject (344) in the row that starts at 156, down to the bottom.
+      expect(panel('right').style.top).toBe('188px');
+      expect(panel('right').style.bottom).toBe('0px');
     } finally {
       Element.prototype.getBoundingClientRect = original;
       Object.defineProperty(window, 'innerWidth', { value: innerWidth, configurable: true, writable: true });
@@ -800,18 +891,99 @@ describe('composer-sidebar and composer-sidebar-right', () => {
     expect(panel('right').dataset.composerSidebarMode).toBe('folded');
   });
 
-  it('answer no request on a phone, where the panels are not shown', () => {
-    const width = window.innerWidth;
-    window.innerWidth = 390;
+  // inline-reply: opened once in a full composer, the assistant opened in
+  // every reply under its message too, and left the reply a sliver to type in.
+  it('start folded in a reply under its message, and keep what the user does there to that reply', async () => {
+    const { ReplyDock } = await import('@/components/mail/reply-dock');
+    stubWidth(1400);
+    offerSlots('p1', ['composer-sidebar-right']);
+    localStorage.setItem('composerPluginSidebarCollapsed:right', '0');
+    const { unmount } = render(<ReplyDock message={{ sender: 'Bob', text: 'Hi' }}><EmailComposer initialData={DRAFT} onClose={vi.fn()} docked /></ReplyDock>);
+    expect(panel('right').dataset.composerSidebarMode).toBe('folded');
+
+    // Opened there, the choice stays with that reply.
+    fireEvent.click(screen.getByRole('button', { name: 'show_panel' }));
+    expect(panel('right').dataset.composerSidebarMode).toBe('docked');
+    fireEvent.click(screen.getByRole('button', { name: 'hide_panel' }));
+    expect(panel('right').dataset.composerSidebarMode).toBe('folded');
+    expect(localStorage.getItem('composerPluginSidebarCollapsed:right')).toBe('0');
+    unmount();
+
+    // A full composer still opens it as the user left it.
+    render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
+    expect(panel('right').dataset.composerSidebarMode).toBe('docked');
+  });
+
+  it('open a plugin\'s panel over the whole screen on a phone, on request and from Options', () => {
+    useUIStore.setState({ isMobile: true, isCompact: false });
     try {
       stubWidth(390);
-      offerSlots('p1', ['composer-sidebar-right']);
+      offerSlots('p1', ['composer-sidebar-right'], { fill: ['composer-sidebar-right'] });
       render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
-      let open: boolean | null = true;
+      // No panel beside the composer and no Show button in its header.
+      expect(document.querySelector('[data-composer-sidebar]')).toBeNull();
+      expect(document.querySelector('[data-composer-panel-toggle]')).toBeNull();
+
+      let open: boolean | null = null;
       act(() => { open = requestPanel('p1', 'composer-sidebar-right', 'open', undefined); });
-      expect(open).toBeNull();
+      expect(open).toBe(true);
+      const view = document.querySelector<HTMLElement>('[data-plugin-phone-view="p1"]')!;
+      expect(view).toHaveAttribute('data-plugin-phone-view-slot', 'composer-sidebar-right');
+      const frame = within(view).getByTestId('slot-composer-sidebar-right');
+      expect(frame.dataset.fill).toBe('true');
+      const props = slotProps(frame);
+      expect(typeof props.composerId).toBe('string');
+      expect(props.focusRequest).toBe(1);
+
+      act(() => { open = requestPanel('p1', 'composer-sidebar-right', 'toggle', undefined); });
+      expect(open).toBe(false);
+      expect(document.querySelector('[data-plugin-phone-view]')).toBeNull();
+
+      // The composer's Options menu lists it.
+      fireEvent.click(screen.getByTestId('composer-options-menu'));
+      fireEvent.click(screen.getByTestId('composer-panel-entry-right-p1'));
+      expect(document.querySelector('[data-plugin-phone-view="p1"]')).not.toBeNull();
+    } finally {
+      useUIStore.setState({ isMobile: false, isCompact: false });
+    }
+  });
+
+  it('show the panels on a tablet held upright (600 to 767 px), which had none', () => {
+    useUIStore.setState({ isMobile: false, isCompact: true });
+    const width = window.innerWidth;
+    window.innerWidth = 700;
+    try {
+      stubWidth(700);
+      offerSlots('p1', ['composer-sidebar-right']);
+      localStorage.setItem('composerPluginSidebarCollapsed:right', '1');
+      render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
+      const show = document.querySelector<HTMLElement>('[data-composer-panel-toggle="right"]')!;
+      expect(show.classList.contains('hidden')).toBe(false);
+      let open: boolean | null = null;
+      act(() => { open = requestPanel('p1', 'composer-sidebar-right', 'open', undefined); });
+      expect(open).toBe(true);
+      expect(panel('right').classList.contains('hidden')).toBe(false);
+      expect(document.querySelector('[data-plugin-phone-view]')).toBeNull();
     } finally {
       window.innerWidth = width;
+      useUIStore.setState({ isMobile: false, isCompact: false });
+    }
+  });
+
+  it('fold a panel on Escape in its frame and put the focus on its Show button', () => {
+    stubWidth(1400);
+    offerSlots('p1', ['composer-sidebar-right']);
+    render(<EmailComposer initialData={DRAFT} onClose={vi.fn()} />);
+    expect(panel('right').dataset.composerSidebarMode).toBe('docked');
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { frames.push(cb); return frames.length; });
+    try {
+      act(() => { screen.getByTestId('slot-composer-sidebar-right').dispatchEvent(new CustomEvent(FRAME_ESCAPE_EVENT, { bubbles: true, cancelable: true })); });
+      expect(panel('right').dataset.composerSidebarMode).toBe('folded');
+      act(() => { for (const cb of frames.splice(0)) cb(0); });
+      expect(document.querySelector('[data-composer-panel-toggle="right"]')).toHaveFocus();
+    } finally {
+      raf.mockRestore();
     }
   });
 

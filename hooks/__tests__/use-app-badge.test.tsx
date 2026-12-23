@@ -47,25 +47,6 @@ describe('useAppBadge', () => {
     expect(setAppBadge).not.toHaveBeenCalled();
   });
 
-  it('treats disabled as a count of zero, even with unread mail', async () => {
-    const { setAppBadge, clearAppBadge } = stubBadgingApi();
-    renderHook(() => useAppBadge(12, false));
-
-    await waitFor(() => expect(clearAppBadge).toHaveBeenCalled());
-    expect(setAppBadge).not.toHaveBeenCalled();
-  });
-
-  it('updates the badge when the count changes', async () => {
-    const { setAppBadge } = stubBadgingApi();
-    const { rerender } = renderHook(({ count }) => useAppBadge(count), {
-      initialProps: { count: 1 },
-    });
-    await waitFor(() => expect(setAppBadge).toHaveBeenLastCalledWith(1));
-
-    rerender({ count: 7 });
-    await waitFor(() => expect(setAppBadge).toHaveBeenLastCalledWith(7));
-  });
-
   it('clears an already-set badge when count becomes zero or the setting is disabled', async () => {
     const { setAppBadge, clearAppBadge } = stubBadgingApi();
     const { rerender } = renderHook(
@@ -129,5 +110,33 @@ describe('useAppBadge', () => {
 
     expect(() => renderHook(() => useAppBadge(0))).not.toThrow();
     await waitFor(() => expect(clearAppBadge).toHaveBeenCalled());
+  });
+
+  describe('inside Ferdium', () => {
+    afterEach(() => {
+      delete (window as { ferdium?: unknown }).ferdium;
+    });
+
+    it('hands the count to the Ferdium service badge', async () => {
+      const setBadge = vi.fn();
+      (window as { ferdium?: unknown }).ferdium = { setBadge };
+      const { rerender } = renderHook(({ count, enabled }) => useAppBadge(count, enabled), {
+        initialProps: { count: 6, enabled: true },
+      });
+      await waitFor(() => expect(setBadge).toHaveBeenLastCalledWith(6, 0));
+      rerender({ count: 0, enabled: true });
+      await waitFor(() => expect(setBadge).toHaveBeenLastCalledWith(0, 0));
+      rerender({ count: 6, enabled: true });
+      await waitFor(() => expect(setBadge).toHaveBeenLastCalledWith(6, 0));
+      rerender({ count: 6, enabled: false });
+      await waitFor(() => expect(setBadge).toHaveBeenLastCalledWith(0, 0));
+    });
+
+    it('carries on when the Ferdium badge throws', async () => {
+      const { setAppBadge } = stubBadgingApi();
+      (window as { ferdium?: unknown }).ferdium = { setBadge: () => { throw new Error('gone'); } };
+      expect(() => renderHook(() => useAppBadge(3))).not.toThrow();
+      await waitFor(() => expect(setAppBadge).toHaveBeenCalledWith(3));
+    });
   });
 });

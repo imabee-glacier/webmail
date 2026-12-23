@@ -7,7 +7,8 @@ import JSZip from 'jszip';
 
 vi.mock('next/headers', () => ({ cookies: async () => ({ get: () => undefined }) }));
 vi.mock('@/lib/stalwart/auth-context', () => ({
-  readStalwartAuthContextFromStore: (_store: unknown, slot: number) => (slot === 0 ? { username: currentUser } : null),
+  readCurrentStalwartAuthContext: async (_store: unknown, slot: number) => (slot === 0 ? { username: currentUser } : null),
+  rememberedSessionPastMaxAge: async () => false,
 }));
 vi.mock('@/lib/security/same-origin', () => ({ rejectCrossOriginRequest: () => null }));
 
@@ -124,6 +125,27 @@ describe('POST /api/plugin-approval-status', () => {
 
     expect(res.status).toBe(413);
     expect(read).toBeLessThanOrEqual(1);
+    expect(entries).toHaveLength(0);
+  });
+
+  it('stops reading an upload that names no length once it is larger than a package may be', async () => {
+    let read = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        read += 1;
+        controller.enqueue(new Uint8Array(1024 * 1024));
+        if (read >= 64) controller.close();
+      },
+    });
+    const res = await POST(new NextRequest('http://localhost/api/plugin-approval-status', {
+      method: 'POST',
+      body,
+      duplex: 'half',
+      headers: { 'content-type': 'multipart/form-data; boundary=x' },
+    } as ConstructorParameters<typeof NextRequest>[1]));
+
+    expect(res.status).toBe(413);
+    expect(read).toBeLessThan(64);
     expect(entries).toHaveLength(0);
   });
 

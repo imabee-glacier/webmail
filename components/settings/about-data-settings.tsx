@@ -3,13 +3,14 @@
 import { useState, useRef, useEffect } from 'react';
 import { useTranslations } from 'next-intl';
 import { useSettingsStore } from '@/stores/settings-store';
+import { downloadBlob } from '@/lib/download-blob';
 import { useConfig } from '@/hooks/use-config';
 import { SettingsSection, SettingItem, ToggleSwitch } from './settings-section';
 import { Button } from '@/components/ui/button';
 import { usePolicyStore } from '@/stores/policy-store';
 import { useUpdateStore } from '@/stores/update-store';
 import { ExternalLink } from '@/components/icons';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import { getPathPrefix, withBasePath } from '@/lib/browser-navigation';
 import { clearCachedData } from '@/lib/clear-cached-data';
 import { SpamSiegeGame } from './spam-siege-game';
@@ -20,6 +21,7 @@ import { MailBackupSettings } from '@/components/mail-transfer/mail-backup-setti
 import { productName } from '@/lib/product-name';
 import { isDesktopApp } from '@/lib/desktop/bridge';
 import { IS_LITE } from '@/lib/lite';
+import { useSettingsMetadataSyncStore } from '@/stores/settings-metadata-sync';
 import { DesktopUpdateSettings } from './desktop-update-settings';
 
 const APP_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || "0.0.0";
@@ -63,7 +65,11 @@ function VersionUpdateTag() {
  * source (AGPL-3.0 §13), so a configured URL replaces the upstream link.
  * Three clicks on the logo open Spam Siege, as before.
  */
-export function AboutFooter() {
+/**
+ * `showVersion` off leaves the version line empty: the admin console draws
+ * this before it knows whether anyone is signed in.
+ */
+export function AboutFooter({ showVersion = true }: { showVersion?: boolean }) {
   const t = useTranslations('settings.advanced');
   const { sourceCodeUrl, appName, appLogoLightUrl, appLogoDarkUrl } = useConfig();
   // A branded deployment (APP_NAME / APP_LOGO_*) shows its own name and logo
@@ -110,8 +116,12 @@ export function AboutFooter() {
           <div className="min-w-0">
             <p className="text-xs font-medium text-foreground truncate">{branded ? appName : t('about.title')}</p>
             <p className="text-[0.6875rem] text-muted-foreground truncate">
-              v{APP_VERSION} <span className="text-muted-foreground">({GIT_COMMIT})</span>
-              <VersionUpdateTag />
+              {showVersion ? (
+                <>
+                  v{APP_VERSION} <span className="text-muted-foreground">({GIT_COMMIT})</span>
+                  <VersionUpdateTag />
+                </>
+              ) : "\u200b"}
             </p>
           </div>
         </button>
@@ -168,18 +178,10 @@ export function AboutDataSettings() {
   const [inApp, setInApp] = useState(false);
   useEffect(() => setInApp(isDesktopApp()), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const { isFeatureEnabled } = usePolicyStore();
+  const { isFeatureEnabled, isSettingLocked, isSettingHidden } = usePolicyStore();
   const handleExport = () => {
     const settingsJson = exportSettings();
-    const blob = new Blob([settingsJson], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `webmail-settings-${new Date().toISOString().split('T')[0]}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([settingsJson], { type: 'application/json' }), `webmail-settings-${new Date().toISOString().split('T')[0]}.json`);
   };
 
   const handleImport = () => {
@@ -208,8 +210,8 @@ export function AboutDataSettings() {
   return (
     <div className="space-y-8">
       <SettingsSection id="backup" title={t('sections.backup')} description={inApp ? tWords('backup_app') : t('sections.backup_description')}>
-        {settingsSyncEnabled && (
-          <SettingItem label={t('settings_sync.label')} description={inApp ? tWords('sync_app') : t('settings_sync.description')} term="sync">
+        {settingsSyncEnabled && !isSettingHidden('settingsSyncDisabled') && (
+          <SettingItem label={t('settings_sync.label')} description={inApp ? tWords('sync_app') : t('settings_sync.description')} term="sync" locked={isSettingLocked('settingsSyncDisabled')}>
             <ToggleSwitch checked={!settingsSyncDisabled} onChange={(checked) => updateSetting('settingsSyncDisabled', !checked)} />
           </SettingItem>
         )}
@@ -260,7 +262,11 @@ export function TroubleshootingSettings() {
   const [showRefreshConfirm, setShowRefreshConfirm] = useState(false);
   const tP2 = useTranslations('uxp2_settings');
   // A reset keeps the sync choice, so the other devices change only when sync is on (settings-p2-18).
-  const syncOn = settingsSyncEnabled && !settingsSyncDisabled;
+  // Lite syncs through the account's metadata alone, where the server keeps it (#1967).
+  const metadataStatus = useSettingsMetadataSyncStore((s) => s.status);
+  const syncOn = IS_LITE
+    ? metadataStatus !== 'off' && metadataStatus !== 'unsupported'
+    : settingsSyncEnabled && !settingsSyncDisabled;
 
   const handleReset = () => {
     resetToDefaults();

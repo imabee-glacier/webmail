@@ -1,0 +1,447 @@
+import type { EmailStore } from "@/stores/email/types";
+import { IncompleteDeleteError } from "@/lib/jmap/delete-error";
+import type { Email, Mailbox } from "@/lib/jmap/types";
+import type { UnifiedMailboxRole } from "@/lib/jmap/types";
+import type { IJMAPClient } from "@/lib/jmap/client-interface";
+import { DEFAULT_SEARCH_FILTERS, isFilterEmpty } from "@/lib/jmap/search-utils";
+import { isAllFoldersSearchScope } from "@/lib/search-scope-folders";
+import { useSettingsStore } from "@/stores/settings-store";
+import { emailHooks } from "@/lib/plugin-hooks";
+import { noteDraftsDeleted } from "@/lib/compose/deleted-drafts";
+import { emailKeyFor, threadKeyFor } from "@/lib/thread-utils";
+import { useAuthStore } from "@/stores/auth-store";
+import { currentStoreEpoch } from "@/lib/store-epoch";
+import { useMessageListTabsStore } from "@/stores/message-list-tabs-store";
+import { applyBatchMailboxCounterUpdate, countOut, knownMessages } from "@/stores/email/counters";
+import { captureEmailListView } from "@/stores/email/list-requests";
+import { inAccountFolder, namespacedFolder, resolveActionMailboxes, resolveEmailActionContext, sourceMailboxesKey } from "@/stores/email/routing";
+import { batchFailureMessage, notFoundFailures, resolveSelectionRows, type BatchFailure } from "@/stores/email/source-batches";
+import { emailState, setEmailState } from "@/stores/email/store-handle";
+
+/** The store's error when the server refused part of a delete without saying why. */
+export const REFUSED_WITHOUT_REASON = 'The server refused some messages';
+/** The store's error when part of a delete was in an account without a Trash folder. */
+export const TRASH_MISSING = 'Some emails could not be moved: trash folder missing for one or more accounts';
+
+/** Delete to Trash in an account that has no Trash folder; nothing was deleted. */
+export class TrashMailboxNotFoundError extends Error {
+  constructor() {
+    super('Trash mailbox not found - cannot move email to trash');
+    this.name = 'TrashMailboxNotFoundError';
+  }
+}
+
+// Find the trash mailbox for a given account scope. Prefers JMAP role, but
+// falls back to name matching ("trash" / "deleted") so users with custom or
+// pre-existing folders (e.g. "Deleted Items") aren't silently destroyed.
+export function findTrashMailbox(
+  mailboxes: Mailbox[],
+  scope: { accountId?: string; isShared?: boolean }
+): Mailbox | undefined {
+  const matchesScope = (mb: Mailbox): boolean => {
+    if (scope.accountId) return mb.accountId === scope.accountId;
+    return !mb.isShared;
+  };
+
+  const byRole = mailboxes.find(mb => mb.role === 'trash' && matchesScope(mb));
+  if (byRole) return byRole;
+
+  return mailboxes.find(mb => {
+    if (!matchesScope(mb)) return false;
+    const lower = mb.name.toLowerCase();
+    return lower.includes('trash') || lower.includes('deleted');
+  });
+}
+
+/** The folders a delete destroys in, of one account: by role, never by name. */
+export interface DestroyingFolders {
+  /** The ids (and server ids) of the account's folders with the Trash role. */
+  trash: readonly string[];
+  /** The ids (and server ids) of the account's folders with the Junk role. */
+  junk: readonly string[];
+}
+
+/**
+ * Whether Delete destroys a message rather than moving it to the Trash, from
+ * nothing but the message's own folders, its account's Trash and Junk (by
+ * role) and the two settings; never the folder on screen.
+ *
+ * The "Delete permanently" setting destroys every message. Otherwise a
+ * message is destroyed only when every folder it is in is that account's
+ * Trash, or its Junk with "Permanently delete spam" on. A message that is
+ * also in another folder (a copy made with "Copy to folder", or left by an
+ * IMAP client's COPY without expunge) is never destroyed, nor one with no
+ * folders. A folder named like a trash but without the role is no Trash: a
+ * name is not a role.
+ */
+export function destroysOnDelete(
+  folderIds: readonly string[],
+  account: DestroyingFolders,
+  settings: { deleteAction: string; permanentlyDeleteJunk: boolean },
+): boolean {
+  if (settings.deleteAction === 'permanent') return true;
+  if (folderIds.length === 0) return false;
+  const destroying = new Set([...account.trash, ...(settings.permanentlyDeleteJunk ? account.junk : [])]);
+  return folderIds.every((id) => destroying.has(id));
+}
+
+/** The message's account's Trash and Junk, by role, as destroysOnDelete takes them. */
+export function destroyingFoldersOf(email: Email, client: IJMAPClient): { folders: DestroyingFolders; mailboxes: Mailbox[]; accountId: string | undefined } | null {
+  let mailboxes: Mailbox[];
+  let accountId: string | undefined;
+  try {
+    ({ mailboxes, accountId } = resolveEmailActionContext(email, client));
+  } catch {
+    return null;
+  }
+  return { folders: destroyingFoldersIn(mailboxes, accountId), mailboxes, accountId };
+}
+
+/** The Trash and Junk, by role, of account `accountId` (the own one without it) among `mailboxes`. */
+export function destroyingFoldersIn(mailboxes: readonly Mailbox[], accountId: string | undefined): DestroyingFolders {
+  const own = mailboxes.filter((mb) => (accountId ? mb.accountId === accountId : !mb.isShared));
+  const ids = (role: string) => own.filter((mb) => mb.role === role).flatMap((mb) => [mb.id, ...(mb.originalId ? [mb.originalId] : [])]);
+  return { trash: ids('trash'), junk: ids('junk') };
+}
+
+/**
+ * destroysOnDelete for a message read outside the list: its folders,
+ * `folders` (its account's folders and no other's, as a source action
+ * resolves them), the settings as they are.
+ */
+export function deleteDestroysIn(email: Pick<Email, 'mailboxIds'>, folders: readonly Mailbox[]): boolean {
+  const ids = (role: string) => folders.filter((mb) => mb.role === role).flatMap((mb) => [mb.id, ...(mb.originalId ? [mb.originalId] : [])]);
+  return destroysOnDelete(folderIdsOf(email), { trash: ids('trash'), junk: ids('junk') }, useSettingsStore.getState());
+}
+
+/** The ids of the folders a message is in. */
+export function folderIdsOf(email: Pick<Email, 'mailboxIds'>): string[] {
+  return Object.keys(email.mailboxIds ?? {}).filter((id) => email.mailboxIds![id]);
+}
+
+/** destroysOnDelete for a message in the store: its account's folders, the settings as they are. */
+export function deleteDestroys(email: Email, client: IJMAPClient): boolean {
+  const settings = useSettingsStore.getState();
+  if (settings.deleteAction === 'permanent') return true;
+  const found = destroyingFoldersOf(email, client);
+  if (!found) return false;
+  return destroysOnDelete(folderIdsOf(email), found.folders, settings);
+}
+
+/** The view a delete runs in, as folderToLeave reads it. */
+export interface LeaveView {
+  /** The folder the list (or the browsed list behind a tab) shows. */
+  selectedMailbox: string | null | undefined;
+  /** In a view of every account's Trash or Junk: that role. */
+  unifiedRole: string | null | undefined;
+}
+
+/** The view on screen now (LeaveView). */
+export function currentLeaveView(
+  state: Partial<Pick<EmailStore, 'selectedMailbox' | 'isUnifiedView' | 'unifiedRole' | 'searchQuery' | 'searchFilters' | 'searchMailboxId' | 'selectedKeyword' | 'crossView'>> = emailState(),
+): LeaveView {
+  // In a search across all folders (or a tag / cross-account view) no single
+  // folder is on screen: whatever folder was browsed before the search must
+  // not change how Delete behaves (#2175).
+  const searching = !!state.searchQuery?.trim()
+    || (!!state.searchFilters && !isFilterEmpty({ ...DEFAULT_SEARCH_FILTERS, ...state.searchFilters }));
+  if (searching) {
+    if (isAllFoldersSearchScope(state.searchMailboxId ?? '')) {
+      return { selectedMailbox: null, unifiedRole: null };
+    }
+    return { selectedMailbox: state.searchMailboxId, unifiedRole: null };
+  }
+  if (state.selectedKeyword || state.crossView) {
+    return { selectedMailbox: null, unifiedRole: null };
+  }
+  return { selectedMailbox: state.selectedMailbox, unifiedRole: state.isUnifiedView ? state.unifiedRole : null };
+}
+
+/**
+ * The folder a delete takes the message out of, rather than destroying it or
+ * moving it to the Trash: the Trash on screen (or the Junk, with "Permanently
+ * delete spam" on) when the message is in it and in another folder too. The
+ * user deleted what they see there; the copy in the other folder isn't
+ * theirs to lose unasked, and moving it "to the Trash" would leave it in the
+ * Trash they are looking at. Undefined otherwise: destroyed or moved.
+ *
+ * The folder on screen is one of the message's own folders: in a view of
+ * every account's Trash or Junk, its own account's folder with that role;
+ * otherwise the folder the list shows, among `folders`, when the message is
+ * in it. When the folder shown isn't one of the message's (a tab opened from
+ * a search), the delete is one from its other folder: a Trash move, whatever
+ * the order of its folders. `folders`: where to look the folder up (the
+ * list's folders, or the message's account's).
+ */
+export function folderToLeave(email: Pick<Email, 'id' | 'mailboxIds'>, folders: readonly Mailbox[], view: LeaveView, destroys: () => boolean): Mailbox | undefined {
+  const settings = useSettingsStore.getState();
+  if (settings.deleteAction === 'permanent') return undefined;
+  const shown = view.unifiedRole
+    ? folders.find((m) => m.role === view.unifiedRole && inAccountFolder(email as Email, m))
+    : folders.find((m) => m.id === view.selectedMailbox && inAccountFolder(email as Email, m));
+  if (!shown) return undefined;
+  if (!(shown.role === 'trash' || (shown.role === 'junk' && settings.permanentlyDeleteJunk))) return undefined;
+  if (folderIdsOf(email).length < 2) return undefined;
+  return destroys() ? undefined : shown;
+}
+
+/**
+ * folderToLeave for a listed message in the view on screen, among its own
+ * account's folders: a folder id of another account (a group's, whose server
+ * ids repeat the own ones) is never the one it leaves.
+ */
+export function folderToLeaveOnDelete(email: Email, client: IJMAPClient, view: LeaveView = currentLeaveView()): Mailbox | undefined {
+  const own = destroyingFoldersOf(email, client);
+  if (!own) return undefined;
+  const folders = own.mailboxes.filter((mb) => (own.accountId ? mb.accountId === own.accountId : !mb.isShared));
+  return folderToLeave(email, folders, view, () => deleteDestroys(email, client));
+}
+
+// Deleting in this folder destroys the mail rather than moving it to the
+// trash: in Trash, in Junk when the user chose that, and everywhere when the
+// "Delete action" setting says "Delete permanently". What one message's
+// delete does is deleteDestroys; this is for questions about a folder as a
+// whole (emptying it).
+export function bulkDeleteIsPermanent(mailbox: { role?: string | null } | undefined): boolean {
+  const settings = useSettingsStore.getState();
+  if (mailbox?.role === 'trash' || settings.deleteAction === 'permanent') return true;
+  return mailbox?.role === 'junk' && settings.permanentlyDeleteJunk;
+}
+
+// The folder the list shows, for deciding what a delete there does. A unified
+// role view ("All Trash") selects a virtual id that names no real folder, so
+// its role stands in: without it a delete in the unified Trash moved the mail
+// to the Trash it was already in. (#1738)
+export function viewedFolder(
+  mailboxes: readonly Mailbox[],
+  view: { selectedMailbox: string; isUnifiedView: boolean; unifiedRole: UnifiedMailboxRole | null },
+): { role?: string | null } | undefined {
+  return mailboxes.find(m => m.id === view.selectedMailbox)
+    ?? (view.isUnifiedView && view.unifiedRole ? { role: view.unifiedRole } : undefined);
+}
+
+// Whether deleting several selected emails asks first. A permanent delete
+// always does; moving them to the trash only while the user keeps the
+// prompt on. (#1225)
+export function shouldConfirmBulkDelete(mailbox: { role?: string | null } | undefined): boolean {
+  return bulkDeleteIsPermanent(mailbox) || useSettingsStore.getState().confirmBulkDelete;
+}
+
+// Emptying Trash or Junk destroys their mail, as does every delete for users
+// who chose permanent deletion; any other folder is emptied into the trash.
+export function emptyFolderMovesToTrash(mailbox: Pick<Mailbox, 'role'>): boolean {
+  if (mailbox.role === 'trash' || mailbox.role === 'junk') return false;
+  return useSettingsStore.getState().deleteAction !== 'permanent';
+}
+
+/** The messages of one login and owner a permanent delete destroys together. */
+interface DeleteGroup {
+  client?: IJMAPClient;
+  login?: string | null;
+  accountId?: string;
+  owner?: string;
+  messages: Email[];
+  confirmed: Set<string>;
+  stamped: boolean;
+}
+
+/** Where the rows of the list on screen are reached when they carry no source stamps. */
+interface DeleteView {
+  viewingLogin: string | null;
+  viewClient: IJMAPClient | undefined;
+  viewOwner: string | undefined;
+  clientFor: (login: string) => IJMAPClient | undefined;
+}
+
+/** The rows by reaching client and owner, pinned before plugin approval can yield to navigation. */
+function groupForDelete(rows: Email[], view: DeleteView): DeleteGroup[] {
+  const groups: DeleteGroup[] = [];
+  for (const email of rows) {
+    const stamped = !!email.sourceAccountId;
+    const login = stamped ? email.sourceClientAccountId : view.viewingLogin;
+    const client = stamped ? (login ? view.clientFor(login) : undefined) : view.viewClient;
+    const accountId = stamped ? email.sourceAccountId : view.viewOwner;
+    const owner = accountId ?? client?.getAccountId();
+    const group = groups.find(g => g.client === client && g.owner === owner && (client !== undefined || g.login === login));
+    if (group) {
+      if (!group.messages.some(e => e.id === email.id)) group.messages.push(email);
+      group.stamped ||= stamped;
+    } else groups.push({ client, login, accountId, owner, messages: [email], confirmed: new Set(), stamped });
+  }
+  return groups;
+}
+
+/** Destroys one group's messages; what the server destroyed is confirmed, the rest is a failure. */
+async function destroyGroup(group: DeleteGroup, browsing: boolean, failures: BatchFailure[]): Promise<void> {
+  try {
+    if (!group.client || ((group.stamped || browsing) && group.login
+      && useAuthStore.getState().getClientForAccount(group.login) !== group.client)) throw new Error('Not connected');
+    await group.client.batchDeleteEmails(group.messages.map(e => e.id), group.accountId);
+    group.messages.forEach(e => group.confirmed.add(e.id));
+  } catch (error) {
+    if (error instanceof IncompleteDeleteError) {
+      group.messages.forEach(e => { if (error.destroyedIds.includes(e.id)) group.confirmed.add(e.id); });
+    }
+    failures.push({ ids: group.messages.filter(e => !group.confirmed.has(e.id)).map(e => e.id), error });
+  }
+}
+
+/**
+ * The list without the destroyed rows, their selection and their loaded
+ * conversation members; with `updateCounts`, the conversations' sizes too.
+ */
+function withoutDestroyedRows(state: EmailStore, wasDeleted: (email: Email) => boolean, confirmed: Email[], updateCounts: boolean): Partial<EmailStore> {
+  const remaining = state.emails.filter(e => !wasDeleted(e));
+  const selectedEmailKeys = new Set(state.selectedEmailKeys);
+  const removed = new Map<string, Email>();
+  const remember = (e: Email) => { removed.set(emailKeyFor(e), e); selectedEmailKeys.delete(emailKeyFor(e)); };
+  confirmed.forEach(e => selectedEmailKeys.delete(emailKeyFor(e)));
+  state.emails.filter(wasDeleted).forEach(remember);
+  const threadEmailsCache = new Map(state.threadEmailsCache);
+  const expandedThreadIds = new Set(state.expandedThreadIds);
+  for (const [key, members] of threadEmailsCache) {
+    const kept = members.filter(e => !wasDeleted(e));
+    if (kept.length === members.length) continue;
+    members.filter(wasDeleted).forEach(remember);
+    if (kept.length) threadEmailsCache.set(key, kept);
+    else { threadEmailsCache.delete(key); expandedThreadIds.delete(key); }
+  }
+  const threadEmailCounts = new Map(state.threadEmailCounts);
+  if (updateCounts) {
+    const byThread = new Map<string, number>();
+    for (const email of removed.values()) byThread.set(threadKeyFor(email), (byThread.get(threadKeyFor(email)) ?? 0) + 1);
+    for (const [key, count] of byThread) {
+      if (threadEmailCounts.has(key)) threadEmailCounts.set(key, Math.max(0, threadEmailCounts.get(key)! - count));
+      if (!remaining.some(e => threadKeyFor(e) === key) && !threadEmailsCache.has(key)) {
+        threadEmailCounts.delete(key); expandedThreadIds.delete(key);
+      }
+    }
+  }
+  return {
+    emails: remaining, selectedEmailKeys,
+    selectedEmail: state.selectedEmail && wasDeleted(state.selectedEmail) ? null : state.selectedEmail,
+    totalEmails: Math.max(remaining.length, state.totalEmails - (state.emails.length - remaining.length)),
+    threadEmailsCache, expandedThreadIds, threadEmailCounts,
+  };
+}
+
+/**
+ * Reads the owners' authoritative counters without switching the current
+ * mailbox or using a bare owner cache that can belong to a different
+ * authenticated client.
+ */
+async function refreshDeletedOwners(groups: DeleteGroup[], epoch: number, failures: BatchFailure[]): Promise<void> {
+  await Promise.all(groups.filter(g => g.confirmed.size > 0).map(async group => {
+    try {
+      if (!group.client) return;
+      const fresh = await group.client.getMailboxes(group.accountId);
+      if (currentStoreEpoch() !== epoch || fresh.length === 0) return;
+      if (group.login && useAuthStore.getState().getClientForAccount(group.login) !== group.client) return;
+      const owner = group.owner ?? fresh[0]?.accountId;
+      const primary = group.client.getAccountId() ? owner === group.client.getAccountId() : !fresh[0]?.isShared;
+      const normalized = fresh.filter(m => !owner || m.accountId === owner || (primary && !m.accountId && !m.isShared))
+        .map(m => m.isShared ? namespacedFolder(m) : m);
+      const merge = (folders: Mailbox[]) => [...folders.filter(m => primary ? m.isShared : m.accountId !== owner), ...normalized];
+      setEmailState(state => {
+        const accountMailboxes = { ...state.accountMailboxes };
+        if (group.login) {
+          accountMailboxes[group.login] = merge(state.accountMailboxes[group.login] ?? []);
+          if (owner) accountMailboxes[sourceMailboxesKey(group.login, owner)] = normalized;
+        }
+        return { accountMailboxes, mailboxes: useAuthStore.getState().client === group.client ? merge(state.mailboxes) : state.mailboxes };
+      });
+    } catch (error) {
+      failures.push({ ids: [], error });
+    }
+  }));
+}
+
+export interface PermanentDeletePlan {
+  passedClient: IJMAPClient;
+  initial: EmailStore;
+  epoch: number;
+  isCurrentView: () => boolean;
+  rows: Email[];
+  failures: BatchFailure[];
+  viewClient: IJMAPClient | undefined;
+  viewOwner: string | undefined;
+  clientFor: (login: string) => IJMAPClient | undefined;
+  groups: DeleteGroup[];
+}
+
+/** Captures the routing/view snapshot for permanent deletion before plugin approval can yield to navigation. */
+export function capturePermanentDeletePlan(passedClient: IJMAPClient, keys?: Set<string>): PermanentDeletePlan {
+  const get = emailState;
+  const initial = get();
+  const epoch = currentStoreEpoch();
+  const isSameList = captureEmailListView();
+  const tabId = useMessageListTabsStore.getState().activeTabId;
+  const isCurrentView = () => currentStoreEpoch() === epoch && isSameList()
+    && get().viewToken === initial.viewToken && get().searchQuery === initial.searchQuery
+    && get().searchFilters === initial.searchFilters && get().searchMailboxId === initial.searchMailboxId
+    && useMessageListTabsStore.getState().activeTabId === tabId;
+  const { rows: selection, unknown } = resolveSelectionRows(keys);
+  const rows = selection.map(email => ({ ...email, mailboxIds: { ...email.mailboxIds }, keywords: { ...email.keywords } }));
+  const failures = notFoundFailures(unknown);
+  const viewClient = initial.viewingAccountId
+    ? useAuthStore.getState().getClientForAccount(initial.viewingAccountId) : passedClient;
+  const viewMailbox = resolveActionMailboxes().find(m => m.id === initial.selectedMailbox);
+  const viewOwner = viewMailbox?.isShared ? viewMailbox.accountId : undefined;
+  const clients = new Map<string, IJMAPClient | undefined>();
+  const clientFor = (login: string) => {
+    if (!clients.has(login)) clients.set(login, useAuthStore.getState().getClientForAccount(login));
+    return clients.get(login);
+  };
+  const groups = groupForDelete(rows, {
+    viewingLogin: initial.viewingAccountId ?? useAuthStore.getState().activeAccountId, viewClient, viewOwner, clientFor,
+  });
+  const viewerLogin = initial.selectedEmail?.sourceClientAccountId;
+  if (viewerLogin) clientFor(viewerLogin);
+  return { passedClient, initial, epoch, isCurrentView, rows, failures, viewClient, viewOwner, clientFor, groups };
+}
+
+/** Permanent deletion has its own confirmation contract; Trash keeps its move path. */
+export async function permanentlyDeleteSelection(passedClient: IJMAPClient, keys?: Set<string>, plan?: PermanentDeletePlan): Promise<boolean> {
+  const get = emailState;
+  const set = setEmailState;
+  const resolved = plan ?? capturePermanentDeletePlan(passedClient, keys);
+  const { initial, epoch, isCurrentView, rows, failures, viewClient, viewOwner, clientFor, groups } = resolved;
+  if (!plan && rows.length > 0 && emailHooks.onBeforeEmailDelete.size > 0
+    && !(await emailHooks.onBeforeEmailDelete.intercept({ emailIds: [...new Set(rows.map(e => e.id))], permanent: true }))) return false;
+  if (isCurrentView()) set({ isLoading: true, error: null });
+  await Promise.all(groups.map(group => destroyGroup(group, !!initial.viewingAccountId, failures)));
+  const confirmed = groups.flatMap(g => g.messages.filter(e => g.confirmed.has(e.id)));
+  const wasDeleted = (email: Email) => {
+    const stamped = !!email.sourceAccountId;
+    const client = stamped ? (email.sourceClientAccountId ? clientFor(email.sourceClientAccountId) : undefined) : viewClient;
+    const owner = stamped ? email.sourceAccountId : viewOwner ?? viewClient?.getAccountId();
+    return groups.some(g => g.client === client && g.owner === owner && g.confirmed.has(email.id));
+  };
+  const reconcileList = (updateCounts: boolean) => {
+    if (!isCurrentView() || confirmed.length === 0) return;
+    set(state => withoutDestroyedRows(state, wasDeleted, confirmed, updateCounts));
+  };
+  if (currentStoreEpoch() === epoch && confirmed.length > 0) {
+    // Attribute undecorated rows to their captured login even if another login is now active.
+    const counterRows = groups.flatMap(g => g.messages.filter(e => g.confirmed.has(e.id))
+      .map(e => ({ ...e, sourceClientAccountId: g.login ?? undefined })));
+    set(state => applyBatchMailboxCounterUpdate(state, counterRows, (mb, group) => countOut(mb, group, knownMessages(state))));
+  }
+  reconcileList(true);
+  if (confirmed.length > 0) {
+    void emailHooks.onAfterEmailDelete.emit({ emailIds: [...new Set(confirmed.map(e => e.id))], permanent: true });
+    noteDraftsDeleted({ ids: [...new Set(confirmed.map(e => e.id))] });
+  }
+
+  await refreshDeletedOwners(groups, epoch, failures);
+  // Only refill a fully deleted page. A partial page must keep its unresolved
+  // rows for retry; neither a refresh nor reconciliation restores cleared selections.
+  if (confirmed.length > 0 && failures.length === 0 && isCurrentView() && get().hasMoreEmails) {
+    try { await get().refreshCurrentMailbox(viewClient ?? passedClient); }
+    catch (error) { failures.push({ ids: [], error }); }
+    reconcileList(false);
+  }
+  const error = failures.length > 0 ? batchFailureMessage(failures, 'delete') : null;
+  if (isCurrentView()) set({ isLoading: false, error });
+  return failures.length === 0;
+}

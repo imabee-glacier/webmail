@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
-import type { FilterRule, SieveCapabilities } from '@/lib/jmap/sieve-types';
+import type { FilterRule } from '@/lib/jmap/sieve-types';
+import type { SieveCapabilities } from '@/lib/jmap/core/sieve';
 import { getBrowserTimeZone } from '@/lib/timezone';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
@@ -101,13 +102,31 @@ async function saveAndReadBack(dialog: ReturnType<typeof within>) {
   return { stored: useFilterStore.getState().rules[0], script: updateSieveScript.mock.calls[0][1] as string };
 }
 
+describe('the note that the auto-reply is on', () => {
+  it('goes by an included "vacation" script, not by an included "managed"', () => {
+    const noteFor = (state: Record<string, unknown>) => {
+      useFilterStore.setState(state);
+      showSettings(rule());
+      const shown = screen.queryByText('vacation_active') !== null;
+      cleanup();
+      return shown;
+    };
+    // Up to Stalwart 1.1 the filters include "vacation" only while it is on.
+    expect(noteFor({ includeVacation: true, vacationScriptName: 'vacation' })).toBe(true);
+    expect(noteFor({ includeVacation: false, vacationScriptName: 'vacation' })).toBe(false);
+    // An include of Stalwart 1.2's "managed" stays while it is off.
+    expect(noteFor({ includeVacation: true, vacationScriptName: 'managed' })).toBe(false);
+  });
+});
+
 describe('saving an edited rule on the settings page', () => {
   it('drops an end that was cleared, along with a moved start', async () => {
     // 1 Oct 05:14 - 07:14 in Berlin; then the start goes to 2 Oct 05:14 and
     // the end is cleared in the picker.
     const dialog = openSettings(rule({ activeFrom: '2026-10-01T03:14:00.000Z', activeUntil: '2026-10-01T05:14:00.000Z' }));
-    fireEvent.change(dialog.getByLabelText('period_start'), { target: { value: '2026-10-02T05:14' } });
-    fireEvent.change(dialog.getByLabelText('period_end'), { target: { value: '' } });
+    const part = (field: string, which: string) => within(dialog.getByRole('group', { name: field })).getByLabelText(which);
+    fireEvent.change(part('period_start', 'date_of'), { target: { value: '2026-10-02' } });
+    fireEvent.change(part('period_end', 'date_of'), { target: { value: '' } });
     const { stored, script } = await saveAndReadBack(dialog);
 
     expect(stored.activeFrom).toBe('2026-10-02T03:14:00.000Z');

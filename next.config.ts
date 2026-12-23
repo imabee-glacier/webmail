@@ -7,6 +7,7 @@ import { join } from "path";
 import { pruneTraces } from "./scripts/standalone-guard.mjs";
 import { desktopBuildFlag } from "./scripts/desktop-build-flag.mjs";
 import { LITE_INTL_ASSETS_OFF, LITE_INTL_ASSETS_REQUEST } from "./scripts/lite-intl-assets.mjs";
+import { CompileHintsPlugin } from "./scripts/compile-hints.mjs";
 
 // Prefer an explicit build arg (passed in by CI / Docker, where .git is
 // excluded from the build context) and fall back to `git rev-parse` for
@@ -63,8 +64,18 @@ if (basePath && !basePath.startsWith("/")) {
 // Bulwark Lite (see lib/lite.ts and scripts/lite/): the same tree exported as
 // static files. `npm run build:lite` sets the flag; a plain `next build` never
 // sees it, so the standalone/Docker build is unaffected.
+// Locale prefix mode (i18n/routing.ts). Empty is unset, as the Dockerfile
+// passes "" without a build arg; anything but the three modes is a typo
+// that next-intl would quietly run as "always" (#1626).
+const localePrefix = process.env.NEXT_PUBLIC_LOCALE_PREFIX?.trim() || "never";
+if (!["never", "always", "as-needed"].includes(localePrefix)) {
+  throw new Error(
+    `NEXT_PUBLIC_LOCALE_PREFIX must be "never", "always" or "as-needed" (got: ${JSON.stringify(process.env.NEXT_PUBLIC_LOCALE_PREFIX)})`
+  );
+}
+
 const isLite = process.env.NEXT_PUBLIC_BULWARK_LITE === "1";
-if (isLite && (process.env.NEXT_PUBLIC_LOCALE_PREFIX ?? "never") !== "always") {
+if (isLite && localePrefix !== "always") {
   // Without the proxy nothing rewrites /mail to /<locale>/mail.
   throw new Error("Bulwark Lite requires NEXT_PUBLIC_LOCALE_PREFIX=always (use `npm run build:lite`)");
 }
@@ -120,6 +131,8 @@ const nextConfig: NextConfig = {
   // that size before routing, so it stays at the 10 MB default. The routes
   // that take bigger uploads (WOPI saves, WebDAV, /api/plugin-proxy) are left
   // out of the proxy's matcher instead.
+  // How many such copies exist at once is bounded at the socket, before Next
+  // reads a body: lib/security/request-body-budget.ts.
   // Response headers are the host's job in a static export (see out/_headers).
   ...(isLite
     ? {}
@@ -160,7 +173,7 @@ const nextConfig: NextConfig = {
             },
             // The upload routes proxy.ts's matcher leaves out, with the
             // headers it sets on every other API response.
-            ...["/api/webdav", "/api/plugin-proxy", "/api/wopi/files/:fileId/contents"].map((source) => ({
+            ...["/api/webdav", "/api/plugin-proxy", "/api/wopi/files/:fileId/contents", "/api/mail/jmap/upload/:accountId"].map((source) => ({
               source,
               headers: [
                 { key: "X-Content-Type-Options", value: "nosniff" },
@@ -196,19 +209,20 @@ const nextConfig: NextConfig = {
       }),
   // Only Lite draws a page before it has a catalog: everywhere else
   // IntlProvider's Lite-only English and skeletons (half a megabyte of
-  // script) are swapped for an empty module. Webpack builds only (the Docker
-  // image, the desktop app); a Turbopack build keeps them, which costs size,
-  // not behaviour.
-  ...(isLite
-    ? {}
-    : {
-        webpack: (config, { webpack }) => {
-          config.plugins.push(new webpack.NormalModuleReplacementPlugin(LITE_INTL_ASSETS_REQUEST, (resource: { request: string }) => {
-            resource.request = LITE_INTL_ASSETS_OFF;
-          }));
-          return config;
-        },
-      }),
+  // script) are swapped for an empty module. And the scripts a page starts
+  // with tell Chrome to compile them while they download (scripts/compile-hints.mjs).
+  // Webpack builds only (the Docker image, the desktop app); a Turbopack
+  // build keeps the Lite assets and has no hints, which costs size and start
+  // time, not behaviour.
+  webpack: (config, { webpack, isServer, dev }) => {
+    if (!isLite) {
+      config.plugins.push(new webpack.NormalModuleReplacementPlugin(LITE_INTL_ASSETS_REQUEST, (resource: { request: string }) => {
+        resource.request = LITE_INTL_ASSETS_OFF;
+      }));
+    }
+    if (!isServer && !dev) config.plugins.push(new CompileHintsPlugin(webpack));
+    return config;
+  },
   turbopack: {
     root: process.env.NEXT_TURBOPACK_ROOT || import.meta.dirname,
     ...(sourceMaps ? { debugIds: true } : {}),

@@ -5,17 +5,17 @@
 // frame between a reply's own text and the quote under it.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useQuietState } from "@/hooks/use-quiet-state";
 import { createPortal } from "react-dom";
 import { useTranslations } from "next-intl";
-import { iconForName, MoreVertical, Puzzle } from "@/components/icons";
+import { MoreVertical } from "@/components/icons";
 import { ContextMenu } from "@/components/ui/context-menu";
-import { PluginActions, usePluginActions, type MessageActionTarget } from "@/components/plugins/plugin-actions";
+import { actionIcon, PluginActions, useMessageActionTarget, usePluginActions, useRunPluginAction, type MessageActionTarget } from "@/components/plugins/plugin-actions";
 import { PluginSlot } from "@/components/plugins/plugin-slot";
 import { usePluginSlotOffers } from "@/hooks/use-plugin-slot-offers";
 import { useContextMenu } from "@/hooks/use-context-menu";
-import { runAction } from "@/lib/plugin-sandbox/actions";
 import { QUOTE_TOGGLE_ATTR } from "@/lib/quote-collapse";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import type { AttachmentInfo } from "@/lib/plugin-types";
 
 // ─── attachment-menu ─────────────────────────────────────────
@@ -35,11 +35,14 @@ export interface AttachmentMenuTarget {
  */
 export function AttachmentPluginMenu({
   emailId,
+  email,
   attachment,
   className,
   iconClassName = "w-4 h-4",
 }: {
   emailId: string | undefined;
+  /** The message, so the click names its account when it isn't the user's own (a team or shared mailbox). */
+  email?: Parameters<typeof useMessageActionTarget>[0];
   attachment: AttachmentMenuTarget;
   className?: string;
   iconClassName?: string;
@@ -47,13 +50,15 @@ export function AttachmentPluginMenu({
   const t = useTranslations("email_viewer");
   const actions = usePluginActions("attachment-menu", { mimeType: attachment.type });
   const { contextMenu, openContextMenu, closeContextMenu, menuRef } = useContextMenu<true>();
+  const accountId = useMessageActionTarget(email).accountId;
   const context = useMemo(() => ({
     emailId,
+    ...(accountId ? { accountId } : {}),
     blobId: attachment.blobId,
     name: attachment.name || "",
     type: attachment.type,
     size: attachment.size,
-  }), [emailId, attachment.blobId, attachment.name, attachment.type, attachment.size]);
+  }), [emailId, accountId, attachment.blobId, attachment.name, attachment.type, attachment.size]);
 
   if (actions.length === 0 || !emailId || !attachment.blobId) return null;
   return (
@@ -140,18 +145,20 @@ export function PluginPanelEntries({
 }) {
   const actions = usePluginActions(surface, { mailboxRole, accountKind: target?.accountKind ?? null, keywords: target?.keywords ?? null });
   const clickContext = target?.accountId ? { ...context, accountId: target.accountId } : context;
+  const runClick = useRunPluginAction();
+  const t = useTranslations("plugin_actions");
   if (actions.length === 0) return null;
   return (
-    <>
+    <div role="group" aria-label={t("section")}>
       <div className="h-px bg-border my-1" />
       {actions.map((action) => {
-        const Icon = iconForName(action.icon) ?? Puzzle;
+        const Icon = actionIcon(action.icon);
         return (
           <button
             key={`${action.pluginId}:${action.id}`}
             role="menuitem"
             title={action.pluginName}
-            onClick={() => { onRan?.(); void runAction(action, surface, clickContext); }}
+            onClick={() => { onRan?.(); void runClick(action, surface, clickContext); }}
             className={cn(
               "w-full px-4 py-3 min-h-[44px] text-sm text-start hover:bg-muted flex items-center gap-3",
               action.danger ? "text-destructive" : "text-foreground",
@@ -162,7 +169,7 @@ export function PluginPanelEntries({
           </button>
         );
       })}
-    </>
+    </div>
   );
 }
 
@@ -171,7 +178,7 @@ export function PluginPanelEntries({
 export const QUOTE_ANCHOR_ATTR = "data-plugin-quote-anchor";
 
 /**
- * Puts an empty block right before the collapsed quote of a rendered body
+ * Puts an empty block right before the quote toggle of a rendered body
  * and returns it: before the "•••" toggle setupQuoteCollapse added (HTML
  * body in its iframe), or before the <details> collapsePlainTextQuotes
  * wrapped the quote in (plain-text body). Null when the body has no quote
@@ -200,7 +207,7 @@ export function insertQuoteAnchor(root: HTMLElement): HTMLElement | null {
  * over the iframe at the anchor's place and the anchor is grown to the
  * frame's height to make room for it.
  *
- * `root` is the body element the quote was collapsed in (null while the body
+ * `root` is the body element the quote toggle was added to (null while the body
  * isn't ready); `version` changes whenever that body is rendered anew.
  */
 export function ReaderAboveQuoteSlot({
@@ -216,7 +223,8 @@ export function ReaderAboveQuoteSlot({
   version?: unknown;
 }) {
   const offered = usePluginSlotOffers("reader-above-quote").length > 0;
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  // Without a plugin for the slot the anchor stays null on every open: no draw for it.
+  const [anchor, setAnchor] = useQuietState<HTMLElement | null>(null);
 
   useLayoutEffect(() => {
     if (!offered || !root) {
@@ -228,7 +236,7 @@ export function ReaderAboveQuoteSlot({
     return () => {
       next?.remove();
     };
-  }, [offered, root, version]);
+  }, [offered, root, version, setAnchor]);
 
   if (!anchor) return null;
   const slot = <PluginSlot name="reader-above-quote" className="w-full" extraProps={extraProps} />;

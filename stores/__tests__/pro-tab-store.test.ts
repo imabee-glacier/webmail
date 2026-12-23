@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import type { JMAPClient } from '@/lib/jmap/client';
 import { useOfflineStore } from '@/lib/offline/state';
+import { useAuthStore } from '@/stores/auth-store';
 import {
   useProTabStore,
   normalizeProTabState,
   type ProTab,
   type ProTabCoreState,
   type ProPaneId,
+  type ProSearchTabData,
 } from '@/stores/pro-tab-store';
 
 const HOME_ID = 'home-mail';
@@ -31,14 +34,17 @@ function appTab(id: string, kind: 'settings' | 'calendar' | 'contacts' | 'files'
 }
 
 function seed(state: Partial<ProTabCoreState> & { tabs: ProTab[] }) {
+  const activeTabId = state.activeTabId ?? state.tabs.find((t) => t.paneId === 'main')?.id ?? HOME_ID;
+  const activeSplitTabId = state.activeSplitTabId ?? state.tabs.find((t) => t.paneId === 'split')?.id ?? null;
   useProTabStore.setState({
-    activeTabId: state.tabs.find((t) => t.paneId === 'main')?.id ?? HOME_ID,
-    activeSplitTabId: state.tabs.find((t) => t.paneId === 'split')?.id ?? null,
+    activeTabId,
+    activeSplitTabId,
     focusedPaneId: 'main',
     splitOrientation: state.tabs.some((t) => t.paneId === 'split') ? 'vertical' : null,
     splitSide: 'right',
     readerTabId: null,
     loadedTabIds: state.tabs.map((t) => t.id),
+    tabHistory: activeSplitTabId ? [activeTabId, activeSplitTabId] : [activeTabId],
     ...state,
   });
 }
@@ -82,6 +88,16 @@ function assertInvariants(label = '') {
       s.tabs.some((t) => t.id === s.readerTabId && t.kind === 'email'),
       `${label} reader`,
     ).toBe(true);
+  }
+  // MRU history: deduplicated, only existing tabs, contains active tabs.
+  const history = s.tabHistory ?? [];
+  expect(new Set(history).size, `${label} history unique`).toBe(history.length);
+  expect(history, `${label} history active`).toContain(s.activeTabId);
+  if (s.activeSplitTabId) {
+    expect(history, `${label} history split active`).toContain(s.activeSplitTabId);
+  }
+  for (const id of history) {
+    expect(s.tabs.some((t) => t.id === id), `${label} history ghost ${id}`).toBe(true);
   }
 }
 
@@ -163,6 +179,61 @@ describe('openEmailTab', () => {
     expect(s.activeSplitTabId).toBe('e1');
     expect(s.focusedPaneId).toBe('split');
     assertInvariants();
+  });
+
+  it.each([
+    { firstAccountId: '', nextAccountId: 'primary' },
+    { firstAccountId: 'primary', nextAccountId: '' },
+  ])('focuses the same personal message when the openers spell its account differently ($firstAccountId → $nextAccountId)', ({
+    firstAccountId, nextAccountId,
+  }) => {
+    const previous = useAuthStore.getState();
+    const client = { getAccountId: () => 'primary' } as JMAPClient;
+    useAuthStore.setState({ activeAccountId: 'login-a', client, getClientForAccount: () => undefined });
+    try {
+      const tab = { ...data(1), clientAccountId: 'login-a' };
+      const s = useProTabStore.getState();
+      const first = s.openEmailTab({ ...tab, accountId: firstAccountId }, { pane: 'split' });
+      s.setActiveTab(HOME_ID);
+      expect(s.openEmailTab({ ...tab, accountId: nextAccountId })).toBe(first);
+      expect(useProTabStore.getState().activeSplitTabId).toBe(first);
+      expect(useProTabStore.getState().focusedPaneId).toBe('split');
+      expect(useProTabStore.getState().tabs.filter((t) => t.kind === 'email')).toHaveLength(1);
+    } finally {
+      useAuthStore.setState({
+        activeAccountId: previous.activeAccountId,
+        client: previous.client,
+        getClientForAccount: previous.getClientForAccount,
+      });
+    }
+  });
+
+  it('uses the named login’s primary account without merging its shared namesake', () => {
+    const previous = useAuthStore.getState();
+    const active = { getAccountId: () => 'shared' } as JMAPClient;
+    const background = { getAccountId: () => 'primary' } as JMAPClient;
+    useAuthStore.setState({
+      activeAccountId: 'login-a',
+      client: active,
+      getClientForAccount: (id) => id === 'login-b' ? background : undefined,
+    });
+    try {
+      const tab = { ...data(1), clientAccountId: 'login-b' };
+      const s = useProTabStore.getState();
+      const own = s.openEmailTab({ ...tab, accountId: '' });
+      const shared = s.openEmailTab({ ...tab, accountId: 'shared' });
+      const otherLogin = s.openEmailTab({ ...tab, clientAccountId: 'login-a', accountId: '' });
+      expect(shared).not.toBe(own);
+      expect(otherLogin).not.toBe(own);
+      expect(s.openEmailTab({ ...tab, accountId: 'primary' })).toBe(own);
+      expect(useProTabStore.getState().tabs.filter((t) => t.kind === 'email')).toHaveLength(3);
+    } finally {
+      useAuthStore.setState({
+        activeAccountId: previous.activeAccountId,
+        client: previous.client,
+        getClientForAccount: previous.getClientForAccount,
+      });
+    }
   });
 
   // userb is account `e` on the 0.16.23 and the 1.0 test server, and message
@@ -262,12 +333,72 @@ describe('openFolderTab', () => {
 });
 
 describe('closeTab', () => {
-  it('activates a neighbour when the active tab closes', () => {
+  it('activates a neighbour when the active tab closes without prior history', () => {
     seed({ tabs: [homeTab(), appTab('a', 'calendar'), appTab('b', 'contacts')], activeTabId: 'a' });
     useProTabStore.getState().closeTab('a');
     const s = useProTabStore.getState();
     expect(s.tabs.map((t) => t.id)).toEqual([HOME_ID, 'b']);
     expect(s.activeTabId).toBe('b');
+    assertInvariants();
+  });
+
+  it('activates the most recently used tab when closing the active tab (#2155)', () => {
+    const store = useProTabStore.getState();
+    const cal = store.openTab('calendar');
+    const contacts = store.openTab('contacts');
+    const files = store.openTab('files');
+
+    // Visit order: home -> cal -> contacts -> files -> cal -> files.
+    store.setActiveTab(cal);
+    store.setActiveTab(files);
+    expect(useProTabStore.getState().tabHistory).toEqual([files, cal, contacts, HOME_ID]);
+
+    // Closing active `files` returns to `cal` (MRU), not visual neighbour `contacts`.
+    useProTabStore.getState().closeTab(files);
+    expect(useProTabStore.getState().activeTabId).toBe(cal);
+    expect(useProTabStore.getState().tabHistory).toEqual([cal, contacts, HOME_ID]);
+
+    // Closing `cal` then returns to `contacts`, then `home-mail`.
+    useProTabStore.getState().closeTab(cal);
+    expect(useProTabStore.getState().activeTabId).toBe(contacts);
+    useProTabStore.getState().closeTab(contacts);
+    expect(useProTabStore.getState().activeTabId).toBe(HOME_ID);
+    assertInvariants();
+  });
+
+  it('removes a closed inactive tab from MRU history without changing the active tab', () => {
+    const store = useProTabStore.getState();
+    const cal = store.openTab('calendar');
+    const contacts = store.openTab('contacts');
+    const files = store.openTab('files');
+
+    store.setActiveTab(cal);
+    store.setActiveTab(files);
+    // Close inactive `cal` (which was next in MRU behind `files`).
+    useProTabStore.getState().closeTab(cal);
+    expect(useProTabStore.getState().activeTabId).toBe(files);
+    expect(useProTabStore.getState().tabHistory).toEqual([files, contacts, HOME_ID]);
+
+    // Closing `files` now falls back to `contacts`.
+    useProTabStore.getState().closeTab(files);
+    expect(useProTabStore.getState().activeTabId).toBe(contacts);
+    assertInvariants();
+  });
+
+  it('tracks MRU per pane when closing the active tab in the split pane', () => {
+    const store = useProTabStore.getState();
+    const s1 = store.openEmailTab({ accountId: 'acc', emailId: 's1', mailboxId: null, title: 'S1' }, { pane: 'split' });
+    const s2 = store.openEmailTab({ accountId: 'acc', emailId: 's2', mailboxId: null, title: 'S2' }, { pane: 'split' });
+    const s3 = store.openEmailTab({ accountId: 'acc', emailId: 's3', mailboxId: null, title: 'S3' }, { pane: 'split' });
+
+    // Visit s1 -> s3 in split pane; visual neighbour of s3 is s2, but MRU is s1.
+    store.setActiveTab(s1);
+    store.setActiveTab(s3);
+    useProTabStore.getState().closeTab(s3);
+
+    const s = useProTabStore.getState();
+    expect(s.activeSplitTabId).toBe(s1);
+    expect(s.tabs.some((t) => t.id === s2)).toBe(true);
     assertInvariants();
   });
 
@@ -527,5 +658,89 @@ describe('stored tabs with the local store on', () => {
     expect(stored()).toContain('m9');
     expect(useProTabStore.getState().tabs.some((tab) => tab.title === 'Secret subject')).toBe(true);
     useOfflineStore.setState({ enabled: [] });
+  });
+});
+
+describe('a stored copy from before 1.9.0 (version 3)', () => {
+  it('comes back with the split on the right and no reader tab, without throwing', async () => {
+    localStorage.setItem('pro-tabs', JSON.stringify({
+      version: 3,
+      state: { tabs: [homeTab(), emailTab('a', 'split')], activeTabId: HOME_ID, activeSplitTabId: 'a', focusedPaneId: 'main', splitOrientation: 'vertical', loadedTabIds: [] },
+    }));
+    await useProTabStore.persist.rehydrate();
+    const state = useProTabStore.getState();
+    expect(state.tabs.map((tab) => tab.id)).toEqual([HOME_ID, 'a']);
+    expect(state.activeSplitTabId).toBe('a');
+    expect(state.splitSide).toBe('right');
+    expect(state.readerTabId).toBeNull();
+  });
+});
+
+describe('search tabs', () => {
+  const data = (over: Partial<ProSearchTabData> = {}): ProSearchTabData => ({
+    query: 'report', scope: 'all', accountId: null, title: 'report', ...over,
+  });
+
+  function resetEmpty() {
+    useProTabStore.setState(normalizeProTabState({
+      tabs: [], activeTabId: '', activeSplitTabId: null, focusedPaneId: 'main',
+      splitOrientation: null, splitSide: 'right', readerTabId: null, loadedTabIds: [],
+    } as ProTabCoreState));
+  }
+
+  describe('pro-tab-store search tabs (#641)', () => {
+    beforeEach(resetEmpty);
+
+    it('opens a search tab, activates it and stores the query', () => {
+      const id = useProTabStore.getState().openSearchTab(data());
+      const state = useProTabStore.getState();
+      const tab = state.tabs.find((t) => t.id === id);
+      expect(tab).toMatchObject({ kind: 'search', title: 'report', closeable: true, searchData: data() });
+      expect(state.activeTabId).toBe(id);
+    });
+
+    it('focuses the existing tab for an identical query instead of duplicating', () => {
+      const first = useProTabStore.getState().openSearchTab(data());
+      useProTabStore.getState().openTab('calendar');
+      const second = useProTabStore.getState().openSearchTab(data());
+      expect(second).toBe(first);
+      expect(useProTabStore.getState().tabs.filter((t) => t.kind === 'search')).toHaveLength(1);
+      expect(useProTabStore.getState().activeTabId).toBe(first);
+    });
+
+    it('treats a different scope or account as a different search', () => {
+      const first = useProTabStore.getState().openSearchTab(data());
+      const second = useProTabStore.getState().openSearchTab(data({ scope: 'mail' }));
+      const third = useProTabStore.getState().openSearchTab(data({ accountId: 'login-b' }));
+      expect(new Set([first, second, third]).size).toBe(3);
+    });
+
+    it('updateSearchTab renames the tab with the refined query', () => {
+      const id = useProTabStore.getState().openSearchTab(data());
+      useProTabStore.getState().updateSearchTab(id, { query: 'invoices', title: 'invoices' });
+      const tab = useProTabStore.getState().tabs.find((t) => t.id === id);
+      expect(tab?.title).toBe('invoices');
+      expect(tab?.searchData?.query).toBe('invoices');
+      expect(tab?.searchData?.scope).toBe('all');
+    });
+
+    it('survives normalizeProTabState (restore-on-reload path)', () => {
+      const id = useProTabStore.getState().openSearchTab(data());
+      const core: ProTabCoreState = {
+        tabs: useProTabStore.getState().tabs,
+        activeTabId: id,
+        activeSplitTabId: null,
+        focusedPaneId: 'main',
+        splitOrientation: null,
+        splitSide: 'right',
+        readerTabId: null,
+        loadedTabIds: [id],
+      };
+      const normalized = normalizeProTabState(core);
+      const tab = normalized.tabs.find((t) => t.id === id);
+      expect(tab?.kind).toBe('search');
+      expect(tab?.searchData?.query).toBe('report');
+      expect(normalized.activeTabId).toBe(id);
+    });
   });
 });

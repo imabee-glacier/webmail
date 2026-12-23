@@ -13,21 +13,26 @@
  */
 import type { ReactNode } from "react";
 import {
-  CalendarDays,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ListTodo,
   Menu,
   MoreVertical,
   Plus,
   Search,
-  UnfoldVertical,
+  UnfoldVertical, CalendarDot, ListCheck,
 } from "@/components/icons";
-import type { CalendarViewMode } from "@/stores/calendar-store";
+import { CALENDAR_VIEWS } from "@/lib/boot-skeleton/surfaces";
 import { cn } from "@/lib/cn";
 import { Bar, Block, Circle, repeat, textWidth } from "./kit";
 import { AppShellSkeleton, type RailLabels } from "./shell";
+
+/**
+ * The views drawn before the app runs (the boot script's CALENDAR_VIEWS). The
+ * Team view isn't one: it draws its own rows while it loads, and before the
+ * app runs a page on it shows the month.
+ */
+type SkeletonView = (typeof CALENDAR_VIEWS)[number];
 
 export interface CalendarSkeletonProps {
   /** common.loading */
@@ -49,19 +54,15 @@ export interface CalendarSkeletonText {
   today?: string;
   /** calendar.search.title: the search field's placeholder. */
   search?: string;
-  /** calendar.views.<view>: the view menu button and the phone's pills. */
-  views?: Record<CalendarViewMode, string>;
+  /** calendar.views.<view>: the view menu button. */
+  views?: Record<SkeletonView, string>;
   /** calendar.tasks.label: the sidebar's tasks entry. */
   tasks?: string;
   /** calendar.tasks.filter_all, _pending, _completed, _overdue */
   taskFilters?: [string, string, string, string];
-  /** calendar.tasks.create */
-  newTask?: string;
   /** calendar.tasks.quick_add_placeholder */
   quickAdd?: string;
 }
-
-const MODES: CalendarViewMode[] = ["month", "week", "day", "agenda", "tasks"];
 
 /** The skeleton's words from a translator for the "calendar" namespace. */
 export function calendarSkeletonText(t: (key: string) => string): CalendarSkeletonText {
@@ -78,13 +79,12 @@ export function calendarSkeletonText(t: (key: string) => string): CalendarSkelet
     },
     tasks: t("tasks.label"),
     taskFilters: [t("tasks.filter_all"), t("tasks.filter_pending"), t("tasks.filter_completed"), t("tasks.filter_overdue")],
-    newTask: t("tasks.create"),
     quickAdd: t("tasks.quick_add_placeholder"),
   };
 }
 
 /** Shown for the view on <html>. */
-const VIEW_SHOWN: Record<CalendarViewMode, string> = {
+const VIEW_SHOWN: Record<SkeletonView, string> = {
   month: "hidden boot-cal-month:flex",
   week: "hidden boot-cal-week:flex",
   day: "hidden boot-cal-day:flex",
@@ -93,22 +93,12 @@ const VIEW_SHOWN: Record<CalendarViewMode, string> = {
 };
 
 /** The view menu button's label for the view on <html>. */
-const VIEW_LABEL: Record<CalendarViewMode, string> = {
+const VIEW_LABEL: Record<SkeletonView, string> = {
   month: "hidden boot-cal-month:inline",
   week: "hidden boot-cal-week:inline",
   day: "hidden boot-cal-day:inline",
   agenda: "hidden boot-cal-agenda:inline",
   tasks: "hidden boot-cal-tasks:inline",
-};
-
-/** The phone's view pill drawn as current. */
-const PILL_ON: Record<CalendarViewMode, string> = {
-  month: "boot-cal-month:bg-primary boot-cal-month:text-primary-foreground",
-  week: "boot-cal-week:bg-primary boot-cal-week:text-primary-foreground",
-  day: "boot-cal-day:bg-primary boot-cal-day:text-primary-foreground",
-  agenda: "boot-cal-agenda:bg-primary boot-cal-agenda:text-primary-foreground",
-  // Only there when tasks are on.
-  tasks: "hidden boot-cal-tasks-on:flex boot-cal-tasks:bg-primary boot-cal-tasks:text-primary-foreground",
 };
 
 /** Tasks have no dates to step through and no events to search. */
@@ -217,57 +207,37 @@ function ToolbarSkeleton({ text }: { text?: CalendarSkeletonText }) {
           <MoreVertical />
         </ToolbarIcon>
         <OutlineButton className="ms-1">
-          {views ? MODES.map((v) => <span key={v} className={VIEW_LABEL[v]}>{views[v]}</span>) : <Bar className="h-2.5" w="2.25rem" />}
+          {views ? CALENDAR_VIEWS.map((v) => <span key={v} className={VIEW_LABEL[v]}>{views[v]}</span>) : <Bar className="h-2.5" w="2.25rem" />}
           <ChevronDown className="w-3 h-3" />
         </OutlineButton>
       </div>
 
+      {/* The phone's one row: menu, the period with the views' menu, search, today, the shell's ⋮ and avatar. */}
       <div className="desk:hidden border-b border-border">
-        <div className="flex flex-col gap-1 px-2 py-2">
-          <div className="flex flex-wrap items-center gap-1">
-            <PhoneIcon className="-ms-1">
-              <Menu />
-            </PhoneIcon>
-            <PhoneIcon className={NOT_TASKS}>
-              <ChevronLeft />
-            </PhoneIcon>
-            {/* Below 400px the title takes a line of its own. */}
-            <span className="flex flex-1 items-center justify-center h-5 min-w-0 text-sm font-semibold max-[25rem]:order-first max-[25rem]:basis-full max-[25rem]:ps-1 max-[25rem]:justify-start">
-              <Title tasks={views?.tasks} w="5rem" />
+        <div className="flex min-h-14 items-center gap-1 px-2 py-1">
+          <PhoneIcon className="-ms-1">
+            <Menu />
+          </PhoneIcon>
+          <div className="flex min-w-0 flex-1">
+            <span className="flex min-h-11 min-w-0 items-center gap-1 px-1.5 text-lg font-semibold">
+              <Title tasks={views?.tasks} w="6.5rem" />
+              <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
             </span>
-            <PhoneIcon className={NOT_TASKS}>
-              <ChevronRight />
-            </PhoneIcon>
-            <span className={cn("flex items-center h-8 px-2.5 ms-0.5 shrink-0 text-sm font-medium", NOT_TASKS)}>
-              <Word text={text?.today} w="2.25rem" />
-            </span>
-            {/* PhoneHeaderActions: the shell's ⋮ and the account avatar. */}
-            <div className="flex items-center gap-1 flex-shrink-0 ms-auto">
-              <PhoneIcon>
-                <MoreVertical />
-              </PhoneIcon>
-              <span className="flex items-center justify-center w-10 h-10 pointer-coarse:w-11 pointer-coarse:h-11">
-                <Circle className="w-8 h-8" />
-              </span>
-            </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            <div className="flex flex-1 border border-border rounded-md overflow-hidden">
-              {MODES.map((v) => (
-                <span
-                  key={v}
-                  className={cn("flex flex-auto items-center justify-center min-h-11 px-1.5 text-[0.6875rem] font-medium text-muted-foreground", PILL_ON[v])}
-                >
-                  {views ? views[v] : <Bar className="h-2" w="2rem" />}
-                </span>
-              ))}
-            </div>
-            <PhoneIcon outline className={NOT_TASKS}>
-              <Search />
+          <PhoneIcon className={NOT_TASKS}>
+            <Search />
+          </PhoneIcon>
+          <PhoneIcon className={NOT_TASKS}>
+            <CalendarDot />
+          </PhoneIcon>
+          {/* PhoneHeaderActions: the shell's ⋮ and the account avatar. */}
+          <div className="flex items-center gap-1 flex-shrink-0">
+            <PhoneIcon>
+              <MoreVertical />
             </PhoneIcon>
-            <PhoneIcon outline>
-              <CalendarDays />
-            </PhoneIcon>
+            <span className="flex items-center justify-center w-10 h-10 pointer-coarse:w-11 pointer-coarse:h-11">
+              <Circle className="w-8 h-8" />
+            </span>
           </div>
         </div>
       </div>
@@ -334,7 +304,7 @@ function SidebarSkeleton({ text }: { text?: CalendarSkeletonText }) {
             className="hidden boot-cal-tasks-on:flex items-center gap-2 px-3 mb-2 min-h-8 pointer-coarse:min-h-11 text-sm"
             style={{ paddingBlock: "var(--density-sidebar-py, 4px)" }}
           >
-            <ListTodo className="w-4 h-4 text-muted-foreground" />
+            <ListCheck className="w-4 h-4 text-muted-foreground" />
             <Word text={text?.tasks} w="3rem" />
           </div>
           {/* A section header, its add button taking the row to 32px. */}
@@ -469,6 +439,48 @@ function MonthSkeleton({ className }: { className: string }) {
 /** CalendarAgendaView: the range line, then day rows with their events. */
 function AgendaSkeleton({ className }: { className: string }) {
   return (
+    <>
+      <PhoneAgendaSkeleton className={cn(className, "desk:hidden")} />
+      <DeskAgendaSkeleton className={cn(className, "max-desk:hidden")} />
+    </>
+  );
+}
+
+/** The phone's agenda: the week strip over one list of days. */
+function PhoneAgendaSkeleton({ className }: { className: string }) {
+  return (
+    <div aria-hidden="true" className={cn("flex-col flex-1 min-h-0 overflow-hidden", className)}>
+      <div className="grid grid-cols-7 border-b border-border px-1 pb-1.5">
+        {repeat(7, () => (
+          <div className="flex min-h-16 flex-col items-center justify-center gap-1">
+            <Line className="h-4" bar="h-2" w="1.5rem" />
+            <Line className="justify-center w-9 h-9" bar="h-3" w="1rem" />
+            <span className="h-1.5" />
+          </div>
+        ))}
+      </div>
+      <div className="flex justify-center px-4 py-2">
+        <Line className="h-6" bar="h-2.5" w="7rem" />
+      </div>
+      {repeat(4, (i) => (
+        <div className="pb-2">
+          <Line className="px-4 pb-1 pt-3 h-8" bar="h-2.5" w="9rem" />
+          {repeat(1 + (i % 2), (j) => (
+            <div className="flex items-stretch gap-3 px-4 py-2">
+              <Line className="w-14 h-5 shrink-0" bar="h-2.5" w="2.5rem" />
+              <span className="w-1 shrink-0 rounded-full bg-muted" />
+              <Line className="flex-1 min-w-0 h-5" bar="h-3" w={textWidth(i * 2 + j, 40, 55)} />
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The desktop's agenda: date column beside each day's events. */
+function DeskAgendaSkeleton({ className }: { className: string }) {
+  return (
     <div aria-hidden="true" className={cn("flex-col flex-1 min-h-0 overflow-hidden", className)}>
       <div className="flex justify-center px-4 py-2">
         <Line className="h-6" bar="h-2.5" w="7rem" />
@@ -513,15 +525,6 @@ function TasksSkeleton({ className, text }: ViewProps) {
             </span>
           ))}
         </div>
-        <div className="flex-1" />
-        {text?.newTask ? (
-          <span className="flex items-center h-9 px-3 rounded-md bg-primary text-primary-foreground text-sm font-medium shadow-sm">
-            <Plus className="w-4 h-4 me-1" />
-            {text.newTask}
-          </span>
-        ) : (
-          <Block className="h-9" w="6.5rem" />
-        )}
       </div>
       <div className="px-4 py-2 border-b border-border">
         <div className="flex items-center gap-2 h-5">
@@ -553,7 +556,7 @@ interface ViewProps {
   text?: CalendarSkeletonText;
 }
 
-const VIEWS: Record<CalendarViewMode, (props: ViewProps) => ReactNode> = {
+const VIEWS: Record<SkeletonView, (props: ViewProps) => ReactNode> = {
   month: MonthSkeleton,
   week: WeekSkeleton,
   day: DaySkeleton,
@@ -572,7 +575,7 @@ export function CalendarViewSkeleton({
   label,
   text,
 }: {
-  view?: CalendarViewMode;
+  view?: SkeletonView;
   label?: string;
   text?: CalendarSkeletonText;
 }) {
@@ -581,7 +584,7 @@ export function CalendarViewSkeleton({
       {label ? <span role="status" className="sr-only">{label}</span> : null}
       {view
         ? VIEWS[view]({ className: "flex", text })
-        : (Object.keys(VIEWS) as CalendarViewMode[]).map((v) => {
+        : (Object.keys(VIEWS) as SkeletonView[]).map((v) => {
             const View = VIEWS[v];
             return <View key={v} className={VIEW_SHOWN[v]} text={text} />;
           })}

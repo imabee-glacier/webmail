@@ -1,4 +1,5 @@
 import type { Attachment, Email } from "@/lib/jmap/types";
+import type { IJMAPClient } from "@/lib/jmap/client-interface";
 import { debug } from "@/lib/debug";
 
 /**
@@ -13,20 +14,21 @@ import { debug } from "@/lib/debug";
  * the answer is cached: an email's parts never change.
  */
 
-export interface ListAttachmentSource {
-  getEmailAttachments?(emailIds: string[], accountId?: string): Promise<Map<string, Attachment[]>>;
-}
+export type ListAttachmentSource = Pick<IJMAPClient, 'getEmailAttachments' | 'hasClientFeature'>;
 
 type Listener = (attachments: Attachment[]) => void;
 
 /**
  * Loader handed to list rows: starts a lazy fetch, returns its cancel.
  * `peek` answers from the cache without fetching, so a row the list mounts
- * again can draw its chips in its first render.
+ * again can draw its chips in its first render. `remembered` is what an
+ * earlier visit learned (lib/list-attachment-memory.ts): whether the email
+ * has a real attachment, for the rows whose parts are not in yet.
  */
 export interface LoadListAttachments {
   (email: Email, onLoad: Listener): () => void;
   peek?: (email: Email) => Attachment[] | undefined;
+  remembered?: (email: Email) => boolean | undefined;
 }
 
 interface Queue {
@@ -89,7 +91,7 @@ function flush(source: ListAttachmentSource, accountId: string | undefined, queu
     queue.inFlight.set(id, listeners);
   }
   queue.pending.clear();
-  if (batch.size === 0 || !source.getEmailAttachments) return;
+  if (batch.size === 0 || !source.hasClientFeature('listAttachments')) return;
 
   const cache = cacheFor(source);
   source.getEmailAttachments([...batch.keys()], accountId)
@@ -131,7 +133,7 @@ export function requestListAttachments(
   emailId: string,
   onLoad: Listener,
 ): () => void {
-  if (!source.getEmailAttachments) return () => {};
+  if (!source.hasClientFeature('listAttachments')) return () => {};
 
   const cached = cacheFor(source).get(cacheKey(accountId, emailId));
   if (cached) {

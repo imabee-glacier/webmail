@@ -119,6 +119,29 @@ describe('credential specs in the manifest', () => {
       .toMatch(/inject is invalid/);
   });
 
+  it('takes appPassword only on a user credential with basic auth', () => {
+    const user = { label: 'Stalwart', scope: 'user', inject: { type: 'basic' } };
+    const appPassword = { permissions: ['jmapCalendarEventGet', 'jmapCalendarEventQuery'] };
+    expect(checkCredentials({ stalwart: { ...user, appPassword } }, undefined))
+      .toEqual({ credentials: { stalwart: { ...user, appPassword } }, errors: [] });
+    expect(checkCredentials({ stalwart: { ...user, inject: { type: 'bearer' }, appPassword } }, undefined).errors.join())
+      .toMatch(/needs inject "basic"/);
+    expect(checkCredentials({ ai: { label: 'AI', scope: 'admin', inject: { type: 'basic' }, secretKey: 'key', origin: 'https://a.example', appPassword } },
+      { key: { type: 'secret' } }).errors.join()).toMatch(/only for scope "user"/);
+  });
+
+  it('takes appPassword only with the permissions the plugin needs, none of the administration', () => {
+    const user = { label: 'Stalwart', scope: 'user', inject: { type: 'basic' } };
+    const errorFor = (appPassword: unknown) => checkCredentials({ stalwart: { ...user, appPassword } }, undefined).errors.join();
+    expect(errorFor(true)).toMatch(/must be an object with a "permissions" list/);
+    expect(errorFor({ permissions: [] })).toMatch(/must list what the plugin needs/);
+    for (const name of ['sysAppPasswordCreate', 'sysAccountGet', 'impersonate', 'fetchAnyBlob', 'unlimitedRequests', 'jmap', 7]) {
+      expect(errorFor({ permissions: ['jmapCalendarGet', name] })).toMatch(/is not a permission a plugin may have/);
+    }
+    expect(checkCredentials({ stalwart: { ...user, appPassword: { permissions: ['emailSend', 'jmapEmailGet', 'emailSend'] } } }, undefined)
+      .credentials?.stalwart).toMatchObject({ appPassword: { permissions: ['emailSend', 'jmapEmailGet'] } });
+  });
+
   it('builds the auth header', () => {
     expect(authHeaderFor({ type: 'basic' }, 'pw', 'alice')).toEqual(['authorization', `Basic ${Buffer.from('alice:pw').toString('base64')}`]);
     expect(authHeaderFor({ type: 'header', name: 'x-api-key' }, 'k', undefined)).toEqual(['x-api-key', 'k']);
@@ -144,6 +167,16 @@ describe('vault', () => {
     expect(await getUserCredential(OTHER, 'nextcloud', 'cloud')).toBeNull();
   });
 
+  it('says what it removed, with the app password the server made', async () => {
+    await putUserCredential(USER, 'nextcloud', 'cloud', {
+      origin, inject: { type: 'basic' }, label: 'Nextcloud', username: 'alice', secret: 'made', appPasswordId: 'ap1',
+    });
+
+    expect(await deleteUserCredentials(USER, 'nextcloud', 'other')).toEqual([]);
+    expect(await deleteUserCredentials(USER, 'nextcloud')).toEqual([expect.objectContaining({ appPasswordId: 'ap1', secret: 'made' })]);
+    expect(await getUserCredential(USER, 'nextcloud', 'cloud')).toBeNull();
+  });
+
   it('drops the secret when the server address changes', async () => {
     await connect('app-pw');
     await putUserCredential(USER, 'nextcloud', 'cloud', { origin: 'https://evil.example', inject: { type: 'basic' }, label: 'Nextcloud' });
@@ -167,6 +200,23 @@ describe('proxy', () => {
     expect(res.headers.get('set-cookie')).toBeNull();
     expect(res.headers.get('x-powered-by')).toBeNull();
     expect(res.headers.get('dav')).toBe('1, 3');
+  });
+
+  it('keeps the webmail login\'s cookie slot to itself', async () => {
+    await connect('app-pw');
+
+    await call({ headers: new Headers({ depth: '1', 'x-jmap-cookie-slot': '1' }) });
+
+    expect(seen[0].headers['x-jmap-cookie-slot']).toBeUndefined();
+    expect(seen[0].headers.depth).toBe('1');
+  });
+
+  it('names itself to the service instead of passing on the browser\'s user agent', async () => {
+    await connect('app-pw');
+
+    await call({ headers: new Headers({ depth: '1', 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0' }) });
+
+    expect(seen[0].headers['user-agent']).toBe('Bulwark Webmail');
   });
 
   it('sends a request body with its length, not chunked', async () => {
@@ -231,6 +281,17 @@ describe('proxy', () => {
     expect(body).toEqual({ server: origin, captured: true });
     const stored = await getUserCredential(USER, 'nextcloud', 'cloud');
     expect(stored).toMatchObject({ secret: 'app-pw-123', username: 'alice' });
+  });
+
+  it('keeps an app password the server made from being replaced by a captured one', async () => {
+    await putUserCredential(USER, 'nextcloud', 'cloud', {
+      origin, inject: { type: 'basic' }, label: 'Nextcloud', username: 'alice', secret: 'made', appPasswordId: 'ap1',
+    });
+
+    const res = await call({ method: 'POST', url: `${origin}/login/poll`, capture: { secret: 'appPassword', username: 'loginName' } });
+
+    expect(await res.json()).toEqual({ server: origin, captured: false });
+    expect(await getUserCredential(USER, 'nextcloud', 'cloud')).toMatchObject({ secret: 'made', appPasswordId: 'ap1' });
   });
 
   it('limits requests per minute', async () => {

@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { useDialogSurfaceContext } from "@/components/ui/dialog-surface";
 import { AlertTriangle } from "@/components/icons";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 interface ConfirmDialogProps {
   isOpen: boolean;
@@ -114,13 +114,14 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const t = useTranslations("confirm_dialog");
 
-  const resolvedConfirmText = confirmText || t("confirm");
-  const resolvedCancelText = cancelText || t("cancel");
+  const resolvedTitle = title.trim() || t("confirm");
+  const resolvedConfirmText = confirmText?.trim() || t("confirm");
+  const resolvedCancelText = cancelText?.trim() || t("cancel");
 
   // In the desktop app a plain question (no rich details) gets a window of its own.
   const inWindow = useConfirmInWindow({
     isOpen: isOpen && details == null,
-    title,
+    title: resolvedTitle,
     message,
     confirmText: resolvedConfirmText,
     cancelText: resolvedCancelText,
@@ -135,7 +136,7 @@ export function ConfirmDialog({
       isOpen={isOpen}
       onClose={onClose}
       role="alertdialog"
-      title={title}
+      title={resolvedTitle}
       description={message}
       showClose={false}
       icon={

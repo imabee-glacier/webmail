@@ -1,9 +1,11 @@
 'use client';
 
-import { ReactNode, createContext, useContext, useEffect, useId, useState, useCallback, useMemo, useRef } from 'react';
+import './settings-search.css';
+import { ReactNode, createContext, isValidElement, useContext, useEffect, useId, useState, useCallback, useMemo, useRef } from 'react';
 import { useTranslations } from 'next-intl';
 import { OrgLockedNote } from './org-locked-note';
-import { cn } from '@/lib/utils';
+import { Check } from '@/components/icons';
+import { cn } from '@/lib/cn';
 import { Button, TOUCH_HIT_AREA } from '@/components/ui/button';
 import { TermInfo, type GlossaryId } from '@/components/ui/term';
 import { useSettingsStore } from '@/stores/settings-store';
@@ -143,8 +145,9 @@ function HiddenAdvancedNotice({ count }: { count: number }) {
   return (
     <div
       data-testid="settings-hidden-advanced"
-      className="mt-6 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+      className="mt-6 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-muted-foreground"
     >
+      {/* A plain line under the last row, not a box: it says what is left out. */}
       <span>{t('hidden_count', { count })}</span>
       <button
         type="button"
@@ -277,25 +280,30 @@ interface SettingsSectionProps {
   id?: string;
   /** A technical term in the title that gets an info button with its explanation. */
   term?: GlossaryId;
+  /** The section's own action (Add address), at the end of the heading. */
+  action?: ReactNode;
 }
 
-export function SettingsSection({ title, description, children, advanced, id, term }: SettingsSectionProps) {
+export function SettingsSection({ title, description, children, advanced, id, term, action }: SettingsSectionProps) {
   const { visible, marker } = useAdvancedVisibility(advanced);
   if (!visible) return null;
   return (
     <div data-search-label={title} data-settings-section={id} {...marker} className="space-y-4 scroll-mt-4">
-      <div>
-        <div className="flex items-center gap-2">
-          <h3 className="text-lg font-medium text-foreground flex items-center gap-2">
-            {title}
-            {advanced && <AdvancedBadge />}
-          </h3>
-          {/* Beside the heading, so its name in the headings list stays the title. */}
-          {term && <TermInfo id={term} />}
+      <div className={action ? "flex flex-wrap items-start justify-between gap-x-4 gap-y-3" : undefined}>
+        <div className={action ? "min-w-[min(100%,20rem)] flex-1" : undefined}>
+          <div className="flex items-center gap-2">
+            <h3 className="text-lg font-medium text-foreground flex items-center gap-2">
+              {title}
+              {advanced && <AdvancedBadge />}
+            </h3>
+            {/* Beside the heading, so its name in the headings list stays the title. */}
+            {term && <TermInfo id={term} />}
+          </div>
+          {description && (
+            <p className="text-sm text-muted-foreground mt-1">{description}</p>
+          )}
         </div>
-        {description && (
-          <p className="text-sm text-muted-foreground mt-1">{description}</p>
-        )}
+        {action}
       </div>
       <div className="space-y-4">{children}</div>
     </div>
@@ -304,7 +312,7 @@ export function SettingsSection({ title, description, children, advanced, id, te
 
 interface SettingItemProps {
   label: string;
-  description?: string;
+  description?: ReactNode;
   children: ReactNode;
   locked?: boolean;
   /** Hidden until the Advanced switch is on. */
@@ -317,6 +325,8 @@ interface SettingItemProps {
    * row's control keeps the label alone as its name.
    */
   term?: GlossaryId;
+  /** Beside the label, after the term's button: an info button of the row's own. */
+  info?: ReactNode;
 }
 
 /** A field that has a name of its own: aria-label, aria-labelledby or a <label>. */
@@ -326,7 +336,7 @@ function hasOwnName(el: HTMLElement): boolean {
   return !!el.id && !!el.ownerDocument.querySelector(`label[for="${CSS.escape(el.id)}"]`);
 }
 
-export function SettingItem({ label, description, children, locked, advanced, nested, term }: SettingItemProps) {
+export function SettingItem({ label, description, children, locked, advanced, nested, term, info }: SettingItemProps) {
   const labelId = useId();
   const { visible, marker } = useAdvancedVisibility(advanced);
   // A row with one text field, select or textarea and nothing naming it
@@ -343,12 +353,18 @@ export function SettingItem({ label, description, children, locked, advanced, ne
     if (!hasOwnName(field)) field.setAttribute('aria-labelledby', labelId);
   });
   if (!visible) return null;
+  // A lone switch stays beside the label on a phone too, as on any phone's
+  // settings; wider controls (selects, button rows) go under the text there.
+  const inlineSwitch = isValidElement(children) && children.type === ToggleSwitch;
   return (
     <div
       data-search-label={label}
       {...marker}
       className={cn(
-        "flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-4 py-3 border-b border-border last:border-0",
+        // last:border-b-0, not last:border-0: a nested row that is the last
+        // in its wrapper keeps its bar on the start side.
+        "flex gap-2 sm:items-start sm:justify-between sm:gap-4 py-3 border-b border-border last:border-b-0",
+        inlineSwitch ? "flex-row items-start justify-between gap-4" : "flex-col sm:flex-row",
         nested && "ms-4 ps-3 border-s-2 border-s-border border-b-transparent py-2",
       )}
     >
@@ -356,6 +372,7 @@ export function SettingItem({ label, description, children, locked, advanced, ne
         <div className="flex items-center gap-1.5">
           <label id={labelId} className="text-sm font-medium text-foreground">{label}</label>
           {term && <TermInfo id={term} />}
+          {info}
           {advanced && <AdvancedBadge />}
         </div>
         {description && (
@@ -414,6 +431,36 @@ export function ToggleSwitch({ checked, onChange, disabled, ariaLabel, testId }:
   );
 }
 
+interface CheckboxRowProps {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  /** Between the box and the text: the folder's icon. */
+  icon?: ReactNode;
+  children: ReactNode;
+}
+
+/** One line of a list to pick several from: folders, shared mailboxes. */
+export function CheckboxRow({ checked, onChange, icon, children }: CheckboxRowProps) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className="w-full flex items-center gap-2.5 py-1.5 px-2 rounded-md hover:bg-muted/50 text-start"
+    >
+      <span className={cn(
+        "flex items-center justify-center w-4 h-4 rounded border flex-shrink-0 transition-colors",
+        checked ? "bg-primary border-primary text-primary-foreground" : "border-muted-foreground/50 bg-background"
+      )}>
+        {checked && <Check className="w-3 h-3" />}
+      </span>
+      {icon}
+      <span className="text-sm text-foreground truncate">{children}</span>
+    </button>
+  );
+}
+
 interface RadioGroupProps {
   value: string;
   onChange: (value: string) => void;
@@ -455,6 +502,11 @@ interface SelectProps {
   ariaLabel?: string;
 }
 
+// The thin chevron the searchable pickers (language, time zone) draw, so a
+// page's dropdowns look alike instead of mixing in the system's arrow. One
+// mid grey reads on the light and the dark field.
+const SELECT_CHEVRON = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b95a5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6l6 -6'/%3E%3C/svg%3E")`;
+
 export function Select({ value, onChange, options, disabled, className, ariaLabel }: SelectProps) {
   const labelledBy = useContext(SettingLabelContext);
   return (
@@ -465,10 +517,14 @@ export function Select({ value, onChange, options, disabled, className, ariaLabe
       aria-label={ariaLabel}
       aria-labelledby={ariaLabel ? undefined : labelledBy}
       dir="auto"
+      style={{ backgroundImage: SELECT_CHEVRON }}
       className={cn(
         "max-w-full px-3 py-1.5 text-sm rounded-md bg-muted border border-border text-foreground focus:outline-hidden transition-colors duration-150 pointer-coarse:min-h-11",
+        "appearance-none bg-no-repeat bg-size-[1rem] bg-position-[right_0.5rem_center] rtl:bg-position-[left_0.5rem_center]",
         disabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer hover:border-muted-foreground",
-        className
+        className,
+        // Room for the chevron, after className so a caller's px-* keeps it.
+        "pe-8",
       )}
     >
       {options.map((option) => (

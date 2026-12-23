@@ -16,12 +16,14 @@ import { DEFAULT_SEARCH_FILTERS } from '@/lib/jmap/search-utils';
 type TopBarSearch = {
   onSubmit: (query: string) => void;
   onSelectContact: (contact: { email: string; name?: string }, field: 'from' | 'to') => void;
+  onQueryChange: (query: string) => void;
 };
 vi.mock('@/components/layout/mv-top-bar', () => ({
   MvTopBar: ({ search }: { search: TopBarSearch }) => (
     <>
       <button onClick={() => search.onSubmit('invoice')}>stub search</button>
       <button onClick={() => search.onSelectContact({ email: 'bob@example.org' }, 'from')}>stub contact</button>
+      <button onClick={() => search.onQueryChange('')}>stub emptied box</button>
       <input aria-label="stub search field" data-search-input />
     </>
   ),
@@ -96,7 +98,8 @@ beforeEach(() => {
     fetchMailboxes: vi.fn().mockResolvedValue(undefined), fetchEmails: vi.fn().mockResolvedValue(undefined),
     fetchQuota: vi.fn().mockResolvedValue(undefined), fetchTagCounts: vi.fn().mockResolvedValue(undefined),
     refreshScheduledMetadata: vi.fn().mockResolvedValue(undefined),
-    fetchEmailContent: vi.fn().mockResolvedValue(undefined),
+    // The reader's own body fetch (rethrow) gets the message it has open; other callers get nothing, as before.
+    fetchEmailContent: vi.fn(async (_client: unknown, id: string, _owner?: string, options?: { rethrow?: boolean }) => { if (!options?.rethrow) return undefined; const { emails, selectedEmail } = useEmailStore.getState(); const known = emails.find((e) => e.id === id) ?? (selectedEmail?.id === id ? selectedEmail : undefined); return known ? { ...known, bodyValues: {} } : null; }),
     searchEmails, advancedSearch,
   } as never);
 });
@@ -131,6 +134,20 @@ describe('searching in Mountain View while a message is open', () => {
     expect(selectedId()).toBeNull();
   });
 
+  it('explains why a search with an active plugin filter cannot be saved', async () => {
+    useEmailStore.setState({
+      isAdvancedSearchOpen: true,
+      searchFilters: {
+        ...DEFAULT_SEARCH_FILTERS,
+        pluginFilter: { pluginId: 'test', label: 'Plugin results', filter: { subject: 'invoice' } },
+      },
+    });
+    render(<MailApp />);
+    const save = await screen.findByRole('button', { name: 'save' });
+    expect(save).toBeDisabled();
+    expect(save).toHaveAccessibleDescription('plugin_filter');
+  });
+
   it('leaves the message open for the / shortcut, whose field is in the top bar', async () => {
     render(<MailApp />);
     await screen.findByText('message viewer');
@@ -139,5 +156,45 @@ describe('searching in Mountain View while a message is open', () => {
     // Long enough for a go-back that runs after the field is focused.
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
     expect(selectedId()).toBe('m1');
+  });
+});
+
+// The box hands over an emptied query when focus leaves it, on the way to
+// a result, a folder or the list's "Clear search". With nothing else
+// narrowing the list the search stays in force: ending it there loaded the
+// folder under the click (two list requests for a folder switch), and on a
+// phone cleared the search behind the open search panel.
+describe('emptying the search box', () => {
+  it('keeps the search in force when focus leaves the emptied box', async () => {
+    useEmailStore.setState({ selectedEmail: null, searchQuery: 'nohits', emails: [] } as never);
+    render(<MailApp />);
+    const fetchEmails = useEmailStore.getState().fetchEmails as ReturnType<typeof vi.fn>;
+    fetchEmails.mockClear();
+    fireEvent.click(screen.getByText('stub emptied box'));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(fetchEmails).not.toHaveBeenCalled();
+    expect(useEmailStore.getState().searchQuery).toBe('nohits');
+  });
+
+  it('keeps the filtered search when a filter is still set', async () => {
+    useEmailStore.setState({
+      selectedEmail: null, searchQuery: 'nohits', searchFilters: { ...DEFAULT_SEARCH_FILTERS, from: 'bob@example.org' },
+    } as never);
+    render(<MailApp />);
+    const fetchEmails = useEmailStore.getState().fetchEmails as ReturnType<typeof vi.fn>;
+    fetchEmails.mockClear();
+    fireEvent.click(screen.getByText('stub emptied box'));
+    expect(useEmailStore.getState().searchQuery).toBe('');
+    expect(useEmailStore.getState().searchFilters.from).toBe('bob@example.org');
+    expect(fetchEmails).not.toHaveBeenCalled();
+  });
+});
+
+// #2007: the navigation takes the width saved in the default layout, so it
+// gets the same handle to change it.
+describe('the Mountain View navigation width', () => {
+  it('can be resized as in the default layout', async () => {
+    render(<MailApp />);
+    expect(await screen.findByRole('separator', { name: 'resize_sidebar' })).toBeInTheDocument();
   });
 });

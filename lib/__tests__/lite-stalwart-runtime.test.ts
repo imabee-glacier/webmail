@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stalwartAuthenticated } from './helpers/stalwart-login';
 
 /**
  * The Stalwart Lite target is a build-time switch (NEXT_PUBLIC_LITE_TARGET),
@@ -91,6 +92,24 @@ describe('Lite on Stalwart: runtime mount and client id', () => {
     expect(tokens.getLiteClientId()).toBe('my-webmail');
   });
 
+  it('has the browser ask again for policy.json and config.json, which Stalwart marks immutable (#1563)', async () => {
+    await loadStalwartModules();
+    const calls: Array<[string, RequestInit | undefined]> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push([url, init]);
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    const { usePolicyStore } = await import('@/stores/policy-store');
+    const { fetchConfig } = await import('@/hooks/use-config');
+    await usePolicyStore.getState().fetchPolicy();
+    await fetchConfig();
+    const policy = calls.find(([url]) => url.includes('/policy.json'));
+    const config = calls.find(([url]) => url.includes('/config.json'));
+    expect(policy?.[0]).toContain('v=1.10.0-abc1234-x1');
+    expect(policy?.[1]?.cache).toBe('no-cache');
+    expect(config?.[1]?.cache).toBe('no-cache');
+  });
+
   it('does not probe /api/auth on its own origin (Stalwart serves the bundle)', async () => {
     const { tokens } = await loadStalwartModules();
     const fetchMock = vi.fn(async () => new Response('{}', { status: 400 }));
@@ -110,12 +129,12 @@ describe('Lite on Stalwart: runtime mount and client id', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       calls.push({ url, body: String(init?.body ?? '') });
-      if (url.endsWith('/api/auth')) return new Response(JSON.stringify({ type: 'authenticated', client_code: 'code' }), { status: 200 });
+      if (url.endsWith('/api/auth')) return new Response(JSON.stringify(stalwartAuthenticated(init?.body, 'code')), { status: 200 });
       return new Response(JSON.stringify({ access_token: 'at', refresh_token: 'rt2', expires_in: 60 }), { status: 200 });
     }));
 
     await tokens.liteTokenLogin({ serverUrl: 'https://mail.example.com', username: 'a', password: 'p', redirectUri: 'https://mail.example.com/webmail/' });
-    expect(JSON.parse(calls[0].body).clientId).toBe('app-client');
+    expect(new URLSearchParams(JSON.parse(calls[0].body).query).get('client_id')).toBe('app-client');
     expect(new URLSearchParams(calls[1].body).get('client_id')).toBe('app-client');
 
     // A token issued before the admin changed oauthClientId refreshes with its own client.

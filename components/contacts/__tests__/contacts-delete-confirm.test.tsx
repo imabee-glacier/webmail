@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ContactCard } from '@/lib/jmap/types';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
@@ -29,7 +29,7 @@ vi.mock('@/components/layout/mv-top-bar', () => ({ MvTopBar: () => null }));
 vi.mock('@/components/plugins/app-top-banner-slot', () => ({ AppTopBannerSlot: () => null }));
 vi.mock('@/hooks/use-sidebar-apps', () => ({
   useSidebarApps: () => ({
-    showAppsModal: false, inlineApp: null, loadedApps: [], handleManageApps: vi.fn(),
+    showAppsModal: false, inlineApp: null, handleManageApps: vi.fn(),
     handleInlineApp: vi.fn(), closeInlineApp: vi.fn(), closeAppsModal: vi.fn(),
   }),
 }));
@@ -78,6 +78,8 @@ function renderContacts(selected: string[] = []) {
 
 describe('Contacts delete confirms', () => {
   afterEach(() => {
+    // Unmount first: signed out, the page would draw its whole loading skeleton.
+    cleanup();
     act(() => {
       useAuthStore.setState({ isAuthenticated: false, client: null });
       useContactStore.setState({ contacts: [], selectedContactId: null, selectedContactIds: new Set() });

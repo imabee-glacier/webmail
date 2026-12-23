@@ -1,50 +1,59 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { Loader2, Sparkles } from '@/components/icons';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useTranslations } from 'next-intl';
+import { Loader2, Wand } from '@/components/icons';
+import { useConfigEditor } from './use-config-editor';
 import { apiFetch } from '@/lib/browser-navigation';
-import { adminPageDef } from '@/lib/admin/admin-nav';
+
 import { useAdminUnsavedChanges } from '@/stores/admin-unsaved-store';
-import { DEFAULT_OAUTH_SCOPES, STALWART_SCOPE_FULL } from '@/lib/oauth/scopes';
+import { DEFAULT_OAUTH_SCOPES } from '@/lib/oauth/scopes';
+import { oauthSetupSuccessMessage } from '@/lib/admin/oauth-setup-message';
+import { isStalwartApiKey } from '@/lib/stalwart/api-key';
 import { SettingsSection, SettingItem, SectionNav } from '@/components/settings/settings-section';
 import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
 import { AdminPageHeader } from '@/components/admin/page-header';
 import { AdminBodySkeleton } from '@/components/boot-skeleton/admin-skeleton';
 import { AdminSaveBar } from '@/components/admin/save-bar';
-import { withEdit } from '@/lib/admin/edits';
 import { useAdminFeedback } from '@/components/admin/feedback';
+import { DelegationEditor } from './delegation-editor';
 import { ConfigTextItem, ConfigToggleItem, ConfigSelectItem, inputClass } from '@/components/admin/config-items';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
+import type { AdminAccountEntry } from '@/lib/admin/admin-accounts';
+import type { JmapServerEntry } from '@/lib/admin/jmap-servers';
+import { AdminAccountsSection, type AdminAccountServerOption } from './_admin-accounts-section';
+import { AdminGroupsSection } from './_admin-groups-section';
+import { useAdminNavText } from '@/components/admin/admin-nav-text';
 
-interface ConfigEntry {
-  // Sensitive keys (sessionSecret, oauthClientSecret) come back with
-  // `value` omitted and `hasValue` set instead - the server never echoes
-  // the raw secret to the client.
-  value?: unknown;
-  source: 'admin' | 'env' | 'default';
-  hasValue?: boolean;
-}
-
-const PAGE = adminPageDef('auth');
+// Code in the dialog's hints, styled as it was.
+const code = (chunks: ReactNode) => <code>{chunks}</code>;
 
 export function AuthPage() {
-  const [config, setConfig] = useState<Record<string, ConfigEntry>>({});
-  const [edits, setEdits] = useState<Record<string, unknown>>({});
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const nav = useAdminNavText();
+  const t = useTranslations('admin.auth');
+  // Shared with the server settings page.
+  const tServer = useTranslations('admin.settings');
+  const tCommon = useTranslations('common');
+  const tOrg = useTranslations('admin.org');
+  const { config, setEdits, loading, saving, hasEdits, reload, handleChange, currentValue, handleSave, handleRevert } =
+    useConfigEditor({ savedText: t('saved') });
   const setMessage = useAdminFeedback();
   const [configReadOnly, setConfigReadOnly] = useState(false);
+  // When this panel was last signed in to (the admin session's own record).
+  const [lastLogin, setLastLogin] = useState<string | null | undefined>(undefined);
 
   // The setup runs as the mail account signed in to this webmail. Asked again
   // on focus, since the admin signs in from another tab and comes back.
   const [setupSignIn, setSetupSignIn] = useState<{ signedIn: boolean; username?: string } | null>(null);
 
   useEffect(() => {
-    fetchConfig();
-    apiFetch('/api/setup/status')
+    apiFetch('/api/admin/auth')
       .then(res => (res.ok ? res.json() : null))
-      .then(data => setConfigReadOnly(data?.readOnly === true))
+      .then(data => {
+        setLastLogin(typeof data?.lastLogin === 'string' ? data.lastLogin : null);
+        setConfigReadOnly(data?.readOnly === true);
+      })
       .catch(() => {});
     const checkSignIn = () => {
       apiFetch('/api/admin/oauth/setup')
@@ -57,76 +66,52 @@ export function AuthPage() {
     return () => window.removeEventListener('focus', checkSignIn);
   }, []);
 
-  async function fetchConfig() {
-    setLoading(true);
-    try {
-      const res = await apiFetch('/api/admin/config');
-      if (!res.ok) throw new Error();
-      setConfig(await res.json());
-    } catch {
-      setMessage({ type: 'error', text: 'Could not load the settings' });
-    }
-    setLoading(false);
-  }
-
-  function handleChange(key: string, value: unknown) {
-    setEdits(prev => withEdit(prev, key, value, config[key]?.value));
-    setMessage(null);
-  }
-
-  function currentValue(key: string): unknown {
-    if (key in edits) return edits[key];
-    return config[key]?.value;
-  }
-
-  async function handleSave() {
-    if (Object.keys(edits).length === 0) return;
-    setSaving(true);
-    setMessage(null);
-
-    const res = await apiFetch('/api/admin/config', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(edits),
-    });
-
-    if (res.ok) {
-      setMessage({ type: 'success', text: 'Authentication settings saved.' });
-      setEdits({});
-      await fetchConfig();
-    } else {
-      const data = await res.json();
-      setMessage({ type: 'error', text: data.error || 'Failed to save' });
-    }
-    setSaving(false);
-  }
-
-  async function handleRevert(key: string) {
-    const res = await apiFetch('/api/admin/config', {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key }),
-    });
-    if (res.ok) {
-      setEdits(prev => { const next = { ...prev }; delete next[key]; return next; });
-      await fetchConfig();
-    }
-  }
-
   const [setupRunning, setSetupRunning] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const [setupOrigin, setSetupOrigin] = useState('');
   const [setupIssuer, setSetupIssuer] = useState('');
+  const [setupIssuerDiscovered, setSetupIssuerDiscovered] = useState(false);
+  const setupIssuerTyped = useRef(false);
   const [setupOauthOnly, setSetupOauthOnly] = useState(false);
+  const [setupFullAccess, setSetupFullAccess] = useState(false);
+  // A Stalwart admin's own sign-in, asked for when no mail account is signed
+  // in here or Stalwart refused the session's token (1.0.3 and later, #1611).
+  // Sent with this one request and never kept beyond the open dialog.
+  const [setupNeedsCredential, setSetupNeedsCredential] = useState(false);
+  const [setupUsername, setSetupUsername] = useState('');
+  const [setupSecret, setSetupSecret] = useState('');
 
   function openSetupDialog() {
     if (typeof window === 'undefined') return;
     const origin = window.location.origin;
     const jmapUrl = (currentValue('jmapServerUrl') as string | undefined)?.replace(/\/+$/, '') || '';
+    const guess = jmapUrl || origin;
     setSetupOrigin(origin);
-    setSetupIssuer(jmapUrl || origin);
+    setSetupIssuer(guess);
+    setSetupIssuerDiscovered(false);
+    setupIssuerTyped.current = false;
+    // Stalwart's public URL can be another host than the JMAP URL; its
+    // discovery document names the issuer. Replaces the guess unless the
+    // admin has typed over it by then.
+    apiFetch('/api/admin/oauth/setup?discover=issuer')
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => {
+        if (typeof data?.issuerUrl !== 'string' || setupIssuerTyped.current) return;
+        setSetupIssuer(data.issuerUrl);
+        setSetupIssuerDiscovered(true);
+      })
+      .catch(() => {});
     setSetupOauthOnly(currentValue('oauthOnly') === true);
+    setSetupFullAccess(false);
+    setSetupNeedsCredential(setupSignIn?.signedIn === false);
+    setSetupUsername(setupSignIn?.username ?? '');
+    setSetupSecret('');
     setSetupOpen(true);
+  }
+
+  function closeSetupDialog() {
+    setSetupSecret('');
+    setSetupOpen(false);
   }
 
   async function handleAutoSetup() {
@@ -140,32 +125,25 @@ export function AuthPage() {
           origin: setupOrigin.trim().replace(/\/+$/, ''),
           issuerUrl: setupIssuer.trim().replace(/\/+$/, ''),
           oauthOnly: setupOauthOnly,
+          fullAccess: setupFullAccess,
+          ...(setupNeedsCredential && setupSecret
+            ? { stalwartUsername: setupUsername.trim(), stalwartSecret: setupSecret }
+            : {}),
         }),
       });
       const data = await res.json();
+      if (data.needsAdminCredential) setSetupNeedsCredential(true);
       if (res.ok) {
-        const mobile = data.mobileClient === 'created' || data.mobileClient === 'updated'
-          ? ` Bulwark Mobile client ${data.mobileClient} (${data.mobileClientId}, ${data.mobileRedirectUri}).`
-          : data.mobileClient === 'failed'
-            ? ` Stalwart refused the Bulwark Mobile client (${data.mobileClientId}); the app registers its own instead, without access to account settings.`
-            : '';
-        const scopes: string[] = Array.isArray(data.stalwartScopes) ? data.stalwartScopes : [];
-        const limited = scopes.length > 0 && !scopes.includes(STALWART_SCOPE_FULL)
-          ? ' Only a Stalwart superuser can allow full access, so the client got security and settings access; the admin panel stays out of reach through SSO.'
-          : '';
-        setMessage({
-          type: 'success',
-          text: `OAuth client ${data.action} on Stalwart (${data.issuerUrl}). ${data.redirectUriCount} redirect URI(s) registered for ${data.origin}.${mobile}${limited}`,
-        });
+        setMessage({ type: 'success', text: oauthSetupSuccessMessage(data, t) });
         setEdits({});
-        setSetupOpen(false);
-        await fetchConfig();
+        closeSetupDialog();
+        await reload();
       } else {
         const detail = data.detail ? ` (${typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail).slice(0, 200)})` : '';
-        setMessage({ type: 'error', text: (data.error || 'Setup failed') + detail });
+        setMessage({ type: 'error', text: (data.error || t('setup_failed')) + detail });
       }
     } catch (err) {
-      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Setup failed' });
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : t('setup_failed') });
     } finally {
       setSetupRunning(false);
     }
@@ -173,47 +151,58 @@ export function AuthPage() {
 
   const setupOriginValid = /^https?:\/\/[^/]+$/.test(setupOrigin.trim().replace(/\/+$/, ''));
   const setupIssuerValid = /^https?:\/\/[^/]+$/.test(setupIssuer.trim().replace(/\/+$/, ''));
+  // An API key names its account; a password needs the username with it.
+  const setupCredentialReady = !setupNeedsCredential
+    || (setupSecret.length > 0 && (isStalwartApiKey(setupSecret) || setupUsername.trim().length > 0));
 
-  const hasEdits = Object.keys(edits).length > 0;
+  // The mail servers an admin account entry can be tied to.
+  const adminAccountServers: AdminAccountServerOption[] = [];
+  const globalServerUrl = typeof config.jmapServerUrl?.value === 'string' ? config.jmapServerUrl.value.trim() : '';
+  if (globalServerUrl) adminAccountServers.push({ url: globalServerUrl, label: globalServerUrl });
+  for (const server of Array.isArray(config.jmapServers?.value) ? config.jmapServers.value as JmapServerEntry[] : []) {
+    if (!server?.url || adminAccountServers.some((s) => s.url === server.url)) continue;
+    adminAccountServers.push({ url: server.url, label: server.label || server.url });
+  }
+
 
   useAdminUnsavedChanges('auth', hasEdits);
 
   if (loading) {
     return (
       <div>
-        <AdminPageHeader title={PAGE.label} description={PAGE.description} />
-        <AdminBodySkeleton status="Loading" />
+        <AdminPageHeader title={nav.page('auth')} description={nav.description('auth')} />
+        <AdminBodySkeleton status={tOrg('loading')} />
       </div>
     );
   }
 
   return (
     <div>
-      <AdminPageHeader title={PAGE.label} description={PAGE.description} />
+      <AdminPageHeader title={nav.page('auth')} description={nav.description('auth')} />
 
       {/* The shared dialog: focus moved in and given back, Tab kept inside,
           Escape and an outside click close it unless setup is running. */}
       <Dialog
         isOpen={setupOpen}
-        onClose={() => { if (!setupRunning) setSetupOpen(false); }}
+        onClose={() => { if (!setupRunning) closeSetupDialog(); }}
         preventOutsideClose={setupRunning}
         showClose={!setupRunning}
-        title="Auto-configure OAuth"
-        description="Verify the URLs below before continuing. The webmail and Stalwart can live on different domains."
+        title={t('dialog_title')}
+        description={t('dialog_description')}
         footer={
           <>
-            <Button type="button" variant="outline" size="sm" onClick={() => setSetupOpen(false)} disabled={setupRunning}>
-              Cancel
+            <Button type="button" variant="outline" size="sm" onClick={closeSetupDialog} disabled={setupRunning}>
+              {tCommon('cancel')}
             </Button>
             <Button
               type="button"
               size="sm"
               className="gap-2"
               onClick={handleAutoSetup}
-              disabled={setupRunning || !setupOriginValid || !setupIssuerValid}
+              disabled={setupRunning || !setupOriginValid || !setupIssuerValid || !setupCredentialReady}
             >
-              {setupRunning ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : <Sparkles className="w-4 h-4" aria-hidden="true" />}
-              {setupRunning ? 'Configuring…' : 'Configure'}
+              {setupRunning ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : <Wand className="w-4 h-4" aria-hidden="true" />}
+              {setupRunning ? t('configuring') : t('configure')}
             </Button>
           </>
         }
@@ -221,7 +210,7 @@ export function AuthPage() {
         <div className="mt-4 space-y-4 [overflow-wrap:anywhere]">
           <div>
             <label htmlFor="setup-origin" className="block text-xs font-medium text-foreground mb-1">
-              Webmail origin
+              {t('origin')}
             </label>
             <input
               id="setup-origin"
@@ -233,30 +222,39 @@ export function AuthPage() {
               className={cn(inputClass, 'w-full')}
             />
             <p className="text-[0.6875rem] text-muted-foreground mt-1">
-              Used to register redirect URIs (one per locale: <code>{setupOrigin.trim().replace(/\/+$/, '') || 'https://…'}/&lt;locale&gt;/auth/callback</code>) on Stalwart.
+              {t.rich('origin_hint', {
+                uri: `${setupOrigin.trim().replace(/\/+$/, '') || 'https://…'}${(process.env.NEXT_PUBLIC_BASE_PATH ?? '').replace(/\/+$/, '')}/<locale>/auth/callback`,
+                login: '/login',
+                code,
+              })}
             </p>
             {!setupOriginValid && setupOrigin.length > 0 && (
-              <p className="text-[0.6875rem] text-destructive mt-1">Must be like https://host with no path.</p>
+              <p className="text-[0.6875rem] text-destructive mt-1">{t('invalid_url')}</p>
             )}
           </div>
           <div>
             <label htmlFor="setup-issuer" className="block text-xs font-medium text-foreground mb-1">
-              Stalwart issuer URL
+              {t('issuer')}
             </label>
             <input
               id="setup-issuer"
               type="url"
               value={setupIssuer}
-              onChange={(e) => setSetupIssuer(e.target.value)}
+              onChange={(e) => {
+                setupIssuerTyped.current = true;
+                setSetupIssuerDiscovered(false);
+                setSetupIssuer(e.target.value);
+              }}
               disabled={setupRunning}
               placeholder="https://mail.example.com"
               className={cn(inputClass, 'w-full')}
             />
             <p className="text-[0.6875rem] text-muted-foreground mt-1">
-              Where Stalwart serves <code>/.well-known/oauth-authorization-server</code>. Saved as <code>OAUTH_ISSUER_URL</code>. Pre-filled from your JMAP server URL.
+              {t.rich('issuer_hint', { path: '/.well-known/oauth-authorization-server', variable: 'OAUTH_ISSUER_URL', code })}{' '}
+              {setupIssuerDiscovered ? t('issuer_discovered') : t('issuer_from_jmap')}
             </p>
             {!setupIssuerValid && setupIssuer.length > 0 && (
-              <p className="text-[0.6875rem] text-destructive mt-1">Must be like https://host with no path.</p>
+              <p className="text-[0.6875rem] text-destructive mt-1">{t('invalid_url')}</p>
             )}
           </div>
           <label className="inline-flex items-center gap-2 text-xs text-foreground select-none cursor-pointer">
@@ -267,10 +265,68 @@ export function AuthPage() {
               className="h-3.5 w-3.5 rounded border-input"
               disabled={setupRunning}
             />
-            Also enable “OAuth only” (hide password login)
+            {t('oauth_only_too')}
           </label>
+          <div>
+            <label className="inline-flex items-center gap-2 text-xs text-foreground select-none cursor-pointer">
+              <input
+                type="checkbox"
+                checked={setupFullAccess}
+                onChange={(e) => setSetupFullAccess(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-input"
+                disabled={setupRunning}
+              />
+              {t('full_access')}
+            </label>
+            <p className="text-[0.6875rem] text-muted-foreground mt-1">
+              {t('full_access_hint')}
+            </p>
+          </div>
+          {setupNeedsCredential && (
+            <div className="space-y-3 rounded-md border border-border p-3">
+              <div>
+                <p className="text-xs font-medium text-foreground">{t('admin_sign_in')}</p>
+                <p className="text-[0.6875rem] text-muted-foreground mt-1">
+                  {setupSignIn?.signedIn === false ? t('admin_sign_in_no_account') : t('admin_sign_in_token')}
+                  {' '}{t('admin_sign_in_sent')}
+                </p>
+              </div>
+              <div>
+                <label htmlFor="setup-stalwart-username" className="block text-xs font-medium text-foreground mb-1">
+                  {t('stalwart_username')}
+                </label>
+                <input
+                  id="setup-stalwart-username"
+                  type="text"
+                  autoComplete="username"
+                  value={setupUsername}
+                  onChange={(e) => setSetupUsername(e.target.value)}
+                  disabled={setupRunning}
+                  placeholder="admin@example.com"
+                  className={cn(inputClass, 'w-full')}
+                />
+              </div>
+              <div>
+                <label htmlFor="setup-stalwart-secret" className="block text-xs font-medium text-foreground mb-1">
+                  {t('stalwart_secret')}
+                </label>
+                <input
+                  id="setup-stalwart-secret"
+                  type="password"
+                  autoComplete="current-password"
+                  value={setupSecret}
+                  onChange={(e) => setSetupSecret(e.target.value)}
+                  disabled={setupRunning}
+                  className={cn(inputClass, 'w-full')}
+                />
+                <p className="text-[0.6875rem] text-muted-foreground mt-1">
+                  {t.rich('stalwart_secret_hint', { path: '/account', code })}
+                </p>
+              </div>
+            </div>
+          )}
           <p className="text-[0.6875rem] text-muted-foreground">
-            On Stalwart 1.0 this also registers a client for Bulwark Mobile: <code>bulwark-mobile</code>, no secret, redirect URI <code>org.bulwarkmail.mobile:/auth/callback</code>.
+            {t.rich('mobile_client', { client: 'bulwark-mobile', uri: 'org.bulwarkmail.mobile:/auth/callback', code })}
           </p>
         </div>
       </Dialog>
@@ -278,74 +334,97 @@ export function AuthPage() {
       <div className="space-y-10">
         <SectionNav />
 
-        <SettingsSection id="oauth" title="OAuth / OpenID Connect" term="oauth">
+        <SettingsSection id="oauth" title={nav.section('auth', 'oauth')} term="oauth">
           <SettingItem
-            label="Set up with Stalwart"
-            description="Registers an OAuth client on the connected Stalwart server, generates a client secret, and saves the settings here. Requires your Stalwart account to have admin permissions."
+            label={t('setup')}
+            description={t('setup_description')}
           >
             <div className="flex flex-col items-start gap-1 sm:items-end">
-              <Button type="button" size="sm" className="gap-2" onClick={openSetupDialog} disabled={setupRunning || configReadOnly || setupSignIn?.signedIn === false}>
-                {setupRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                {setupRunning ? 'Configuring…' : 'Set up with Stalwart'}
+              <Button type="button" size="sm" className="gap-2" onClick={openSetupDialog} disabled={setupRunning || configReadOnly}>
+                {setupRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand className="w-4 h-4" />}
+                {setupRunning ? t('configuring') : t('setup')}
               </Button>
               {configReadOnly && (
                 <p className="text-xs text-destructive">
-                  Not available while the configuration is read-only (ADMIN_CONFIG_READONLY).
+                  {t('read_only', { variable: 'ADMIN_CONFIG_READONLY' })}
                 </p>
               )}
               {!configReadOnly && setupSignIn?.signedIn === false && (
                 <p className="max-w-xs text-xs text-muted-foreground sm:text-end">
-                  Only works while you are signed in to{' '}
-                  <a href="/" target="_blank" rel="noopener" className="text-primary hover:underline">this webmail</a>
-                  {' '}with a Stalwart admin account in this browser. A login to the Stalwart web admin does not count.
+                  {t.rich('not_signed_in', {
+                    link: (chunks) => <a href="/" target="_blank" rel="noopener" className="text-primary hover:underline">{chunks}</a>,
+                  })}
                 </p>
               )}
               {!configReadOnly && setupSignIn?.signedIn && setupSignIn.username && (
-                <p className="text-xs text-muted-foreground">Runs as {setupSignIn.username}</p>
+                <p className="text-xs text-muted-foreground">{t('runs_as', { username: setupSignIn.username })}</p>
               )}
             </div>
           </SettingItem>
-          <ConfigToggleItem label="Enabled" configKey="oauthEnabled" value={currentValue('oauthEnabled') as boolean} source={config.oauthEnabled?.source} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigToggleItem label="OAuth only" description="Hide password login form when enabled" configKey="oauthOnly" value={currentValue('oauthOnly') as boolean} source={config.oauthOnly?.source} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigToggleItem label="Password fallback" description={'With OAuth only: show a "Sign in with a password" link under the SSO button and allow password sign-in. For SSO deployments whose accounts also have local passwords.'} configKey="oauthPasswordFallbackEnabled" value={currentValue('oauthPasswordFallbackEnabled') as boolean} source={config.oauthPasswordFallbackEnabled?.source} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigTextItem label="Client ID" configKey="oauthClientId" value={currentValue('oauthClientId') as string} source={config.oauthClientId?.source} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigTextItem label="Client secret" configKey="oauthClientSecret" value={currentValue('oauthClientSecret') as string} source={config.oauthClientSecret?.source} onChange={handleChange} onRevert={handleRevert} type="password" placeholder={config.oauthClientSecret?.hasValue ? '••••••••  (saved - type to replace)' : undefined} />
-          <ConfigTextItem label="Issuer URL" configKey="oauthIssuerUrl" value={currentValue('oauthIssuerUrl') as string} source={config.oauthIssuerUrl?.source} onChange={handleChange} onRevert={handleRevert} placeholder="https://auth.example.com" wide />
-          <ConfigToggleItem label="Allow private endpoints" description="Permit discovered endpoints on other hosts to resolve to RFC-1918 / loopback addresses. Endpoints on the issuer's own host are always allowed, so split-DNS setups rarely need this." configKey="oauthAllowPrivateEndpoints" value={currentValue('oauthAllowPrivateEndpoints') as boolean} source={config.oauthAllowPrivateEndpoints?.source} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigTextItem label="Scopes" description={`Space-separated scopes that replace the defaults (${DEFAULT_OAUTH_SCOPES}). Leave blank to use them. offline_access is not requested by default; add it here or under Extra Scopes if your provider only issues refresh tokens for it, or sessions end when the access token expires.`} configKey="oauthScopes" value={currentValue('oauthScopes') as string} source={config.oauthScopes?.source} onChange={handleChange} onRevert={handleRevert} placeholder={DEFAULT_OAUTH_SCOPES} wide />
-          <ConfigTextItem label="Extra scopes" description={`Additional space-separated scopes appended to the defaults (${DEFAULT_OAUTH_SCOPES}). Ignored when OAuth Scopes is set.`} configKey="oauthExtraScopes" value={currentValue('oauthExtraScopes') as string} source={config.oauthExtraScopes?.source} onChange={handleChange} onRevert={handleRevert} placeholder="urn:ietf:params:oauth:..." wide />
-          <ConfigTextItem label="Resource" description="RFC 8707 resource indicator sent with the authorization request, for providers that issue access tokens per API (Pocket ID, for example). The token's audience is then this resource, usually the mail server's URL. Must be an absolute URI without a fragment. Not sent when signing in to a server entry with its own provider." configKey="oauthResource" value={currentValue('oauthResource') as string} source={config.oauthResource?.source} onChange={handleChange} onRevert={handleRevert} placeholder="https://mail.example.com" wide />
+          <ConfigToggleItem label={tServer('enabled')} configKey="oauthEnabled" value={currentValue('oauthEnabled') as boolean} source={config.oauthEnabled?.source} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigToggleItem label={t('oauth_only')} description={t('oauth_only_description')} configKey="oauthOnly" value={currentValue('oauthOnly') as boolean} source={config.oauthOnly?.source} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigToggleItem label={t('password_fallback')} description={t('password_fallback_description')} configKey="oauthPasswordFallbackEnabled" value={currentValue('oauthPasswordFallbackEnabled') as boolean} source={config.oauthPasswordFallbackEnabled?.source} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigTextItem label={t('client_id')} configKey="oauthClientId" value={currentValue('oauthClientId') as string} source={config.oauthClientId?.source} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigTextItem label={t('client_secret')} configKey="oauthClientSecret" value={currentValue('oauthClientSecret') as string} source={config.oauthClientSecret?.source} onChange={handleChange} onRevert={handleRevert} type="password" placeholder={config.oauthClientSecret?.hasValue ? `••••••••  ${t('secret_saved')}` : undefined} />
+          <ConfigTextItem label={t('issuer_url')} configKey="oauthIssuerUrl" value={currentValue('oauthIssuerUrl') as string} source={config.oauthIssuerUrl?.source} onChange={handleChange} onRevert={handleRevert} placeholder="https://auth.example.com" />
+          <ConfigToggleItem label={t('private_endpoints')} description={t('private_endpoints_description')} configKey="oauthAllowPrivateEndpoints" value={currentValue('oauthAllowPrivateEndpoints') as boolean} source={config.oauthAllowPrivateEndpoints?.source} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigTextItem label={t('scopes')} description={t('scopes_description', { defaults: DEFAULT_OAUTH_SCOPES, scope: 'offline_access' })} configKey="oauthScopes" value={currentValue('oauthScopes') as string} source={config.oauthScopes?.source} onChange={handleChange} onRevert={handleRevert} placeholder={DEFAULT_OAUTH_SCOPES} />
+          <ConfigTextItem label={t('extra_scopes')} description={t('extra_scopes_description', { defaults: DEFAULT_OAUTH_SCOPES })} configKey="oauthExtraScopes" value={currentValue('oauthExtraScopes') as string} source={config.oauthExtraScopes?.source} onChange={handleChange} onRevert={handleRevert} placeholder="urn:ietf:params:oauth:..." />
+          <ConfigTextItem label={t('resource')} description={t('resource_description')} configKey="oauthResource" value={currentValue('oauthResource') as string} source={config.oauthResource?.source} onChange={handleChange} onRevert={handleRevert} placeholder="https://mail.example.com" />
         </SettingsSection>
 
-        <SettingsSection id="sso" title="Single sign-on">
-          <ConfigToggleItem label="Auto SSO" description="Automatically redirect to SSO provider on load" configKey="autoSsoEnabled" value={currentValue('autoSsoEnabled') as boolean} source={config.autoSsoEnabled?.source} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigToggleItem label="End provider session on sign-out" description="Signing out of an SSO account also signs out of the identity provider, when it advertises an end_session_endpoint or a logout URL is set below. Turn off if the provider is shared with apps that should stay signed in." configKey="oauthEndSession" value={currentValue('oauthEndSession') as boolean} source={config.oauthEndSession?.source} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigToggleItem label="Revoke tokens on sign-out" description="Signing out asks the identity provider to revoke Bulwark's refresh token. On Stalwart 1.0 this also removes Bulwark from the user's connected applications, so the next sign-in asks for consent again. Turn off to keep the consent; the token then stays valid at the provider until it expires." configKey="oauthRevokeOnSignOut" value={currentValue('oauthRevokeOnSignOut') as boolean} source={config.oauthRevokeOnSignOut?.source} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigTextItem label="Provider logout URL" description="For providers whose discovery has no end_session_endpoint, such as Stalwart. Used instead of the discovered endpoint when set, with the same parameters. Must be https. Applies to the global OAuth settings; servers in the server list set their own." configKey="oauthEndSessionUrl" value={currentValue('oauthEndSessionUrl') as string} source={config.oauthEndSessionUrl?.source} onChange={handleChange} onRevert={handleRevert} placeholder="https://auth.example.com/logout" wide />
-          <ConfigTextItem label="Post-logout redirect URI" description="Where the provider sends users after signing them out. Register it with the provider as a post-logout redirect URI first, or it will refuse the logout. Leave blank to stay on the provider's signed-out page." configKey="oauthPostLogoutRedirectUri" value={currentValue('oauthPostLogoutRedirectUri') as string} source={config.oauthPostLogoutRedirectUri?.source} onChange={handleChange} onRevert={handleRevert} placeholder="https://mail.example.com/en/login" wide />
+        <SettingsSection id="sso" title={nav.section('auth', 'sso')}>
+          <ConfigToggleItem label={t('auto_sso')} description={t('auto_sso_description')} configKey="autoSsoEnabled" value={currentValue('autoSsoEnabled') as boolean} source={config.autoSsoEnabled?.source} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigToggleItem label={t('end_session')} description={t('end_session_description', { endpoint: 'end_session_endpoint' })} configKey="oauthEndSession" value={currentValue('oauthEndSession') as boolean} source={config.oauthEndSession?.source} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigToggleItem label={t('revoke')} description={t('revoke_description')} configKey="oauthRevokeOnSignOut" value={currentValue('oauthRevokeOnSignOut') as boolean} source={config.oauthRevokeOnSignOut?.source} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigTextItem label={t('logout_url')} description={t('logout_url_description', { endpoint: 'end_session_endpoint' })} configKey="oauthEndSessionUrl" value={currentValue('oauthEndSessionUrl') as string} source={config.oauthEndSessionUrl?.source} onChange={handleChange} onRevert={handleRevert} placeholder="https://auth.example.com/logout" />
+          <ConfigTextItem label={t('post_logout')} description={t('post_logout_description')} configKey="oauthPostLogoutRedirectUri" value={currentValue('oauthPostLogoutRedirectUri') as string} source={config.oauthPostLogoutRedirectUri?.source} onChange={handleChange} onRevert={handleRevert} placeholder="https://mail.example.com/en/login" />
         </SettingsSection>
 
-        <SettingsSection id="admin-access" title="Admin access">
+        <SettingsSection id="admin-access" title={nav.section('auth', 'admin-access')}>
           <ConfigSelectItem
-            label="Stalwart admin accounts"
-            description="What a Stalwart admin account grants in this dashboard. “Automatic” signs Stalwart admins in without the admin password; “Password required” keeps the shield but asks for the admin password; “Off” ignores Stalwart admin status entirely. The last two need an admin password to be configured."
+            label={t('stalwart_admins')}
+            description={t('stalwart_admins_description')}
             configKey="stalwartAdminAccess"
             value={currentValue('stalwartAdminAccess') as string}
             source={config.stalwartAdminAccess?.source}
             options={[
-              { value: 'auto', label: 'Automatic (no password)' },
-              { value: 'password', label: 'Password required' },
-              { value: 'off', label: 'Off (separate admins)' },
+              { value: 'auto', label: t('access_auto') },
+              { value: 'password', label: t('access_password') },
+              { value: 'off', label: t('access_off') },
             ]}
             onChange={handleChange}
             onRevert={handleRevert}
           />
+          <AdminAccountsSection
+            value={Array.isArray(currentValue('adminAccounts')) ? currentValue('adminAccounts') as AdminAccountEntry[] : []}
+            source={config.adminAccounts?.source}
+            servers={adminAccountServers}
+            mode={String(currentValue('stalwartAdminAccess') ?? 'auto')}
+            onChange={(next) => handleChange('adminAccounts', next)}
+            onRevert={() => handleRevert('adminAccounts')}
+          />
+          <AdminGroupsSection
+            value={Array.isArray(currentValue('adminGroups')) ? currentValue('adminGroups') as string[] : []}
+            source={config.adminGroups?.source}
+            mode={String(currentValue('stalwartAdminAccess') ?? 'auto')}
+            onChange={(next) => handleChange('adminGroups', next)}
+            onRevert={() => handleRevert('adminGroups')}
+          />
+          <ConfigTextItem label={t('group_claim')} description={t('group_claim_description', { example: 'realm_access.roles' })} configKey="adminGroupsClaim" value={currentValue('adminGroupsClaim') as string} source={config.adminGroupsClaim?.source} onChange={handleChange} onRevert={handleRevert} placeholder="groups" advanced />
+          <DelegationEditor automatic={currentValue('stalwartAdminAccess') === 'auto'} />
+          <SettingItem label={t('last_sign_in')}>
+            <span className="text-sm text-foreground">
+              {lastLogin === undefined ? '-' : lastLogin ? new Date(lastLogin).toLocaleString() : t('never')}
+            </span>
+          </SettingItem>
+          <ConfigToggleItem label={t('password_login')} description={t('password_login_description')} configKey="adminPasswordLogin" value={currentValue('adminPasswordLogin') as boolean} source={config.adminPasswordLogin?.source} onChange={handleChange} onRevert={handleRevert} />
         </SettingsSection>
 
-        <SettingsSection id="session" title="Session and security">
-          <ConfigSelectItem label="Cookie SameSite" description="When the browser sends the sign-in cookies with requests from other sites. Lax suits most setups; None is needed when Bulwark is embedded in another site, and Strict blocks links into Bulwark from elsewhere." configKey="cookieSameSite" value={currentValue('cookieSameSite') as string} source={config.cookieSameSite?.source} options={['lax', 'strict', 'none']} onChange={handleChange} onRevert={handleRevert} />
-          <ConfigTextItem label="Allowed frame ancestors" configKey="allowedFrameAncestors" value={currentValue('allowedFrameAncestors') as string} source={config.allowedFrameAncestors?.source} onChange={handleChange} onRevert={handleRevert} placeholder="'none' or https://..." wide />
-          <ConfigTextItem label="Parent origin" description="For embedded mode communication" configKey="parentOrigin" value={currentValue('parentOrigin') as string} source={config.parentOrigin?.source} onChange={handleChange} onRevert={handleRevert} />
+        <SettingsSection id="session" title={nav.section('auth', 'session')}>
+          <ConfigSelectItem label={t('same_site')} description={t('same_site_description')} configKey="cookieSameSite" value={currentValue('cookieSameSite') as string} source={config.cookieSameSite?.source} options={['lax', 'strict', 'none']} onChange={handleChange} onRevert={handleRevert} />
+          <ConfigTextItem label={t('frame_ancestors')} configKey="allowedFrameAncestors" value={currentValue('allowedFrameAncestors') as string} source={config.allowedFrameAncestors?.source} onChange={handleChange} onRevert={handleRevert} placeholder={t('frame_ancestors_placeholder')} />
+          <ConfigTextItem label={t('parent_origin')} description={t('parent_origin_description')} configKey="parentOrigin" value={currentValue('parentOrigin') as string} source={config.parentOrigin?.source} onChange={handleChange} onRevert={handleRevert} />
         </SettingsSection>
       </div>
 
@@ -354,7 +433,7 @@ export function AuthPage() {
         saving={saving}
         onSave={handleSave}
         onDiscard={() => setEdits({})}
-        note="Takes effect on the next page load"
+        note={tServer('save_note')}
       />
     </div>
   );

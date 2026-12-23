@@ -131,7 +131,7 @@ vi.mock('@/stores/settings-store', () => {
     attachmentReminderEnabled: false,
     attachmentReminderKeywords: [],
     emptySubjectWarningEnabled: false,
-    signatureDetails: { title: '', department: '', phone: '', mobile: '' },
+    signatureDetails: { name_prefix: '', name_suffix: '', title: '', department: '', phone: '', mobile: '' },
     sendDelaySeconds: 0,
     // The default position: replies/forwards get the signature appended at
     // send time rather than embedded above the quote.
@@ -188,6 +188,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
       transform: async (value: { html: string; text: string }) => ({ html: `${value.html}<p>PLUGIN</p>`, text: `${value.text} PLUGIN` }),
     },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -200,7 +201,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
     onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
+    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed', interceptOutcomeTogether: async () => 'allowed' },
     onComposeSend: {
       takeOver: async (request: { htmlBody: string; textBody: string }) => {
         if (!sendPlugins.takeOver) return 'default';
@@ -225,8 +226,10 @@ vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtmlForDisplay: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
   sanitizePluginBodyHtml: (v: string) => v,
+}));
+vi.mock('@/lib/html-escape', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/html-escape')>()),
   escapeHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({
@@ -324,7 +327,7 @@ describe('organisation signature in the composer', () => {
     resetSendPipeline();
     registerOrgOutgoing();
     useSettingsStore.setState({
-      signatureDetails: { title: 'CEO', department: '', phone: '+49 30 1', mobile: '' },
+      signatureDetails: { name_prefix: '', name_suffix: '', title: 'CEO', department: '', phone: '+49 30 1', mobile: '' },
     } as never);
   });
   afterEach(() => {
@@ -466,7 +469,7 @@ describe('organisation signature in the composer', () => {
       const onSend = vi.fn();
       const { rerender } = render(<EmailComposer {...PROPS} onSend={onSend} />);
       await waitFor(() => expect(editorState.html).toContain('CEO'));
-      useSettingsStore.setState({ signatureDetails: { title: 'CTO', department: '', phone: '+49 30 1', mobile: '' } } as never);
+      useSettingsStore.setState({ signatureDetails: { name_prefix: '', name_suffix: '', title: 'CTO', department: '', phone: '+49 30 1', mobile: '' } } as never);
       rerender(<EmailComposer {...PROPS} onSend={onSend} />);
       await waitFor(() => expect(editorState.html).toContain('CTO'));
       const sent = await send(onSend);

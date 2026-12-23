@@ -1,6 +1,7 @@
 import { IS_LITE_STALWART, getLiteMount } from '@/lib/lite';
 import { discoverOAuth, type OAuthMetadata } from '@/lib/oauth/discovery';
 import { withProviderDataScopes } from '@/lib/oauth/scopes';
+import { withoutTrailingSlashes } from '@/lib/http-url';
 
 /**
  * OAuth sign-in (authorization code + PKCE) for Lite served by Stalwart.
@@ -62,10 +63,6 @@ interface DiscoveryDocument {
   scopes_supported?: unknown;
 }
 
-function trimUrl(url: string): string {
-  return url.replace(/\/+$/, '');
-}
-
 function isRelative(endpoint: string): boolean {
   return endpoint.startsWith('/') && !endpoint.startsWith('//');
 }
@@ -113,7 +110,7 @@ const discoveryCache = new Map<string, LiteOAuthDiscovery>();
 
 /**
  * Asks Stalwart which provider signs `username` in. `null` when the server
- * has no such endpoint (not Stalwart, or older than 0.16), the answer is
+ * has no such endpoint (not Stalwart), the answer is
  * unusable, or the request failed; callers then keep the password form.
  */
 export async function liteDiscoverOAuth(
@@ -121,7 +118,7 @@ export async function liteDiscoverOAuth(
   username: string,
   signal?: AbortSignal,
 ): Promise<LiteOAuthDiscovery | null> {
-  const base = trimUrl(serverUrl);
+  const base = withoutTrailingSlashes(serverUrl);
   const account = username.trim();
   if (!LITE_OAUTH_AVAILABLE || !account || !/^https?:\/\//.test(base)) return null;
 

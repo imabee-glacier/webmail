@@ -4,8 +4,10 @@ import { NextIntlClientProvider } from 'next-intl';
 import JSZip from 'jszip';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import { JMAPClient } from '@/lib/jmap/client';
+import { SessionConnection } from '@/lib/jmap/core/session';
 import { useAuthStore } from '@/stores/auth-store';
-import { resolveEmailBlobContext, useEmailStore } from '@/stores/email-store';
+import { useEmailStore } from '@/stores/email-store';
+import { resolveEmailBlobContext } from '@/stores/email/routing';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useToastStore } from '@/stores/toast-store';
 import { ToastContainer } from '@/components/ui/toast';
@@ -28,7 +30,7 @@ vi.mock('@/components/plugins/plugin-slot', () => ({ PluginSlot: () => null }));
 vi.mock('@/hooks/use-plugin-slot-offers', () => ({ usePluginSlotOffers: () => [] }));
 vi.mock('@/hooks/use-config', () => ({ useConfig: () => ({ appName: 'Mail' }) }));
 vi.mock('@/hooks/use-wopi-status', () => ({ useWopiStatus: () => null, canWopiOpen: () => false }));
-vi.mock('@/components/email/external-sender-chip', () => ({ ExternalSenderChip: () => null }));
+vi.mock('@/components/email/external-sender-chip', () => ({ ExternalSenderChip: () => null, useInternalMailDomains: () => [] }));
 
 const { EmailViewer } = await import('../email-viewer');
 const initialAuth = useAuthStore.getState();
@@ -91,7 +93,11 @@ async function connect(secondary: boolean) {
   return client;
 }
 
+const networkRetryDelay = SessionConnection.NETWORK_RETRY_DELAY_MS;
+
 beforeEach(() => {
+  // The one retry after a dropped connection comes at once here.
+  SessionConnection.NETWORK_RETRY_DELAY_MS = 0;
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')));
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   URL.createObjectURL = vi.fn(() => 'blob:download-all');
@@ -101,6 +107,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  SessionConnection.NETWORK_RETRY_DELAY_MS = networkRetryDelay;
   cleanup();
   clients.splice(0).forEach(client => client.disconnect());
   useAuthStore.setState(initialAuth);
@@ -180,7 +187,8 @@ async function openViewer(route: Route = 'secondary-stamped', parts = attachment
     expect(downloads).toEqual([{ href: 'blob:download-all', name: 'attachments_Download test.zip', connected: true, notifications: 0 }]);
     expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
     const blob = vi.mocked(URL.createObjectURL).mock.calls[0][0] as Blob;
-    expect(blob.type).toBe('application/zip');
+    // Every download is saved from a URL typed octet-stream; the name ends in .zip.
+    expect(blob.type).toBe('application/octet-stream');
     const zip = await JSZip.loadAsync(await readBlob(blob), { checkCRC32: true });
     expect(Object.keys(zip.files)).toEqual(names);
     for (let i = 0; i < names.length; i++) {
@@ -219,6 +227,18 @@ describe('Download all attachments', () => {
     p.assertRequests(['blob-a', 'blob-b']);
     expect(useToastStore.getState().toasts).toEqual([]);
     await p.assertZip(['report.txt', 'data.bin'], [alpha, beta]);
+  });
+
+  it('names a renamed attachment in the ZIP as the user typed it', async () => {
+    const p = await openViewer('primary');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Rename report.txt' })[0]);
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Rename attachment' }), { target: { value: 'Q3 Summary' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Rename Q3 Summary.txt' }).length).toBeGreaterThan(0));
+    p.success(); p.click();
+    await waitFor(() => expect(p.downloads).toHaveLength(1));
+    await p.finish();
+    await p.assertZip(['Q3 Summary.txt', 'data.bin'], [alpha, beta]);
   });
 
   it('preserves distinct bytes when attachment names collide', async () => {
@@ -351,10 +371,13 @@ describe('Save all attachments to a folder', () => {
     setDownloadGuard(null);
   });
 
-  it('is not offered where the browser cannot ask for a folder, and the zip stays', async () => {
+  it('is not offered where the browser cannot ask for a folder, and the zip button stays as it was', async () => {
     await openViewer();
     expect(screen.queryByTestId('attachments-save-to-folder')).toBeNull();
-    expect(screen.getAllByTitle('Download all')[0]).toBeVisible();
+    const download = screen.getAllByTitle('Download all')[0];
+    expect(download).toBeVisible();
+    expect(download.querySelector('span')?.className ?? '').not.toContain('hidden');
+    expect(download.textContent).toContain('Download all');
   });
 
   it('keeps one row in a narrow pane: with two buttons, just the icons there, and always a name', async () => {
@@ -362,18 +385,11 @@ describe('Save all attachments to a folder', () => {
     await openViewer();
     const save = saveButton();
     expect(save.getAttribute('aria-label')).toBe(en.pwaWindows.save_all_to_folder);
-    expect(save.querySelector('span')?.className).toContain('hidden @xl:inline');
+    expect(save.querySelector('span')?.className).toContain('hidden @md:inline');
     const download = screen.getAllByTitle('Download all')[0];
     expect(download.getAttribute('aria-label')).toBe('Download all');
-    expect(download.querySelector('span')?.className).toContain('hidden @xl:inline');
+    expect(download.querySelector('span')?.className).toContain('hidden @md:inline');
     expect(screen.getAllByTestId('reader-attachments')[0].className).toContain('@container');
-  });
-
-  it('shows the zip button as it was where there is only that one', async () => {
-    await openViewer();
-    const download = screen.getAllByTitle('Download all')[0];
-    expect(download.querySelector('span')?.className ?? '').not.toContain('hidden');
-    expect(download.textContent).toContain('Download all');
   });
 
   it('writes each attachment to the folder, names the folder, and starts no zip', async () => {

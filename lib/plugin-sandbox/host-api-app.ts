@@ -1,5 +1,6 @@
-// What a plugin may learn about the app itself: where a setting is (the same
-// index the settings page searches, in the user's language) and the user's
+// What a plugin may learn about the app itself: its name and version, the
+// time zone it shows times in, where a setting is (the same index the
+// settings page searches, in the user's language) and the user's
 // preferences. Used by the AI assistant to answer "how do I ...?" and "why
 // does the app ...?" with the app's own names and the user's own values.
 
@@ -20,7 +21,9 @@ import {
   getByPath, settingsSubResults, settingsTabLabelKey, tabKeywords, tabSearchEntries, type SettingsSearchTab,
 } from '@/lib/settings-search';
 import { currentSessionLimits } from '@/lib/session-policy/limits';
-import type { AppSettingsView, SettingsSearchResult } from '../plugin-types';
+import { settingForPlugins } from '@/lib/hover-actions';
+import type { AppInfoView, AppSettingsView, SettingsSearchResult } from '../plugin-types';
+import type { ApiMethods } from './api-method';
 
 type Messages = Record<string, unknown>;
 
@@ -129,32 +132,34 @@ export const SHARED_SETTINGS = [
   'fontSize', 'density', 'interfaceLayout', 'mailLayout', 'toolbarPosition', 'showToolbarLabels', 'reduceMotion', 'proInterface',
   'contrast', 'underlineLinks', 'appFont', 'focusRing', 'largeTargets', 'singleKeyShortcuts', 'toastDuration',
   'dateFormat', 'timeFormat', 'firstDayOfWeek', 'timeZone',
-  'disableThreading', 'showPreview', 'listColumns', 'emailsPerPage', 'showVerificationCodes',
-  'markAsReadDelay', 'externalContentPolicy', 'mailAttachmentAction', 'emailAlwaysLightMode', 'returnToListAfterAction', 'plainTextFont',
+  'disableThreading', 'showPreview', 'listColumns', 'emailsPerPage', 'showVerificationCodes', 'showAttachmentChips', 'showTagChips',
+  'groupListByDate',
+  'markAsReadDelay', 'markReadOnReply', 'externalContentPolicy', 'mailAttachmentAction', 'emailAlwaysLightMode', 'returnToListAfterAction', 'messageDoubleClick', 'plainTextFont',
   'deleteAction', 'archiveMode', 'permanentlyDeleteJunk', 'confirmBulkDelete',
   'sendDelaySeconds', 'sendConfirmation', 'defaultReplyMode', 'plainTextMode', 'signaturePosition', 'signatureSeparatorEnabled',
   'signatureNewMailEnabled', 'signatureReplyForwardEnabled',
-  'requestReadReceiptDefault', 'readReceiptResponse', 'autoSelectReplyIdentity',
+  'requestReadReceiptDefault', 'requestDsnDefault', 'readReceiptResponse', 'autoSelectReplyIdentity', 'archiveAfterReply',
+  'sharedSentRecipientSuggestions',
   'showWeekNumbers', 'calendarWorkingDays', 'enableCalendarTasks', 'showBirthdayCalendar',
   'emailNotificationsEnabled', 'emailNotificationSound', 'calendarNotificationsEnabled',
   'enableUnifiedMailbox', 'sessionTimeout',
   // Everything else app.setSettings may change (lib/settings-schema.ts), so
   // a plugin reads the current value before it proposes a new one.
-  'colorfulSidebarIcons', 'showFolderTotalCount', 'hideAccountSwitcher', 'sidebarAccountSwitcher', 'showRailAccountList',
+  'colorfulSidebarIcons', 'showFolderTotalCount', 'hideUnsubscribedFolders', 'hideUnsubscribedCalendars', 'hideAccountSwitcher', 'sidebarAccountSwitcher', 'showRailAccountList',
   'unifiedCrossAccount', 'includeGroupInUnified', 'enableCrossUnreadView', 'enableCrossStarredView', 'enableCrossAllView',
   'tintListRowsByAccount', 'showAccountDot', 'showSharedMailAccounts', 'compactSharedMailboxes', 'showAdvancedSettings',
-  'dateLocale', 'protocolOpenMode', 'showOnboardingOnNewDevices',
-  'mvInboxType', 'messageListOrderScope', 'tintListRowsByTag', 'senderFavicons', 'showAvatarsInJunk',
+  'dateLocale', 'protocolOpenMode', 'startApp', 'showOnboardingOnNewDevices',
+  'mvInboxType', 'mvUnreadSectionSize', 'messageListOrderScope', 'tintListRowsByTag', 'senderFavicons', 'showAvatarsInJunk',
   'hoverActions', 'hoverActionsMode', 'hoverActionsCorner', 'swipeRightAction', 'swipeLeftAction',
   'searchDefaultScope', 'clearSearchOnFolderChange',
-  'messageSpacing', 'attachmentImagePreviewsEnabled', 'hideInlineImageAttachments',
+  'messageSpacing', 'alwaysCollapseQuotes', 'showConversationInReader', 'attachmentImagePreviewsEnabled', 'hideInlineImageAttachments', 'attachmentActions',
   'filenameSpaceReplacement', 'filenameLowercase', 'filenameStripDiacritics', 'filenameCollapseSeparators', 'postExportAction',
-  'recipientMentionsEnabled', 'mentionAddsRecipientTo', 'rtlEditingSupport', 'quickReplyEnabled', 'replyIdentityMatch',
-  'attachmentReminderEnabled', 'attachmentReminderKeywords', 'emptySubjectWarningEnabled', 'placeholderWarningEnabled',
+  'recipientMentionsEnabled', 'mentionAddsRecipientTo', 'rtlEditingSupport', 'quickReplyEnabled', 'replyQuoteDisplay', 'replyUnderMessage', 'replyIdentityMatch',
+  'attachmentReminderEnabled', 'attachmentReminderKeywords', 'emptySubjectWarningEnabled', 'placeholderWarningEnabled', 'requireTlsDefault',
   'notificationSoundChoice', 'pushNotifyInboxOnly', 'faviconUnreadBadge', 'unreadBadgeAllAccounts', 'calendarNotificationSound', 'doNotDisturb', 'visualAlerts',
   'calendarInvitationParsingEnabled', 'showTimeInMonthView', 'calendarTintedEvents', 'calendarMonthTimedEvents',
   'calendarLimitHours', 'calendarDayStartHour', 'calendarDayEndHour', 'calendarHideNonWorkingDays',
-  'calendarFreeScroll', 'calendarHoverPreview', 'showTasksOnCalendar',
+  'calendarFreeScroll', 'calendarHoverPreview', 'mapsProvider', 'defaultEventLength', 'showTasksOnCalendar', 'showTasksApp',
   'groupContactsByLetter', 'sortContactsByLastName', 'showContactsDirectory',
   'showAccessibilityButton', 'lineSpacing', 'letterSpacing', 'wordSpacing', 'paragraphSpacing', 'readingWidth',
   'readingMask', 'reduceTransparency', 'showColorNames', 'colorBlindPalette', 'pauseAnimatedImages',
@@ -171,7 +176,7 @@ export function doAppGetSettings(): AppSettingsView {
   const state = useSettingsStore.getState() as unknown as Record<string, unknown>;
   const out: AppSettingsView = {};
   for (const key of SHARED_SETTINGS) {
-    const value = state[key];
+    const value = settingForPlugins(key, state[key]);
     if (typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) out[key] = value;
     else if (Array.isArray(value) && value.every((v) => typeof v === 'number' || typeof v === 'string')) out[key] = value.slice(0, MAX_LIST_ITEMS) as number[] | string[];
   }
@@ -193,3 +198,35 @@ export function doAppGetSettings(): AppSettingsView {
   if (typeof calendarView === 'string') out.calendarView = calendarView;
   return out;
 }
+
+/** The app a plugin runs in: product, the administrator's name for it, version, edition. */
+async function doAppGetInfo(): Promise<AppInfoView> {
+  let config: Awaited<ReturnType<typeof fetchConfig>> | null = null;
+  try { config = await fetchConfig(); } catch { config = null; }
+  return {
+    product: 'Bulwark Mail',
+    name: config?.appName || 'Webmail',
+    version: process.env.NEXT_PUBLIC_APP_VERSION || '',
+    edition: IS_LITE ? 'lite' : 'full',
+    stalwartFeatures: config?.stalwartFeaturesEnabled ?? true,
+    demoMode: config?.demoMode ?? false,
+  };
+}
+
+/** The zone the app shows times in: the user's choice, else the browser's. */
+function userTimeZone(): string {
+  const setting = useSettingsStore.getState().timeZone;
+  if (typeof setting === 'string' && setting && setting !== 'auto') return setting;
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+export const APP_METHODS: ApiMethods = {
+  // The IANA zone the app shows times in (Settings or the browser's).
+  'user.getTimeZone': { permission: null, run: () => userTimeZone() },
+  // The app's name and version: nothing about the user.
+  'app.getInfo': { permission: null, run: () => doAppGetInfo() },
+  // Where a setting is: the app's own texts, nothing about the user.
+  'app.searchSettings': { permission: null, run: (_plugin, args) => doAppSearchSettings(args[0], args[1]) },
+  // The user's preferences (layout, formats, reading and sending behaviour).
+  'app.getSettings': { permission: 'settings:read', run: () => doAppGetSettings() },
+};
