@@ -35,7 +35,7 @@ async function setup(onImageUpload?: (file: File) => Promise<{ src: string } | n
   await waitFor(() => expect(editor).not.toBeNull());
   const ed = editor as unknown as Editor;
   // jsdom has no layout to resolve the drop point from.
-  ed.view.posAtCoords = () => ({ pos: 1, inside: -1 });
+  ed.view.posAtCoords = () => ({ pos: 1, inside: -1, affinity: 0 });
   return { editor: ed, onDrop };
 }
 

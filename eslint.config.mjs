@@ -153,6 +153,7 @@ export default [
       "repos/**",
       "data/admin/plugins/**",
       "public/**/*.js",
+      "public/sqlite3mc/**",
       "*.config.js",
       "*.config.mjs",
       "local-data/**",

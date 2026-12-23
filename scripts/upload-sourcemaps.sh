@@ -25,8 +25,8 @@ if [ -z "$(find "$dir" -name '*.map' -print -quit 2>/dev/null)" ]; then
   exit 0
 fi
 
-if ! npx --no-install sentry-cli --version >/dev/null 2>&1; then
-  echo "::error::sentry-cli is not installed: run npm ci --ignore-scripts first (it comes from package-lock.json)"
+if ! npx --no-install sentry --version >/dev/null 2>&1; then
+  echo "::error::sentry is not installed: run npm ci --ignore-scripts first (it comes from package-lock.json)"
   exit 1
 fi
 
@@ -37,8 +37,8 @@ url="${BUGSINK_URL:-https://bugsink.internal.bulwarkmail.org/}"
 pauses=(30 90 120 180)
 for project in ${BUGSINK_PROJECTS:-bulwark-instances bulwark-telemetry}; do
   for attempt in 1 2 3 4 5; do
-    if SENTRY_AUTH_TOKEN="$BUGSINK_AUTH_TOKEN" npx --no-install sentry-cli --url "$url" \
-      sourcemaps --org bugsinkhasnoorgs --project "$project" upload "$dir"; then
+    if SENTRY_AUTH_TOKEN="$BUGSINK_AUTH_TOKEN" SENTRY_URL="$url" npx --no-install sentry \
+      sourcemap upload "bugsinkhasnoorgs/$project" "$dir"; then
       break
     fi
     if [ "$attempt" = 5 ]; then

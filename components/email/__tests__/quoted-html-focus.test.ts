@@ -91,16 +91,16 @@ describe('editor focus from the keyboard', () => {
     editor = mountCompose();
     const end = editor.state.selection.from;
 
-    // ProseMirror's own click handling asks for the element under the
-    // pointer, which jsdom does not implement.
-    const doc = document as Document & { elementFromPoint: Document['elementFromPoint'] };
-    const original = doc.elementFromPoint;
-    doc.elementFromPoint = () => null;
+    // ProseMirror's own click handling resolves pointer coordinates to a
+    // document position; jsdom has no layout, so return null to isolate
+    // QuotedHtml's focus handler.
+    const original = editor.view.posAtCoords;
+    editor.view.posAtCoords = () => null;
     try {
       editor.view.dom.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
       editor.view.dom.dispatchEvent(new FocusEvent('focus'));
     } finally {
-      doc.elementFromPoint = original;
+      editor.view.posAtCoords = original;
     }
 
     expect(editor.state.selection.from).toBe(end);

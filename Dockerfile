@@ -64,7 +64,7 @@ RUN rm -rf "app/api/dev-jmap" && \
 # elsewhere stays in this stage and never reaches the image.
 FROM builder AS debug-ids
 RUN if [ "$BULWARK_SOURCE_MAPS" = "1" ]; then \
-      npx --no-install sentry-cli sourcemaps inject .next/static; \
+      npx --no-install sentry sourcemap inject .next/static; \
     fi
 
 # Every map moves to /sourcemaps (exported with `--target sourcemaps`) and
@@ -111,8 +111,8 @@ COPY --from=bundle /app/scripts/healthcheck.mjs ./healthcheck.mjs
 # compose, OpenShift's random uids) without giving anyone else write access.
 RUN mkdir -p /app/.next/cache /app/data/settings /app/data/admin /app/data/admin-state \
       /app/data/telemetry /app/data/plugin-secrets /app/data/version-check \
-      /app/data/license && \
-    chmod 700 /app/data/plugin-secrets && \
+      /app/data/license /app/data/sessions && \
+    chmod 700 /app/data/plugin-secrets /app/data/sessions && \
     chown -R nextjs:0 /app/.next/cache /app/data && \
     chmod -R g=u /app/.next/cache /app/data
 USER nextjs

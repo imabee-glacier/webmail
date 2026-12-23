@@ -433,7 +433,7 @@ async function precacheShell(urls, buildId) {
         if (documentKey(target) === key) return;
         // The fetched response is marked redirected, and a browser fails a
         // navigation answered with one (net::ERR_FAILED): keep a fresh copy.
-        const kept = new Response(await response.blob(), {
+        const kept = new Response(await response.arrayBuffer(), {
           status: response.status,
           statusText: response.statusText,
           headers: response.headers,
