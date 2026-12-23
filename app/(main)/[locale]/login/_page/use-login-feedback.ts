@@ -29,6 +29,7 @@ export function useLoginFeedback(page: LoginConfig & LoginServerState & LoginFor
       return () => clearTimeout(timer);
     }
     prevError.current = error;
+    return undefined;
   }, [error, prevError, setShakeError]);
 
   // A wrong password or token: focus that field with its text selected, ready to type again.

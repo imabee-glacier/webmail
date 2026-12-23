@@ -108,7 +108,7 @@ interface PendingDelete {
 }
 
 class Stop extends Error {
-  constructor(readonly why: 'inactive' | 'offline' | 'auth' | 'not_found' | 'scan', readonly cause?: unknown) {
+  constructor(readonly why: 'inactive' | 'offline' | 'auth' | 'not_found' | 'scan', override readonly cause?: unknown) {
     super(why);
     this.name = 'RootStop';
   }

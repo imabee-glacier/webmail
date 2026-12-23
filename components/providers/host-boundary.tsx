@@ -15,17 +15,17 @@ interface Props {
  * Only the log hears of it. Nothing comes back until the page loads again.
  */
 export class HostBoundary extends Component<Props, { failed: boolean }> {
-  state = { failed: false };
+  override state = { failed: false };
 
   static getDerivedStateFromError(): { failed: boolean } {
     return { failed: true };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo): void {
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
     debug.error(`[${this.props.name}] stopped:`, error, info.componentStack);
   }
 
-  render(): ReactNode {
+  override render(): ReactNode {
     return this.state.failed ? null : this.props.children;
   }
 }

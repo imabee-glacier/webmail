@@ -457,6 +457,7 @@ function PopoutComposer({ payload, handoffId, onReopen }: {
       if (rejectedRecipients) toast.warning(t("email_composer.send_some_recipients_rejected"), { message: rejectedRecipients, duration: WARNING_READ_MS });
       await new Promise((resolve) => setTimeout(resolve, WARNING_READ_MS));
     }
+    return undefined;
   }, [client, mode, payload.sourceEmailId, payload.sourceEmailSource, t]);
   const handleSend = useCallback(async (data: SendData) => {
     if (!client) return false;

@@ -90,7 +90,7 @@ export function isServerOutage(error: unknown): boolean {
  * failure of a send may have come after the server took the message.
  */
 export class SendNotStartedError extends Error {
-  constructor(readonly cause?: unknown) {
+  constructor(override readonly cause?: unknown) {
     super(cause instanceof Error ? cause.message : 'The send did not start');
     this.name = 'SendNotStartedError';
   }

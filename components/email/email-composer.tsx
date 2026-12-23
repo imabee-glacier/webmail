@@ -2030,7 +2030,7 @@ export function EmailComposer({
   useEffect(() => {
     if (mode === 'compose' && addressedAtStartRef.current) {
       // The rich text editor focuses itself once it is ready (onEditorReady below).
-      if (!plainTextMode) return;
+      if (!plainTextMode) return undefined;
       const timer = setTimeout(() => {
         if (focusUnlessMoved(bodyRef.current)) bodyRef.current?.setSelectionRange(0, 0);
       }, 100);
@@ -2050,6 +2050,7 @@ export function EmailComposer({
       }, 100);
       return () => clearTimeout(timer);
     }
+    return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
 
@@ -3223,6 +3224,7 @@ export function EmailComposer({
         range.from = pos + index;
         range.to = range.from + placeholder.length;
       }
+      return undefined;
     });
     // A placeholder split across formatting has no single text node; then
     // the caret just goes back into the body.

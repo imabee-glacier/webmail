@@ -20,7 +20,7 @@ export async function pushClick(
   };
   // Safari before 17 has no URLSearchParams.size.
   const SearchParams = options.noParamsSize
-    ? class extends URLSearchParams { get size(): number { return undefined as unknown as number; } }
+    ? class extends URLSearchParams { override get size(): number { return undefined as unknown as number; } }
     : URLSearchParams;
   const context = vm.createContext({
     URL, URLSearchParams: SearchParams, Response, AbortController, setTimeout, clearTimeout, console,

@@ -1050,17 +1050,17 @@ export const PluginIframeSlot = React.memo(function PluginIframeSlot(props: Prop
 }, areSlotPropsEqual);
 
 class SlotBoundary extends React.Component<{ pluginId: string; slot: SlotName; roomy: boolean; children: React.ReactNode }, { failed: boolean; attempt: number }> {
-  state = { failed: false, attempt: 0 };
+  override state = { failed: false, attempt: 0 };
 
   static getDerivedStateFromError() {
     return { failed: true };
   }
 
-  componentDidCatch(error: unknown) {
+  override componentDidCatch(error: unknown) {
     console.error(`[plugin-sandbox] "${this.props.pluginId}" slot "${this.props.slot}" broke in the page:`, error);
   }
 
-  render() {
+  override render() {
     if (this.state.failed) {
       return (
         <PluginSlotFailure

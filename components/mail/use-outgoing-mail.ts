@@ -321,7 +321,10 @@ export function useOutgoingMail({
         ? {
             label: t('email_viewer.send_now'),
             onClick: () => {
-              if (!undoClient) return refuseSignedOut();
+              if (!undoClient) {
+                refuseSignedOut();
+                return;
+              }
               void (async () => {
                 try {
                   stopCountdown?.();
@@ -372,7 +375,10 @@ export function useOutgoingMail({
       action: {
         label: isUndoWindow ? t('email_viewer.undo_send') : tCommon('cancel'),
         onClick: () => {
-          if (!undoClient) return refuseSignedOut();
+          if (!undoClient) {
+            refuseSignedOut();
+            return;
+          }
           void (async () => {
             stopCountdown?.();
             const held = heldSend(undoClient, pending);
@@ -601,7 +607,7 @@ export function useOutgoingMail({
           await refreshCurrentMailbox(client);
         }
         await refreshAnsweredConversation(originalEmailId, answeredSource);
-        return;
+        return undefined;
       }
 
       // Refresh the current mailbox to update the UI
@@ -617,6 +623,7 @@ export function useOutgoingMail({
       // answered, re-reading the thread - is cosmetic once the mail is out.
       if (!submitted) throw error;
     }
+    return undefined;
   };
 
   const handleDiscardDraft = async (draftId: string, draft?: { accountId?: string; localAccountId?: string }) => {

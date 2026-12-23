@@ -599,6 +599,7 @@ function wireHooks(plugin: InstalledPlugin, bg: ReturnType<typeof createBackgrou
           ]).then((ready) => {
             clearTimeout(timer);
             if (ready && wired.has(hookName)) return deliver(args);
+            return undefined;
           }).catch((err) => pluginErrorTracker.record(pluginId, err));
           return undefined;
         };
