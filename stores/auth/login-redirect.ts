@@ -5,7 +5,7 @@ import { getDesktopBridge } from '@/lib/desktop/bridge';
 import { IS_LITE } from '@/lib/lite';
 import { closePopoutWindow, isPopoutWindow } from '@/lib/popout/window-role';
 import { markSignedOut } from '@/lib/auto-sso-guards';
-import { forgetRedirectAfterLogin, parkRedirectAfterLogin, parkSessionExpired } from '@/lib/auth/parked-sign-in';
+import { forgetRedirectAfterLogin, parkRedirectAfterLogin, parkSessionExpired, takeSessionExpiry } from '@/lib/auth/parked-sign-in';
 
 /** Leaving for the login page, and where a sign-in returns to. */
 
@@ -30,6 +30,10 @@ export function noteSignedInThisPage(): void {
  * page, and that later navigation would cancel the one to the provider.
  */
 let leavingForProviderLogout = false;
+
+export function isLeavingForProviderLogout(): boolean {
+  return leavingForProviderLogout;
+}
 
 /**
  * Remembers where the user was so login can send them back. Stores the query
@@ -97,6 +101,11 @@ export function navigateToLogin(): void {
 export function markSessionExpired(): void {
   parkSessionExpired();
   saveRedirectAfterLogin();
+}
+
+/** True once after a session ended under the person; the server sign-in page says so. */
+export function consumeSessionExpired(): boolean {
+  return takeSessionExpiry().expired;
 }
 
 /**

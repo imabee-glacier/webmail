@@ -175,7 +175,7 @@ describe('server configuration recovery', () => {
     first.unmount();
     await act(() => vi.advanceTimersByTimeAsync(1));
     expect(second.result.current).toEqual({
-      ...config, bookingPagesEnabled: false, meetingPollsEnabled: false, isLoading: false, error: null,
+      ...config, bookingPagesEnabled: false, meetingPollsEnabled: false, serverSession: false, isLoading: false, error: null,
     });
     expect(mocks.apiFetch).toHaveBeenCalledTimes(2);
   });

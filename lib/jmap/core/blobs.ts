@@ -67,7 +67,7 @@ function countingBody(response: Response, onProgress: DownloadProgress): Respons
 }
 
 interface BlobHost {
-  readonly client: Pick<JmapCore, 'getServerUrl' | 'getUsername' | 'getAccountId' | 'getAuthHeader' | 'isOfflineOnly' |
+  readonly client: Pick<JmapCore, 'getServerUrl' | 'getUsername' | 'getAccountId' | 'getAuthHeader' | 'getAuthHeaders' | 'isServerSession' | 'isOfflineOnly' |
     'getBlobDownloadUrl' | 'fetchBlob' | 'hasCapability' | 'getMaxObjectsInGet'>;
   readonly hooks: JmapCoreHooks;
   readonly transport: JmapTransport;
@@ -118,7 +118,7 @@ export class BlobTransfers {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', url, true);
       xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-      xhr.setRequestHeader('Authorization', this.host.client.getAuthHeader());
+      if (!this.host.client.isServerSession()) xhr.setRequestHeader('Authorization', this.host.client.getAuthHeader());
       xhr.responseType = 'text';
 
       let settled = false;
@@ -367,7 +367,7 @@ export class BlobTransfers {
   async fetchBlobForTransfer(blobId: string, accountId: string | undefined, signal?: AbortSignal): Promise<Uint8Array> {
     const url = this.host.client.getBlobDownloadUrl(blobId, 'message.eml', 'message/rfc822', accountId);
     const response = await this.host.inBlobSlot('download',
-      (timeoutMs) => this.host.timedFetch(url, { signal }, { Authorization: this.host.client.getAuthHeader() }, timeoutMs),
+      (timeoutMs) => this.host.timedFetch(url, { signal }, this.host.client.getAuthHeaders(), timeoutMs),
       TRANSFER_TIMEOUT_MS, signal,
     );
     if (response.status === 401) {

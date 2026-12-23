@@ -83,6 +83,12 @@ export interface ConfigData {
    * Server build only: Lite has no server to answer on a second host name.
    */
   pluginFrameSubdomain?: string;
+  /**
+   * Sign-in is server-held (lib/server-session): the mail server's own sign-in
+   * page, an httpOnly session cookie here, and JMAP through /api/mail. When
+   * set, it is the only way to sign in.
+   */
+  serverSession?: boolean;
 }
 
 interface AppConfig extends ConfigData {
@@ -248,6 +254,7 @@ function configState(data: ConfigData): AppConfig {
       accountManagementUrl: data.accountManagementUrl,
       accountManagementLabel: data.accountManagementLabel,
       noThirdPartyTraffic: data.noThirdPartyTraffic,
+      serverSession: data.serverSession ?? false,
       isLoading: false,
       error: null,
     };
@@ -320,6 +327,7 @@ export function useConfig(): AppConfig {
     accountManagementUrl: configCache?.accountManagementUrl || '',
     accountManagementLabel: configCache?.accountManagementLabel || '',
     noThirdPartyTraffic: configCache?.noThirdPartyTraffic ?? false,
+    serverSession: configCache?.serverSession ?? false,
     isLoading: !configCache,
     error: null,
   });

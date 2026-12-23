@@ -34,7 +34,8 @@ describe('the first screen catalog', () => {
       const list = size(await loadFirstScreenCatalog(locale, '/en/mail/folder/inbox'));
       const reader = await loadFirstScreenCatalog(locale, '/en/mail/message/m1');
       expect(size(reader), locale).toBeGreaterThan(list);
-      expect(size(reader), locale).toBeLessThan(78_000);
+      // Includes ~1.6 KB for login.server_signin (fork's server-held OIDC sign-in screen).
+      expect(size(reader), locale).toBeLessThan(80_000);
       // Every string of the reader's buttons and header, not just the ones the list draws.
       expect(reader.email_viewer, locale).toEqual((await loadCatalog(locale)).email_viewer);
     }

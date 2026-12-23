@@ -110,7 +110,11 @@ export type PayloadPurpose =
   | 'custom-upstream'
   /** Proof of an earlier session, for wiping a dropped account's plugin secrets (lib/plugin-secrets/wipe-proof.ts). */
   | 'plugin-wipe-proof'
-  | 'web-app-handoff';
+  | 'web-app-handoff'
+  /** A server-held sign-in at rest (lib/server-session/store.ts). */
+  | 'server-session'
+  /** State, nonce and PKCE verifier between /api/session/signin and its callback. */
+  | 'oidc-flow';
 
 export function encryptPayload(payload: Record<string, unknown>, purpose: PayloadPurpose): string {
   const key = sessionKey();

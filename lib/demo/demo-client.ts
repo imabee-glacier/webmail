@@ -140,6 +140,8 @@ export class DemoJMAPClient implements IJMAPClient {
 
   getServerUrl(): string { return 'https://demo.example.com'; }
   getAuthHeader(): string { return 'Bearer demo-token'; }
+  isServerSession(): boolean { return false; }
+  getAuthHeaders(): Record<string, string> { return { Authorization: this.getAuthHeader() }; }
   updateAccessToken(): void { /* no-op */ }
   upgradeToBearer(): void { /* no-op */ }
   updateBasicAuth(): void { /* no-op */ }

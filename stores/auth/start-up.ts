@@ -8,6 +8,7 @@ import { accountRefusedByDesktopPolicy } from '@/lib/desktop/refused-accounts';
 import { clearPendingCookies } from '@/lib/app-lock/sign-out';
 import { isAppLockOn } from '@/lib/app-lock/state';
 import { IS_LITE } from '@/lib/lite';
+import { fetchConfig } from '@/hooks/use-config';
 import type { ForcedSignOutKind } from '@/lib/offline/credentials-rejected';
 import { wipeWorkWaiting } from '@/lib/devices/wipe-state';
 import { useOfflineStore } from '@/lib/offline/state';
@@ -24,6 +25,7 @@ import { notifySignInAgain } from './token-refresh';
 import { connectSlotClient, slotRestoreFailure, startOfflineClient, startLocalCopyClient, withoutLocalCopy } from './slot-restore';
 import { signedInState, initializeFeatureStores, getClientRateLimitState } from './session-activation';
 import { DEMO_SERVER_URL } from './demo-session';
+import { restoreServerSession } from './server-session';
 
 /* Restoring every remembered login when the app starts. */
 
@@ -393,7 +395,20 @@ function endUnregisteredSession(set: AuthSet, get: AuthGet): void {
   set({ isLoading: false });
 }
 
+async function hasServerSessionEnabled(): Promise<boolean> {
+  if (IS_LITE) return false;
+  try {
+    return (await fetchConfig().catch(() => null))?.serverSession === true;
+  } catch {
+    return false;
+  }
+}
+
 async function runCheckAuth(set: AuthSet, get: AuthGet): Promise<void> {
+  if (await hasServerSessionEnabled()) {
+    await restoreServerSession(set, get);
+    return;
+  }
   // An account on a server the device's OS policy refuses stays stored, with its
   // cookies and local data, and stays out of everything until it's allowed again.
   const everyAccount = useAccountStore.getState().accounts;

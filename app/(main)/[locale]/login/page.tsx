@@ -4,6 +4,8 @@ import { Suspense } from "react";
 import { useTranslations } from "next-intl";
 import { LoginSkeleton } from "@/components/boot-skeleton/login-skeleton";
 import { LoginFrame } from "@/components/auth/login-frame";
+import { ServerSignIn } from "@/components/auth/server-sign-in";
+import { useConfig } from "@/hooks/use-config";
 import { AlertCircle, Loader2, LogIn } from "@/components/icons";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
@@ -233,7 +235,16 @@ export default function LoginPage() {
   const t = useTranslations("login");
   return (
     <Suspense fallback={<LoginSkeleton label={t("loading")} />}>
-      <LoginPageContent />
+      <LoginRoute />
     </Suspense>
   );
+}
+
+/**
+ * Until the config is known the regular page draws its own skeleton, as the
+ * server rendered it; with server-held sign-in there is no form to draw.
+ */
+function LoginRoute() {
+  const { serverSession, isLoading } = useConfig();
+  return !isLoading && serverSession ? <ServerSignIn /> : <LoginPageContent />;
 }

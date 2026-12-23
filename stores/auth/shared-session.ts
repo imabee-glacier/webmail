@@ -12,6 +12,7 @@ import { bindClientStatusHandlers } from './client-events';
 import { loadIdentities } from './identities';
 import { clientForSlot, slotRestoreFailure, startOfflineClient } from './slot-restore';
 import { initializeFeatureStores, signedInState } from './session-activation';
+import { serverSessionEnded } from './server-session';
 
 /** A pop-out window's start on another window's session. */
 
@@ -30,6 +31,9 @@ export function sharedSessionActions(set: AuthSet, get: AuthGet): Pick<AuthState
       // evict it: the list is the main window's business.
       const restoreFromCookies = async (account: AccountEntry): Promise<JMAPClient | null> => {
         if (account.awaitingSignIn) return null;
+        if (account.authMode === 'session') {
+          return JMAPClient.withServerSession(account.serverUrl, account.username, serverSessionEnded);
+        }
         if (account.authMode !== 'oauth' && !account.rememberMe && !IS_LITE && !(await keepsUntickedSignIn())) return null;
         const read = await readSlotCredential(account);
         if (!read.credential) {
@@ -48,7 +52,9 @@ export function sharedSessionActions(set: AuthSet, get: AuthGet): Pick<AuthState
         if (!account) return null;
         try {
           if (session?.offlineOnly) throw new TransientAuthError('The main window is offline', 503);
-          const client = session
+          const client = session?.authMode === 'session'
+            ? JMAPClient.withServerSession(account.serverUrl, account.username, serverSessionEnded)
+            : session
             ? JMAPClient.withSharedAuth(account.serverUrl, account.username, session.authHeader, session.authMode === 'oauth'
               ? () => get().refreshAccessToken({ accountId })
               : undefined)

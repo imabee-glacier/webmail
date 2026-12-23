@@ -30,6 +30,7 @@ import { finishSignOut } from './login-redirect';
 import { clearRefreshTimer, clearAllRefreshTimers } from './refresh-schedule';
 import { initializeFeatureStores, signedInState } from './session-activation';
 import { DEMO_SERVER_URL } from './demo-session';
+import { endServerSession } from './server-session';
 
 /** Signing out of one account or of all. */
 
@@ -279,10 +280,14 @@ export function signOutActions(set: AuthSet, get: AuthGet): Pick<AuthState, 'log
       // would cut the cleanup short. Awaiting it also means the provider's
       // logout URL is known before navigating, and nothing is left to
       // resume the session when the browser comes back.
-      const [endSessionUrl] = wasDemoMode ? [null] : await Promise.all([
-        clearSlotCredentials(slot, wasOAuth, endProviderSession),
-        ...droppedAccounts.map((dropped) => clearSlotCredentials(dropped.cookieSlot ?? 0, dropped.authMode === 'oauth')),
-      ]);
+      const [endSessionUrl] = wasDemoMode
+        ? [null]
+        : state.authMode === 'session'
+        ? [await endServerSession()]
+        : await Promise.all([
+            clearSlotCredentials(slot, wasOAuth, endProviderSession),
+            ...droppedAccounts.map((dropped) => clearSlotCredentials(dropped.cookieSlot ?? 0, dropped.authMode === 'oauth')),
+          ]);
 
       performFullLogout(set, { keepLocalStore: keepLocalData, activeAccountId: accountId });
 
@@ -353,7 +358,9 @@ export function signOutActions(set: AuthSet, get: AuthGet): Pick<AuthState, 'log
 
       // Starts by marking every slot closing, so nothing renews a session
       // while the clients are torn down.
-      const cleanup = clearAllCredentials(endSessionSlot);
+      const cleanup = get().authMode === 'session'
+        ? endServerSession()
+        : clearAllCredentials(endSessionSlot);
 
       // The settings are reset below; save the last edits first.
       await useSettingsStore.getState().flushSync();

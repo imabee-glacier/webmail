@@ -26,6 +26,10 @@ import { startUpActions } from './auth/start-up';
 import { sharedSessionActions } from './auth/shared-session';
 import { identityActions } from './auth/identities';
 
+export { startServerSignIn } from './auth/server-session';
+export { consumeSessionExpired } from './auth/login-redirect';
+export { consumeSignedOut } from '@/lib/auto-sso-guards';
+
 /*
  * The auth store: who is signed in, with which client, and the actions that
  * change that. The actions live in stores/auth/, one module per job.

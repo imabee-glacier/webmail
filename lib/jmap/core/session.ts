@@ -186,9 +186,16 @@ export abstract class SessionConnection {
 
   protected authHeader: string;
 
-  protected authMode: 'basic' | 'bearer' = 'basic';
+  /**
+   * 'session': a server-held sign-in. Requests go to this app's own origin,
+   * which adds the credentials itself; the page holds none. A 401 there means
+   * the sign-in is over (the server already renewed and retried).
+   */
+  protected authMode: 'basic' | 'bearer' | 'session' = 'basic';
 
   protected onTokenRefresh?: () => Promise<string | null>;
+
+  protected onSessionEnded?: () => void;
 
   /**
    * When the access token is to be renewed before a request (epoch ms): shortly
@@ -326,6 +333,15 @@ export abstract class SessionConnection {
     return this.authHeader;
   }
 
+  isServerSession(): boolean {
+    return this.authMode === 'session';
+  }
+
+  /** The Authorization header to send, or none for a server-held sign-in. */
+  getAuthHeaders(): Record<string, string> {
+    return this.authMode === 'session' ? {} : { Authorization: this.authHeader };
+  }
+
   /** The password of a Basic session, or null for a bearer session. */
   getBasicPassword(): string | null {
     return this.authHeader.startsWith('Basic ') ? this.password : null;
@@ -411,7 +427,7 @@ export abstract class SessionConnection {
     if (this.tokenRunOut()) await this.renewExpiredToken();
     const timeoutMs = opts?.timeoutMs ?? SessionConnection.REQUEST_TIMEOUT_MS;
     const sentAuthHeader = this.authHeader;
-    const headers = { ...init?.headers as Record<string, string>, 'Authorization': sentAuthHeader };
+    const headers = { ...init?.headers as Record<string, string>, ...this.getAuthHeaders() };
     let response: Response;
 
     try {
@@ -469,6 +485,11 @@ export abstract class SessionConnection {
       } else if (this.authMode === 'bearer') {
         // A pasted token: there's nothing to renew it with.
         reauthRefused = true;
+      } else if (this.authMode === 'session') {
+        // The server renewed and retried before answering 401: the sign-in is over.
+        this.stopKeepAlive();
+        this.closePushNotifications();
+        this.onSessionEnded?.();
       } else if (this.authMode === 'basic' && !this.reconnecting && url !== this.discoveryUrl()) {
         // JMAP session may have expired - re-establish and retry once
         this.reconnecting = true;
@@ -611,7 +632,7 @@ export abstract class SessionConnection {
     const response = await fetch(url, this.withCredentials({
       method: 'GET',
       cache: 'no-store',
-      headers: { 'Authorization': this.authHeader },
+      headers: this.getAuthHeaders(),
     }));
     if (response.status === 429) {
       const retryAfterMs = SessionConnection.parseRetryAfter(response);
@@ -943,6 +964,7 @@ export abstract class SessionConnection {
 
   /** `init` with the credentials mode the hooks ask for, unless it names its own. */
   protected withCredentials(init: RequestInit | undefined): RequestInit {
+    if (this.authMode === 'session' && !init?.credentials) return { ...init, credentials: 'same-origin' };
     if (!this.hooks.credentials || init?.credentials) return { ...init };
     return { ...init, credentials: this.hooks.credentials };
   }

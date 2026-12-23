@@ -94,6 +94,7 @@ const configValidators = {
     && typeof value.environment === 'string'
     && typeof value.collect === 'boolean'
   ),
+  serverSession: (value): value is boolean | undefined => value === undefined || typeof value === 'boolean',
 } satisfies Validators<ConfigData>;
 
 /**

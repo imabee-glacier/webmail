@@ -24,6 +24,8 @@ const SYNC_DEFAULTS: { [K in SyncKey]: () => ReturnType<IJMAPClient[K]> } = {
   disconnect: () => undefined,
   getServerUrl: () => 'https://mail.example',
   getAuthHeader: () => 'Bearer test',
+  isServerSession: () => false,
+  getAuthHeaders: () => ({ Authorization: 'Bearer test' }),
   updateAccessToken: () => undefined,
   upgradeToBearer: () => undefined,
   updateBasicAuth: () => undefined,

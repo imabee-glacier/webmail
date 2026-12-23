@@ -135,6 +135,20 @@ export class JmapCore extends PushConnection {
     });
   }
 
+  /** A client for a server-held sign-in: `serverUrl` is this app's /api/mail. */
+  static withServerSession<T extends JmapCore>(
+    this: new (serverUrl: string, username: string, password: string) => T,
+    serverUrl: string,
+    username: string,
+    onSessionEnded: () => void,
+  ): T {
+    const client = new this(serverUrl, username, '');
+    client.authMode = 'session';
+    client.authHeader = '';
+    client.onSessionEnded = onSessionEnded;
+    return client;
+  }
+
   /**
    * A client that signs in with an access token. `onTokenRefresh` gets a new
    * one when it runs out; `expiresIn` (seconds, as the token endpoint gives
@@ -187,7 +201,9 @@ export class JmapCore extends PushConnection {
         if (sessionResponse.status === 401) {
           // A token's refusal was counted on the way here, if it counts at all.
           if (this.authMode === 'basic' && !sessionResponse.redirected) await this.noteCredentialsRefused(sessionResponse);
-          throw new Error(this.authMode === 'bearer'
+          throw new Error(this.authMode === 'session'
+            ? 'Session ended'
+            : this.authMode === 'bearer'
             ? 'Authentication failed - token may be expired'
             : 'Invalid username or password');
         }

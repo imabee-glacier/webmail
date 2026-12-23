@@ -23,7 +23,7 @@ export interface AuthState {
   client: IJMAPClient | null;
   identities: Identity[];
   primaryIdentity: Identity | null;
-  authMode: 'basic' | 'oauth' | 'token';
+  authMode: 'basic' | 'oauth' | 'token' | 'session';
   rememberMe: boolean;
   accessToken: string | null;
   tokenExpiresAt: number | null;
