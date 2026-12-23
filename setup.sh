@@ -538,10 +538,10 @@ screen_welcome() {
         node_ver=$(node --version)
         local node_major
         node_major=$(echo "$node_ver" | grep -oP '(?<=v)\d+' || echo "0")
-        if [[ "$node_major" -ge 18 ]]; then
+        if [[ "$node_major" -ge 24 ]]; then
             echo -e "    ${OK}  Node.js ${node_ver}"
         else
-            echo -e "    ${WARN}  Node.js ${node_ver} ${YELLOW}(v18+ recommended)${RESET}"
+            echo -e "    ${WARN}  Node.js ${node_ver} ${YELLOW}(v26 LTS recommended, v24+ required)${RESET}"
         fi
     else
         echo -e "    ${FAIL}  Node.js not found ${RED}(required for local builds)${RESET}"
