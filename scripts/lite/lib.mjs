@@ -110,6 +110,11 @@ export const LITE_API_STRING_ALLOWLIST = [
   "/api/settings",
   // lib/devices/client.ts - offline mode and its wipes aren't in Lite (no OfflineHost, IS_LITE guards in the auth store).
   "/api/devices",
+  // stores/auth/server-session.ts - server-held OIDC sign-in (IS_LITE guard
+  // in start-up.ts, serverSession is never enabled in Lite).
+  "/api/mail",
+  "/api/session",
+  "/api/session/signin",
   // Stalwart's own account discovery (lib/auth/lite-oauth.ts), not a route of this app.
   "/api/discover",
   // lib/remote-content-proxy.ts - remote pictures through this server: the
