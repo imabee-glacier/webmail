@@ -16,6 +16,7 @@ import { getStore, setStoreForTests } from '../index';
 import { resetLocalStoreForTests } from '../local';
 import { separateFakeStore } from '@/lib/admin/__tests__/shared-store-fake';
 import { adminConfigDocs, adminStateDocs } from '@/lib/admin/admin-store';
+import * as adminPaths from '@/lib/admin/paths';
 import { AUDIT_LOG_OPTIONS } from '@/lib/admin/audit';
 import { INIT_EPOCH } from '../changes';
 
@@ -146,5 +147,15 @@ describe('admin import', () => {
     await adminConfigDocs().put('config.json', '{"appName":"Already shared"}');
     expect((await importLocalData(steps)).imported['admin-config']).toBe(3);
     expect((await adminConfigDocs().get('config.json'))!.data.toString('utf-8')).toBe('{"appName":"Already shared"}');
+  });
+
+  it('skips admin-config when ADMIN_CONFIG_READONLY is enabled', async () => {
+    const spy = vi.spyOn(adminPaths, 'isConfigReadOnly').mockReturnValue(true);
+    try {
+      expect((await importLocalData(steps)).imported['admin-config']).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await adminConfigDocs().get('config.json')).toBeNull();
   });
 });
